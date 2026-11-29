@@ -354,6 +354,19 @@ function familyVersions(snapshot: ReviewSnapshot, family: string) {
   return [...snapshot.records.Recipes.entries()].filter(([, row]) => row.recipe_key === family);
 }
 
+/** The family's current approved version: the open-ended one, else the newest approved. */
+export function currentApprovedVersion(snapshot: ReviewSnapshot, family: string): string | null {
+  const approved = familyVersions(snapshot, family)
+    .filter(([, row]) => !isDraftRecipeRecord(row))
+    .sort(([, a], [, b]) => Number(b.version_number) - Number(a.version_number));
+  return (approved.find(([, row]) => !(row.effective_to ?? "").trim()) ?? approved[0])?.[0] ?? null;
+}
+
+/** The family's open draft, when it has one. */
+export function openDraftOf(snapshot: ReviewSnapshot, family: string): string | null {
+  return familyVersions(snapshot, family).find(([, row]) => isDraftRecipeRecord(row))?.[0] ?? null;
+}
+
 /**
  * Runs after the row checks and before blocking. Children of an approved
  * version make its Recipes row a draft-creating update; then one draft per
@@ -416,7 +429,7 @@ function enforceRecipeDrafts({ works, snapshot, keysVerified, planId }: Pass) {
     if (work.sheet !== "Recipes" || !work.supported || !work.classification || !PROPOSING.has(work.classification)) continue;
     const family = familyOfRecipeRow(work, snapshot, keysVerified);
     const target = work.identity.targetPublicId ? snapshot.records.Recipes.get(work.identity.targetPublicId) : undefined;
-    const openDraft = family ? familyVersions(snapshot, family).find(([, row]) => isDraftRecipeRecord(row)) : undefined;
+    const openDraft = family ? openDraftOf(snapshot, family) : null;
     if (work.classification === "update" && work.operation === "archive" && target && !isDraftRecipeRecord(target)) {
       refuse(work, "action", "version_not_draft", "Approved versions cannot change; a new draft is created instead.");
       continue;
@@ -427,8 +440,8 @@ function enforceRecipeDrafts({ works, snapshot, keysVerified, planId }: Pass) {
     }
     const makesDraft = work.classification === "create" || (work.classification === "update" && target !== undefined && !isDraftRecipeRecord(target));
     if (!makesDraft) continue;
-    if (openDraft && openDraft[0] !== work.identity.targetPublicId) {
-      conflictWith(work, [candidateOf(snapshot, "Recipes", openDraft[0], "name_collision")], "draft_exists");
+    if (openDraft && openDraft !== work.identity.targetPublicId) {
+      conflictWith(work, [candidateOf(snapshot, "Recipes", openDraft, "name_collision")], "draft_exists");
       continue;
     }
     const groupKey = family ? `id:${family}` : `new:${work.typed.recipe_key ?? work.key}`;
@@ -543,27 +556,54 @@ function enforceStepNumbers(works: WorkRow[]) {
   }
 }
 
+/** The natural key of a line (ingredient), step (number) or effect (option, type, ingredient, base line ingredient). Public ids. */
+export type RecipeChildShape = { ingredient?: string | null; stepNumber?: string; option?: string | null; effectType?: string; baseIngredient?: string | null };
+
 /**
- * The draft's copy of a line, step or effect of an approved version of the
- * same family, matched as apply matches it (recipe-children `findTarget`):
- * lines by ingredient, steps by number, effects by option, type, ingredient
- * and base line ingredient.
+ * The line, step or effect of a version with this natural key, matched as
+ * apply matches a copy (recipe-children `findTarget`): lines by ingredient,
+ * steps by number, effects by option, type, ingredient and base line
+ * ingredient.
  */
-export function draftCopyOf(snapshot: ReviewSnapshot, sheet: string, record: Row, draftId: string): string | null {
+export function childOnVersion(snapshot: ReviewSnapshot, sheet: string, shape: RecipeChildShape, versionId: string): string | null {
   if (sheet !== "Recipe Lines" && sheet !== "Prep Steps" && sheet !== "Modifier Effects") return null;
-  const onDraft = [...snapshot.records[sheet].entries()].filter(([, row]) => row.recipe_version_key === draftId);
-  const baseItem = (lineId: string | undefined) => (lineId ? (snapshot.records["Recipe Lines"].get(lineId)?.ingredient_key ?? null) : null);
-  const match = onDraft.find(([, row]) => {
-    if (sheet === "Recipe Lines") return row.ingredient_key === record.ingredient_key;
-    if (sheet === "Prep Steps") return row.step_number === record.step_number;
+  const onVersion = [...snapshot.records[sheet].entries()].filter(([, row]) => row.recipe_version_key === versionId);
+  const baseItem = (lineId: string | undefined) => (lineId ? (snapshot.records["Recipe Lines"].get(lineId)?.ingredient_key ?? "") : "");
+  const match = onVersion.find(([, row]) => {
+    if (sheet === "Recipe Lines") return Boolean(shape.ingredient) && row.ingredient_key === shape.ingredient;
+    if (sheet === "Prep Steps") return Boolean(shape.stepNumber) && row.step_number === shape.stepNumber;
     return (
-      row.modifier_option_key === record.modifier_option_key &&
-      row.effect_type === record.effect_type &&
-      (row.ingredient_key ?? "") === (record.ingredient_key ?? "") &&
-      baseItem(row.target_recipe_line_key) === baseItem(record.target_recipe_line_key)
+      Boolean(shape.option) &&
+      row.modifier_option_key === shape.option &&
+      row.effect_type === shape.effectType &&
+      (row.ingredient_key ?? "") === (shape.ingredient ?? "") &&
+      baseItem(row.target_recipe_line_key) === (shape.baseIngredient ?? "")
     );
   });
   return match?.[0] ?? null;
+}
+
+/** The draft's copy of a line, step or effect of an approved version of the same family (D4). */
+export function draftCopyOf(snapshot: ReviewSnapshot, sheet: string, record: Row, draftId: string): string | null {
+  const base = record.target_recipe_line_key ? (snapshot.records["Recipe Lines"].get(record.target_recipe_line_key)?.ingredient_key ?? "") : "";
+  return childOnVersion(
+    snapshot,
+    sheet,
+    { ingredient: record.ingredient_key, stepNumber: record.step_number, option: record.modifier_option_key, effectType: record.effect_type, baseIngredient: base },
+    draftId,
+  );
+}
+
+/** The natural key a line, step or effect row names itself, from its own cells and resolved references. */
+export function childShapeOfRow(work: WorkRow, snapshot: ReviewSnapshot): RecipeChildShape {
+  const base = referenced(work, "target_recipe_line_key", snapshot);
+  return {
+    ingredient: work.endpoints.ingredient_key ?? null,
+    stepNumber: work.typed.step_number,
+    option: work.endpoints.modifier_option_key ?? null,
+    effectType: work.typed.effect_type?.toUpperCase(),
+    baseIngredient: base.work ? (base.work.endpoints.ingredient_key ?? null) : (base.values?.ingredient_key ?? ""),
+  };
 }
 
 /**

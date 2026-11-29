@@ -32,7 +32,17 @@ import {
 } from "@/lib/workbook/validation/model";
 import { computeFieldDecisions, isDeferredColumn } from "@/lib/workbook/validation/capability";
 import { ACTIVE_FLAG_SHEETS, ARCHIVE_OPERATION_SHEETS, isDraftRecipeRecord, RECIPE_CHILD_SHEETS, standardUnitOfRow } from "@/lib/workbook/phase2-values";
-import { draftCopyOf, enforcePhase2, familyOfRecipeRow, referenced, standardUnitTarget } from "@/lib/workbook/validation/phase2-review";
+import {
+  childOnVersion,
+  childShapeOfRow,
+  currentApprovedVersion,
+  draftCopyOf,
+  enforcePhase2,
+  familyOfRecipeRow,
+  openDraftOf,
+  referenced,
+  standardUnitTarget,
+} from "@/lib/workbook/validation/phase2-review";
 import { checkApplyParity, checkConditionalInputs, checkService, deferredFieldsOf, dropImportStatus, typeRow, type ServiceContext } from "@/lib/workbook/validation/rules";
 import { idColumnOf, RECIPE_FAMILY_LINKS, type ReviewSnapshot } from "@/lib/workbook/validation/snapshot";
 import { addDiagnostic, fromSource, hasErrors, type WorkRow } from "@/lib/workbook/validation/work";
@@ -362,6 +372,74 @@ function resolveStandardUnit(engine: Engine, work: WorkRow, decision: RowDecisio
   return "resolved";
 }
 
+/**
+ * QOS-200 follow-up 2: a recipe key whose linked version, line, step or
+ * effect is no longer exported (its draft was discarded) still names its
+ * family. A Recipes row addresses the family's current approved version, as
+ * before the draft existed; with no approved version left, the open draft is
+ * the choice. A line, step or effect addresses its counterpart on the version
+ * its recipe row resolves to, by the natural key of what the key named (or,
+ * without it, of the row). Nothing found: today's rules apply.
+ */
+function recoverRecipeKey(engine: Engine, work: WorkRow, decision: RowDecision | undefined): "resolved" | "settled" | null {
+  const stale = engine.snapshot.staleLinks.get(work.sheet)?.get(work.key);
+  if (!stale) return null;
+  if (work.sheet === "Recipes") return recoverRecipeVersion(engine, work, decision);
+  if (RECIPE_CHILD_SHEETS.has(work.sheet)) return recoverRecipeChild(engine, work, stale, decision);
+  return null;
+}
+
+function recoverRecipeVersion(engine: Engine, work: WorkRow, decision: RowDecision | undefined): "resolved" | "settled" | null {
+  const family = familyOfRecipeRow(work, engine.snapshot, engine.input.keysVerified);
+  if (!family) return null;
+  const current = currentApprovedVersion(engine.snapshot, family);
+  if (current) {
+    if (decision?.kind === "match_existing" && openDraftChoice(engine, work, current, decision.targetPublicId)) {
+      // The operator chose the family's open draft for this row.
+      work.frozenSource = current;
+      if (applyMatchDecision(engine, work, decision)) return "resolved";
+      work.frozenSource = undefined;
+    }
+    return keepLinkedTarget(engine, work, current, "source_link", decision);
+  }
+  const draft = openDraftOf(engine.snapshot, family);
+  if (!draft) return null;
+  if (decision?.kind === "match_existing" && decision.targetPublicId === draft && applyMatchDecision(engine, work, decision)) return "resolved";
+  if (decision) rejectDecision(work, decision, "linked");
+  // A human-owned draft is never patched silently: the operator chooses it.
+  conflict(work, "existing_record_conflict", [candidateOf(engine.snapshot, "Recipes", draft, "name_collision")], { reason: "draft_exists" });
+  return "settled";
+}
+
+function recoverRecipeChild(engine: Engine, work: WorkRow, stale: string, decision: RowDecision | undefined): "resolved" | "settled" | null {
+  const version = work.endpoints.recipe_version_key;
+  if (!version) {
+    // The recipe row waits for a decision: this row waits with it, and is blocked by it.
+    const parent = work.edges.find((edge) => edge.column === "recipe_version_key")?.target;
+    if (!parent || parent.identity.targetPublicId || parent.classification !== "conflicting") return null;
+    work.classification = "update";
+    work.operation = "update";
+    return "settled";
+  }
+  const family = engine.snapshot.records.Recipes.get(version)?.recipe_key;
+  const facts = engine.snapshot.staleChildren.get(stale);
+  const shape = facts ? (facts.family === family ? facts : null) : childShapeOfRow(work, engine.snapshot);
+  const counterpart = shape ? childOnVersion(engine.snapshot, work.sheet, shape, version) : null;
+  if (!counterpart) return null;
+  return keepLinkedTarget(engine, work, counterpart, "endpoints", decision);
+}
+
+/** A target QOS knows for this key: a decision naming it is kept, any other is rejected (as for a typed link). */
+function keepLinkedTarget(engine: Engine, work: WorkRow, publicId: string, via: "source_link" | "endpoints", decision: RowDecision | undefined): "resolved" {
+  if (decision?.kind === "match_existing" && decision.targetPublicId === publicId) {
+    work.decision = decision;
+  } else if (decision) {
+    rejectDecision(work, decision, "linked");
+  }
+  setTarget(work, publicId, via, recordsOf(engine, work.sheet).get(publicId));
+  return "resolved";
+}
+
 function resolveEntityTarget(engine: Engine, work: WorkRow, decision: RowDecision | undefined): "resolved" | "settled" {
   const isCreate = work.op === "create";
   const id = namedId(engine, work);
@@ -378,6 +456,8 @@ function resolveEntityTarget(engine: Engine, work: WorkRow, decision: RowDecisio
     }
     const standard = resolveStandardUnit(engine, work, decision);
     if (standard) return standard;
+    const recovered = recoverRecipeKey(engine, work, decision);
+    if (recovered) return recovered;
     if (decision?.kind === "match_existing") {
       return applyMatchDecision(engine, work, decision) ? "resolved" : resolveCreateConflicts(engine, work, undefined);
     }
@@ -421,6 +501,8 @@ function resolveEntityTarget(engine: Engine, work: WorkRow, decision: RowDecisio
   }
   const standard = resolveStandardUnit(engine, work, decision);
   if (standard) return standard;
+  const recovered = recoverRecipeKey(engine, work, decision);
+  if (recovered) return recovered;
   if (decision?.kind === "match_existing" && applyMatchDecision(engine, work, decision)) {
     return "resolved";
   }

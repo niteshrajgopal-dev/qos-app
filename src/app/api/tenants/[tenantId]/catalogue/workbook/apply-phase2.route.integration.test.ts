@@ -13,7 +13,7 @@ import { createUnit, getUnit, listUnits } from "@/lib/inventory/units";
 import { getWarehouse } from "@/lib/inventory/warehouses";
 import type { ActiveStaffMembership } from "@/lib/staff/auth";
 import { getRecipe } from "@/lib/recipes/recipes";
-import { approveVersion, createDraftFromVersion } from "@/lib/recipes/versions";
+import { approveVersion, createDraftFromVersion, updateDraftVersion } from "@/lib/recipes/versions";
 import { flowerTenantFixture } from "@/lib/tenant/fixtures";
 import { createQuotesTwoLocationTenant } from "@/lib/tenant/fixtures-two-locations";
 import { createTenantHierarchy } from "@/lib/tenant/repository";
@@ -1069,6 +1069,93 @@ integrationDescribe("Phase 2 workbook apply (DB)", () => {
     expect(again.readiness.blockers).not.toContain("conflicting");
   });
 
+  it("after the draft an import made is discarded, key files resolve to the approved version again: the same file is unchanged, a key edit makes one new draft, an open editor draft is a conflict", async () => {
+    const { fx, applied } = await applyFirst();
+    const { tenantId, admin } = fx;
+    const { familyId, v1, before } = await approveLatte(fx, applied);
+    const editBytes = await templateBytes(tenantId, APPROVED_EDIT);
+    const made = await ok(await applyAs(ADMIN, tenantId, await completeReview(tenantId, await ok(await previewAs(ADMIN, tenantId, editBytes)))));
+    expect(made.plan.status).toBe("applied");
+    const v2 = row(made, "Recipes", "r-latte-1").apply!.appliedPublicId!;
+    const discard = async (versionId: string) => {
+      const detail = await getRecipe(db, tenantId, familyId);
+      const version = detail.versions.find((entry) => entry.publicId === versionId)!;
+      await updateDraftVersion(db, tenantId, admin, ADMIN, familyId, versionId, { expectedVersion: version.version, status: "discarded" });
+    };
+    await discard(v2);
+    const v2State = await versionState(v2);
+    const v1Children = await draftChildren(tenantId, familyId, v1, applied);
+
+    // (1) The first workbook again: every recipe row resolves to the approved version and is unchanged.
+    const first = await ok(await previewAs(ADMIN, tenantId, await firstWorkbook(tenantId, fx)));
+    expect(row(first, "Recipes", "r-latte-1")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: v1, via: "source_link" }) });
+    for (const [sheet, key] of [["Recipe Lines", "l-milk"], ["Recipe Lines", "l-syrup"], ["Prep Steps", "p-steam"], ["Prep Steps", "p-pour"], ["Modifier Effects", "e-sweet"], ["Modifier Effects", "e-nosyrup"]] as const) {
+      const child = row(first, sheet, key);
+      expect(child.classification, `${sheet} ${key} ${JSON.stringify(child.diagnostics)}`).toBe("unchanged");
+    }
+    expect(row(first, "Recipe Lines", "l-milk").identity.targetPublicId).toBe(v1Children.line.publicId);
+    expect(row(first, "Prep Steps", "p-steam").identity.targetPublicId).toBe(v1Children.step.publicId);
+    expect(row(first, "Modifier Effects", "e-sweet").identity.targetPublicId).toBe(v1Children.effect.publicId);
+    expect(first.counts.create).toBe(0);
+    const countsBefore = await counts();
+    const reapplied = await ok(await applyAs(ADMIN, tenantId, await completeReview(tenantId, first)));
+    expect(reapplied.plan.status).toBe("applied");
+    expect(await counts()).toEqual(countsBefore);
+    expect((await getRecipe(db, tenantId, familyId)).versions.filter((version) => version.status === "draft")).toEqual([]);
+
+    // (2) The key edit file again: four updates of the approved records; apply makes exactly one new draft.
+    const edit = await ok(await previewAs(ADMIN, tenantId, editBytes));
+    expect(row(edit, "Recipes", "r-latte-1")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: v1 }) });
+    expect(row(edit, "Recipe Lines", "l-milk")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: v1Children.line.publicId }) });
+    expect(row(edit, "Prep Steps", "p-steam")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: v1Children.step.publicId }) });
+    expect(row(edit, "Modifier Effects", "e-sweet")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: v1Children.effect.publicId }) });
+    const saved = await ok(await applyAs(ADMIN, tenantId, await completeReview(tenantId, edit)));
+    expect(saved.plan.status, JSON.stringify(saved.rows.filter((entry) => entry.apply?.state === "failed").map((entry) => [entry.sheet, entry.key, entry.apply?.error]))).toBe("applied");
+    const v3 = row(saved, "Recipes", "r-latte-1").apply!.appliedPublicId!;
+    expect([v1, v2]).not.toContain(v3);
+    const { draft, line, step, effect } = await draftChildren(tenantId, familyId, v3, applied);
+    expect(draft).toMatchObject({ status: "draft", versionNumber: 3, yieldQuantity: "3" });
+    expect(line.quantity).toBe("250");
+    expect(step.textEn).toBe("Steam to 60 degrees");
+    expect(effect.quantity).toBe("7");
+    expect(await versionState(v1)).toEqual(before);
+    expect(await versionState(v2)).toEqual(v2State);
+    const afterEdit = await getRecipe(db, tenantId, familyId);
+    expect(afterEdit.versions.filter((version) => version.status === "draft").map((version) => version.publicId)).toEqual([v3]);
+    expect(afterEdit.versions.find((version) => version.publicId === v2)!.status).toBe("discarded");
+    expect(await linkTarget("recipe_version", "r-latte-1")).toEqual([v3]);
+    expect(await linkTarget("recipe_line", "l-milk")).toEqual([line.publicId]);
+    expect(await linkTarget("prep_step", "p-steam")).toEqual([step.publicId]);
+    expect(await linkTarget("modifier_effect", "e-sweet")).toEqual([effect.publicId]);
+    expect(await counts()).toMatchObject({ snapshots: 1, publishes: 0, live: 0 });
+
+    // (3) v3 discarded too, and a draft opened in the editor: the key edit is a conflict with that draft.
+    await discard(v3);
+    const opened = await createDraftFromVersion(db, tenantId, admin, ADMIN, familyId, { fromVersionPublicId: v1 });
+    const editorDraft = opened.versions.find((version) => version.status === "draft")!.publicId;
+    const conflicting = await ok(await previewAs(ADMIN, tenantId, editBytes));
+    const recipe = row(conflicting, "Recipes", "r-latte-1");
+    expect(recipe.classification).toBe("conflicting");
+    expect(recipe.candidates?.map((candidate) => candidate.publicId)).toEqual([editorDraft]);
+    expect(recipe.diagnostics).toContainEqual(expect.objectContaining({ code: "existing_record_conflict", params: expect.objectContaining({ reason: "draft_exists" }) }));
+    for (const [sheet, key] of [["Recipe Lines", "l-milk"], ["Prep Steps", "p-steam"], ["Modifier Effects", "e-sweet"]] as const) {
+      const child = row(conflicting, sheet, key);
+      expect(child.classification, `${sheet} ${key}`).toBe("blocked");
+      expect(child.diagnostics).toContainEqual(expect.objectContaining({ code: "blocked_by_dependency", params: expect.objectContaining({ refSheet: "Recipes", reason: "conflicting" }) }));
+    }
+    const editorChildren = await draftChildren(tenantId, familyId, editorDraft, applied);
+    const chosen = await ok(
+      await reviewAs(ADMIN, tenantId, conflicting.plan.publicId, {
+        expectedPlanHash: conflicting.plan.planHash,
+        decisions: [{ kind: "match_existing", sheet: "Recipes", row: recipe.row, key: "r-latte-1", targetPublicId: editorDraft }],
+      }),
+    );
+    expect(row(chosen, "Recipes", "r-latte-1")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: editorDraft }) });
+    expect(row(chosen, "Recipe Lines", "l-milk")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: editorChildren.line.publicId }) });
+    expect(row(chosen, "Prep Steps", "p-steam")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: editorChildren.step.publicId }) });
+    expect(row(chosen, "Modifier Effects", "e-sweet")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: editorChildren.effect.publicId }) });
+    expect(await versionState(v1)).toEqual(before);
+  });
   it("a dependency refusal fails only its row, with the real reason and counts instead of a concurrency message", async () => {
     const { fx, applied } = await applyFirst();
     const { tenantId } = fx;
