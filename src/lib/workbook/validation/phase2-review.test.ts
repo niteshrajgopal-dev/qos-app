@@ -34,8 +34,8 @@ const rowOf = (result: WorkbookReview, sheet: string, key: string): ReviewRow =>
 const errors = (row: ReviewRow) => row.diagnostics.filter((entry) => entry.severity === "error").map((entry) => entry.params?.reason ?? entry.code);
 
 describe("Phase 2 review rules", () => {
-  it("is engine qos200.2", () => {
-    expect(REVIEW_ENGINE_VERSION).toBe("qos200.2");
+  it("is engine qos200.3", () => {
+    expect(REVIEW_ENGINE_VERSION).toBe("qos200.3");
   });
 
   it("reads the active flag as archive and restore, and refuses an inactive create", () => {
@@ -55,7 +55,7 @@ describe("Phase 2 review rules", () => {
     expect(errors(rowOf(result, "Suppliers", "s-new"))).toEqual(["create_inactive"]);
   });
 
-  it("adds standard units by code or by name, refuses custom units without code or Arabic name, and offers an existing standard unit", () => {
+  it("adds standard units by code or by name, refuses custom units without code or Arabic name, and resolves an existing standard unit by its code", () => {
     const result = review(
       {
         Units: [
@@ -71,7 +71,13 @@ describe("Phase 2 review rules", () => {
     expect(rowOf(result, "Units", "u1").classification).toBe("create");
     expect(errors(rowOf(result, "Units", "u2"))).toEqual(["code_required"]);
     expect(errors(rowOf(result, "Units", "u3"))).toEqual(["arabic_name_required"]);
-    expect(rowOf(result, "Units", "u4")).toMatchObject({ classification: "conflicting", candidates: [expect.objectContaining({ publicId: "unit_kg" })] });
+    // The business already has kg: the row is that unit (D11), and its new name is an update, not a question.
+    expect(rowOf(result, "Units", "u4")).toMatchObject({
+      classification: "update",
+      identity: expect.objectContaining({ via: "standard_code", targetPublicId: "unit_kg" }),
+      changes: [expect.objectContaining({ column: "name", before: "Kilogram", after: "Kilo" })],
+    });
+    expect(rowOf(result, "Units", "u4").candidates).toBeUndefined();
     expect(rowOf(result, "Units", "u5").classification).toBe("create");
     // Code, kind and standard are fixed after create.
     const update = review({ Units: [{ ...UNIT_KG, action: "update", code: "kilo" }] }, { Units: [UNIT_KG] });
@@ -261,3 +267,70 @@ describe("Phase 2 review rules", () => {
     });
   });
 });
+
+describe("a Units row that names a standard unit the business has (QOS-200 follow-up 2)", () => {
+  const template = { keysVerified: false, isExport: false };
+  const UNIT_BOX: Row = { unit_key: "unit_box", qos_unit_id: "unit_box", action: "skip", code: "box", name: "Box", name_ar: "صندوق", standard_code: "", quantity_kind: "PACK", decimal_places: "0", active: "TRUE", expected_revision: TOKEN };
+  const kgRow = (key: string, values: Row = {}) => ({ unit_key: key, action: "create", name: "kg", quantity_kind: "MASS", decimal_places: "3", active: "TRUE", ...values });
+  const units = (rows: Row[], records: Row[] = [UNIT_KG, UNIT_G], decisions: Parameters<typeof reviewWorkbook>[2] = [], typedLinks: Array<{ entityType: string; sourceKey: string; targetPublicId: string }> = []) =>
+    reviewWorkbook(qosInput({ Units: rows }, template), snapshotFrom({ records: { ...seedRecords(), Units: records }, typedLinks }), decisions);
+
+  it("resolves the row to that unit by code or exact English name, with no decision, on every upload", () => {
+    for (const values of [{}, { name: "Kilogram" }, { name: "KG" }, { name: "Kilo", standard_code: "kg" }]) {
+      const result = units([kgRow("u-kg", values)]);
+      const unit = rowOf(result, "Units", "u-kg");
+      expect(unit.identity, JSON.stringify(values)).toMatchObject({ via: "standard_code", targetPublicId: "unit_kg" });
+      expect(unit.classification, JSON.stringify(values)).toBe(values.name === "Kilo" ? "update" : "unchanged");
+      expect(result.counts.conflicting).toBe(0);
+    }
+    const gram = units([{ unit_key: "u-g", action: "create", name: "Gram", standard_code: "g", quantity_kind: "MASS", decimal_places: "0", active: "TRUE" }]);
+    expect(rowOf(gram, "Units", "u-g")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ via: "standard_code", targetPublicId: "unit_g" }) });
+    // A key-only update row without a QOS id is that unit too.
+    const update = units([{ unit_key: "u-kg", action: "update", name: "kg", decimal_places: "3" }]);
+    expect(rowOf(update, "Units", "u-kg")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ via: "standard_code", targetPublicId: "unit_kg" }) });
+    const places = units([{ unit_key: "u-kg", action: "update", name: "kg", decimal_places: "2" }]);
+    expect(rowOf(places, "Units", "u-kg")).toMatchObject({ classification: "update", changes: [expect.objectContaining({ column: "decimal_places", before: "3", after: "2" })] });
+  });
+
+  it("anchors a skip row, so an ingredient that names its key uses that unit", () => {
+    const result = reviewWorkbook(
+      qosInput(
+        {
+          Units: [{ unit_key: "u-kg", action: "skip", name: "kg" }],
+          Ingredients: [{ ingredient_key: "i-flour", action: "create", name_en: "Flour", ingredient_type: "PURCHASED", storage_unit_key: "u-kg", recipe_unit_key: "u-kg", recipe_units_per_storage_unit: "1", active: "TRUE" }],
+        },
+        template,
+      ),
+      snapshotFrom({ records: { ...seedRecords(), Units: [UNIT_KG, UNIT_G] } }),
+    );
+    expect(rowOf(result, "Units", "u-kg")).toMatchObject({ classification: "skipped", identity: expect.objectContaining({ targetPublicId: "unit_kg" }) });
+    const flour = rowOf(result, "Ingredients", "i-flour");
+    expect(flour.classification).toBe("create");
+    expect(flour.after).toMatchObject({ storage_unit_key: "unit_kg", recipe_unit_key: "unit_kg" });
+  });
+
+  it("still asks when the business lacks the standard unit and a custom unit has its name, and a live link wins", () => {
+    const customGram: Row = { ...UNIT_BOX, unit_key: "unit_gram", qos_unit_id: "unit_gram", code: "gram", name: "Gram", name_ar: "غرام" };
+    const loose = units([{ unit_key: "u-g", action: "create", name: "Gram", quantity_kind: "MASS", decimal_places: "0", active: "TRUE" }], [UNIT_KG, customGram]);
+    const gram = rowOf(loose, "Units", "u-g");
+    expect(gram).toMatchObject({ classification: "conflicting", candidates: [expect.objectContaining({ publicId: "unit_gram" })] });
+    expect(gram.diagnostics).toContainEqual(expect.objectContaining({ code: "name_collision" }));
+    const linked = units([kgRow("u-kg")], [UNIT_KG, UNIT_G, UNIT_BOX], [], [{ entityType: "unit", sourceKey: "u-kg", targetPublicId: "unit_box" }]);
+    expect(rowOf(linked, "Units", "u-kg").identity).toMatchObject({ via: "source_link", targetPublicId: "unit_box" });
+  });
+
+  it("keeps a Match existing decision that names the same unit and rejects any other choice", () => {
+    const decide = (decision: Parameters<typeof reviewWorkbook>[2][number]) => rowOf(units([kgRow("u-kg")], [UNIT_KG, UNIT_G], [decision]), "Units", "u-kg");
+    const same = decide({ kind: "match_existing", sheet: "Units", row: 7, key: "u-kg", targetPublicId: "unit_kg" });
+    expect(same).toMatchObject({ classification: "unchanged", decision: expect.objectContaining({ kind: "match_existing", targetPublicId: "unit_kg" }) });
+    for (const decision of [
+      { kind: "match_existing" as const, sheet: "Units", row: 7, key: "u-kg", targetPublicId: "unit_g" },
+      { kind: "create_new" as const, sheet: "Units", row: 7, key: "u-kg" },
+    ]) {
+      const rejected = decide(decision);
+      expect(rejected, decision.kind).toMatchObject({ classification: "unchanged", decision: null, identity: expect.objectContaining({ targetPublicId: "unit_kg" }) });
+      expect(rejected.diagnostics).toContainEqual(expect.objectContaining({ code: "decision_rejected", params: expect.objectContaining({ kind: decision.kind, reason: "standard_unit" }) }));
+    }
+  });
+});
+

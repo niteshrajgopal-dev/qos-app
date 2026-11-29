@@ -566,11 +566,13 @@ export function draftCopyOf(snapshot: ReviewSnapshot, sheet: string, record: Row
   return match?.[0] ?? null;
 }
 
-/** Existing standard units a new Units row would add again: candidates, never a target. */
-export function standardUnitCandidates(snapshot: ReviewSnapshot, values: Row): ReviewCandidate[] {
+/**
+ * The tenant's unit a Units row names by standard code or exact English
+ * name (D11). A business has at most one unit per standard code, so the code
+ * identifies that record as exactly as a QOS id does.
+ */
+export function standardUnitTarget(snapshot: ReviewSnapshot, values: Row): string | null {
   const standard = standardUnitOfRow(values);
-  if (!standard) return [];
-  return [...snapshot.records.Units.entries()]
-    .filter(([, row]) => row.standard_code === standard.code)
-    .map(([publicId]) => candidateOf(snapshot, "Units", publicId, "name_collision"));
+  if (!standard) return null;
+  return [...snapshot.records.Units.entries()].find(([, row]) => row.standard_code === standard.code)?.[0] ?? null;
 }

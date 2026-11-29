@@ -32,7 +32,7 @@ import {
 } from "@/lib/workbook/validation/model";
 import { computeFieldDecisions, isDeferredColumn } from "@/lib/workbook/validation/capability";
 import { ACTIVE_FLAG_SHEETS, ARCHIVE_OPERATION_SHEETS, isDraftRecipeRecord, RECIPE_CHILD_SHEETS, standardUnitOfRow } from "@/lib/workbook/phase2-values";
-import { draftCopyOf, enforcePhase2, familyOfRecipeRow, referenced, standardUnitCandidates } from "@/lib/workbook/validation/phase2-review";
+import { draftCopyOf, enforcePhase2, familyOfRecipeRow, referenced, standardUnitTarget } from "@/lib/workbook/validation/phase2-review";
 import { checkApplyParity, checkConditionalInputs, checkService, deferredFieldsOf, dropImportStatus, typeRow, type ServiceContext } from "@/lib/workbook/validation/rules";
 import { idColumnOf, RECIPE_FAMILY_LINKS, type ReviewSnapshot } from "@/lib/workbook/validation/snapshot";
 import { addDiagnostic, fromSource, hasErrors, type WorkRow } from "@/lib/workbook/validation/work";
@@ -49,9 +49,13 @@ import { addDiagnostic, fromSource, hasErrors, type WorkRow } from "@/lib/workbo
    service-parity rules refuse what apply cannot do (QOS-217). qos200.1: the
    Phase 2 sheets are reviewed for apply (QOS-200). qos200.2: a key moved to
    an open recipe draft is followed only by the plan that moved it; a new
-   upload chooses the draft (QOS-200 follow-up). A plan reviewed under an
-   older version must be re-reviewed before apply. */
-export const REVIEW_ENGINE_VERSION = "qos200.2";
+   upload chooses the draft (QOS-200 follow-up). qos200.3: a Units row
+   naming a standard unit resolves to the tenant's unit by code; a recipe key
+   whose linked version or child was discarded falls back to the family's
+   current approved version and its natural counterpart (QOS-200 follow-up
+   2). A plan reviewed under an older version must be re-reviewed before
+   apply. */
+export const REVIEW_ENGINE_VERSION = "qos200.3";
 
 type Row = Record<string, string>;
 
@@ -338,6 +342,26 @@ function followTypedLink(engine: Engine, work: WorkRow, linked: string, decision
   return "resolved";
 }
 
+/**
+ * QOS-200 follow-up 2: a Units row naming a standard unit the business
+ * already has is that unit (D11), with no decision and no link. A Match
+ * existing on that unit is kept; any other choice would add a second unit of
+ * the same code, which the unit service refuses.
+ */
+function resolveStandardUnit(engine: Engine, work: WorkRow, decision: RowDecision | undefined): "resolved" | null {
+  if (work.sheet !== "Units") return null;
+  // A skip row's cells are not typed; the code and name are read as written.
+  const publicId = standardUnitTarget(engine.snapshot, work.op === "skip" ? work.input.values : work.typed);
+  if (!publicId) return null;
+  if (decision?.kind === "match_existing" && decision.targetPublicId === publicId) {
+    work.decision = decision;
+  } else if (decision?.kind === "match_existing" || decision?.kind === "create_new") {
+    rejectDecision(work, decision, "standard_unit");
+  }
+  setTarget(work, publicId, "standard_code", recordsOf(engine, "Units").get(publicId));
+  return "resolved";
+}
+
 function resolveEntityTarget(engine: Engine, work: WorkRow, decision: RowDecision | undefined): "resolved" | "settled" {
   const isCreate = work.op === "create";
   const id = namedId(engine, work);
@@ -352,6 +376,8 @@ function resolveEntityTarget(engine: Engine, work: WorkRow, decision: RowDecisio
     if (typedLinked) {
       return followTypedLink(engine, work, typedLinked, decision);
     }
+    const standard = resolveStandardUnit(engine, work, decision);
+    if (standard) return standard;
     if (decision?.kind === "match_existing") {
       return applyMatchDecision(engine, work, decision) ? "resolved" : resolveCreateConflicts(engine, work, undefined);
     }
@@ -386,12 +412,15 @@ function resolveEntityTarget(engine: Engine, work: WorkRow, decision: RowDecisio
     return "resolved";
   }
   if (work.op === "skip") {
-    return "settled";
+    // A skipped standard unit still anchors the rows that name its key.
+    return resolveStandardUnit(engine, work, undefined) ?? "settled";
   }
   const typedLinked = typedLinkTarget(engine, work);
   if (typedLinked) {
     return followTypedLink(engine, work, typedLinked, decision);
   }
+  const standard = resolveStandardUnit(engine, work, decision);
+  if (standard) return standard;
   if (decision?.kind === "match_existing" && applyMatchDecision(engine, work, decision)) {
     return "resolved";
   }
@@ -411,19 +440,14 @@ function resolveEntityTarget(engine: Engine, work: WorkRow, decision: RowDecisio
 }
 
 /**
- * Existing records a new row could be: loose name matches in scope, plus
- * (QOS-200) an existing standard unit of the same code. A Recipes row whose
- * family is already known is a new version of it, not a name collision.
+ * Existing records a new row could be: loose name matches in scope. A
+ * standard unit the business has is resolved by its code before this (QOS-200
+ * follow-up 2). A Recipes row whose family is already known is a new version
+ * of it, not a name collision.
  */
 function createCandidates(engine: Engine, work: WorkRow) {
   if (work.sheet === "Recipes" && familyOfRecipeRow(work, engine.snapshot, engine.input.keysVerified)) return [];
-  const candidates = nameCandidates(engine.snapshot, work.sheet, parentPublicId(work), work.input.values);
-  if (work.sheet === "Units") {
-    for (const candidate of standardUnitCandidates(engine.snapshot, work.typed)) {
-      if (!candidates.some((entry) => entry.publicId === candidate.publicId)) candidates.push(candidate);
-    }
-  }
-  return candidates;
+  return nameCandidates(engine.snapshot, work.sheet, parentPublicId(work), work.input.values);
 }
 
 /** A create row is a Create only when nothing existing could be the same record; otherwise it waits for a decision. */

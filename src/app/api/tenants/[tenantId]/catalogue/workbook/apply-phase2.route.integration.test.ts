@@ -997,31 +997,78 @@ integrationDescribe("Phase 2 workbook apply (DB)", () => {
     }
   });
 
-  it("remembers a Match existing decision on a standard unit through a typed link, so a re-upload does not conflict again", async () => {
+  it("standard units named by code or English name resolve to the tenant's units without a decision, an apply or a link, on every upload", async () => {
     const fx = await seed();
     const { tenantId, admin } = fx;
     const kg = await createUnit(db, tenantId, admin, ADMIN, { source: "standard", standardCode: "kg" });
-    const bytes = await templateBytes(tenantId, { Units: [{ unit_key: "u-kg-2", action: "create", name: "kg", quantity_kind: "MASS", decimal_places: "3", active: "TRUE" }] });
+    const g = await createUnit(db, tenantId, admin, ADMIN, { source: "standard", standardCode: "g" });
+    const bytes = await templateBytes(tenantId, {
+      Units: [
+        { unit_key: "QA200-U-BOX", action: "create", code: "box6", name: "Box of 6", name_ar: "علبة ٦", quantity_kind: "PACK", decimal_places: "0", active: "TRUE" },
+        { unit_key: "QA200-U-KG", action: "create", name: "kg", quantity_kind: "MASS", decimal_places: "3", active: "TRUE" },
+        { unit_key: "QA200-U-G", action: "create", name: "Gram", standard_code: "g", quantity_kind: "MASS", decimal_places: "0", active: "TRUE" },
+      ],
+      Suppliers: [{ supplier_key: "QA200-S-1", action: "create", name: "QA farm", active: "TRUE" }],
+    });
+    const expectStandard = (result: WorkbookReviewResult) => {
+      expect(row(result, "Units", "QA200-U-KG")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ via: "standard_code", targetPublicId: kg.publicId }) });
+      expect(row(result, "Units", "QA200-U-G")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ via: "standard_code", targetPublicId: g.publicId }) });
+      expect(result.counts.conflicting).toBe(0);
+      expect(result.readiness.blockers).not.toContain("conflicting");
+    };
+
+    // Two uploads with nothing applied in between: the standard units are known both times.
+    for (let round = 0; round < 2; round += 1) {
+      const previewed = await ok(await previewAs(ADMIN, tenantId, bytes));
+      expectStandard(previewed);
+      expect(row(previewed, "Units", "QA200-U-BOX").classification).toBe("create");
+      expect(row(previewed, "Suppliers", "QA200-S-1").classification).toBe("create");
+    }
+
+    const applied = await ok(await applyAs(ADMIN, tenantId, await completeReview(tenantId, await ok(await previewAs(ADMIN, tenantId, bytes)))));
+    expect(applied.plan.status).toBe("applied");
+    const again = await ok(await previewAs(ADMIN, tenantId, bytes));
+    expectStandard(again);
+    expect(again.rows.filter((entry) => entry.classification !== "unchanged").map((entry) => [entry.sheet, entry.key, entry.classification])).toEqual([]);
+    // Only the records the apply created got a link; the standard units need none.
+    const links = await db.select().from(workbookSourceLinks).where(eq(workbookSourceLinks.tenantId, tenantId));
+    expect(links.map((link) => [link.entityType, link.sourceKey]).sort()).toEqual([
+      ["supplier", "QA200-S-1"],
+      ["unit", "QA200-U-BOX"],
+    ]);
+    expect((await listUnits(db, tenantId)).units).toHaveLength(3);
+
+    // Another file naming kg under another key is that unit too, at its first upload.
+    const other = await ok(await previewAs(ADMIN, tenantId, await templateBytes(tenantId, { Units: [{ unit_key: "QA200-V14-U-KG", action: "create", name: "kg", quantity_kind: "MASS", decimal_places: "3", active: "TRUE" }] })));
+    expect(row(other, "Units", "QA200-V14-U-KG")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ via: "standard_code", targetPublicId: kg.publicId }) });
+  });
+
+  it("remembers a Match existing decision on a custom unit through a typed link, so a re-upload does not conflict again", async () => {
+    const fx = await seed();
+    const { tenantId, admin } = fx;
+    const box = await createUnit(db, tenantId, admin, ADMIN, { source: "custom", code: "box12", nameEn: "Box of 12", nameAr: "صندوق ١٢", quantityKind: "pack", decimalPlaces: 0 });
+    const bytes = await templateBytes(tenantId, { Units: [{ unit_key: "u-box-2", action: "create", code: "box12", name: "Box of 12", name_ar: "صندوق ١٢", quantity_kind: "PACK", decimal_places: "0", active: "TRUE" }] });
 
     const previewed = await ok(await previewAs(ADMIN, tenantId, bytes));
-    const unitRow = row(previewed, "Units", "u-kg-2");
-    expect(unitRow).toMatchObject({ classification: "conflicting", candidates: [expect.objectContaining({ publicId: kg.publicId })] });
-    const decided = await completeReview(tenantId, previewed, [{ kind: "match_existing", sheet: "Units", row: unitRow.row, key: "u-kg-2", targetPublicId: kg.publicId }]);
-    expect(row(decided, "Units", "u-kg-2")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: kg.publicId }) });
+    const unitRow = row(previewed, "Units", "u-box-2");
+    expect(unitRow).toMatchObject({ classification: "conflicting", candidates: [expect.objectContaining({ publicId: box.publicId })] });
+    const decided = await completeReview(tenantId, previewed, [{ kind: "match_existing", sheet: "Units", row: unitRow.row, key: "u-box-2", targetPublicId: box.publicId }]);
+    expect(row(decided, "Units", "u-box-2")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: box.publicId }) });
     const applied = await ok(await applyAs(ADMIN, tenantId, decided));
     expect(applied.plan.status).toBe("applied");
-    expect(row(applied, "Units", "u-kg-2").apply).toMatchObject({
+    expect(row(applied, "Units", "u-box-2").apply).toMatchObject({
       state: "not_applied",
-      result: { reason: "unchanged", links: [expect.objectContaining({ entityType: "unit", sourceKey: "u-kg-2", targetPublicId: kg.publicId })] },
+      result: { reason: "unchanged", links: [expect.objectContaining({ entityType: "unit", sourceKey: "u-box-2", targetPublicId: box.publicId })] },
     });
-    expect(await linkTarget("unit", "u-kg-2")).toEqual([kg.publicId]);
+    expect(await linkTarget("unit", "u-box-2")).toEqual([box.publicId]);
     expect((await listUnits(db, tenantId)).units).toHaveLength(1);
 
     // The next upload of the same file resolves the key through the link: unchanged, no conflict, nothing to decide.
     const again = await ok(await previewAs(ADMIN, tenantId, bytes));
-    expect(row(again, "Units", "u-kg-2")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: kg.publicId, via: "source_link" }) });
+    expect(row(again, "Units", "u-box-2")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: box.publicId, via: "source_link" }) });
     expect(again.readiness.blockers).not.toContain("conflicting");
   });
+
   it("a dependency refusal fails only its row, with the real reason and counts instead of a concurrency message", async () => {
     const { fx, applied } = await applyFirst();
     const { tenantId } = fx;
