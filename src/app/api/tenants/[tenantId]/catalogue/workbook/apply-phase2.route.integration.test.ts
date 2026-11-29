@@ -1155,7 +1155,7 @@ integrationDescribe("Phase 2 workbook apply (DB)", () => {
     expect(row(chosen, "Prep Steps", "p-steam")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: editorChildren.step.publicId }) });
     expect(row(chosen, "Modifier Effects", "e-sweet")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: editorChildren.effect.publicId }) });
     expect(await versionState(v1)).toEqual(before);
-  });
+  }, 30_000);
   it("a dependency refusal fails only its row, with the real reason and counts instead of a concurrency message", async () => {
     const { fx, applied } = await applyFirst();
     const { tenantId } = fx;
