@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { reviewWorkbook, REVIEW_ENGINE_VERSION } from "@/lib/workbook/validation/review";
 import { snapshotHashOf } from "@/lib/workbook/validation/snapshot";
 import { seedRecords, snapshotFrom, qosInput } from "@/lib/workbook/validation/test-support";
-import type { ReviewRow, WorkbookReview } from "@/lib/workbook/validation/model";
+import type { PlanDecision, ReviewRow, WorkbookReview } from "@/lib/workbook/validation/model";
 
 /* QOS-200 review rules of the Phase 2 sheets, pure (no database): the active
    flag, standard units (D11), the recipe draft policy (D4) and the
@@ -272,11 +272,11 @@ describe("a Units row that names a standard unit the business has (QOS-200 follo
   const template = { keysVerified: false, isExport: false };
   const UNIT_BOX: Row = { unit_key: "unit_box", qos_unit_id: "unit_box", action: "skip", code: "box", name: "Box", name_ar: "صندوق", standard_code: "", quantity_kind: "PACK", decimal_places: "0", active: "TRUE", expected_revision: TOKEN };
   const kgRow = (key: string, values: Row = {}) => ({ unit_key: key, action: "create", name: "kg", quantity_kind: "MASS", decimal_places: "3", active: "TRUE", ...values });
-  const units = (rows: Row[], records: Row[] = [UNIT_KG, UNIT_G], decisions: Parameters<typeof reviewWorkbook>[2] = [], typedLinks: Array<{ entityType: string; sourceKey: string; targetPublicId: string }> = []) =>
+  const units = (rows: Row[], records: Row[] = [UNIT_KG, UNIT_G], decisions: PlanDecision[] = [], typedLinks: Array<{ entityType: string; sourceKey: string; targetPublicId: string }> = []) =>
     reviewWorkbook(qosInput({ Units: rows }, template), snapshotFrom({ records: { ...seedRecords(), Units: records }, typedLinks }), decisions);
 
   it("resolves the row to that unit by code or exact English name, with no decision, on every upload", () => {
-    for (const values of [{}, { name: "Kilogram" }, { name: "KG" }, { name: "Kilo", standard_code: "kg" }]) {
+    for (const values of [{}, { name: "Kilogram" }, { name: "KG" }, { name: "Kilo", standard_code: "kg" }] as Row[]) {
       const result = units([kgRow("u-kg", values)]);
       const unit = rowOf(result, "Units", "u-kg");
       expect(unit.identity, JSON.stringify(values)).toMatchObject({ via: "standard_code", targetPublicId: "unit_kg" });
@@ -320,7 +320,7 @@ describe("a Units row that names a standard unit the business has (QOS-200 follo
   });
 
   it("keeps a Match existing decision that names the same unit and rejects any other choice", () => {
-    const decide = (decision: Parameters<typeof reviewWorkbook>[2][number]) => rowOf(units([kgRow("u-kg")], [UNIT_KG, UNIT_G], [decision]), "Units", "u-kg");
+    const decide = (decision: PlanDecision) => rowOf(units([kgRow("u-kg")], [UNIT_KG, UNIT_G], [decision]), "Units", "u-kg");
     const same = decide({ kind: "match_existing", sheet: "Units", row: 7, key: "u-kg", targetPublicId: "unit_kg" });
     expect(same).toMatchObject({ classification: "unchanged", decision: expect.objectContaining({ kind: "match_existing", targetPublicId: "unit_kg" }) });
     for (const decision of [
