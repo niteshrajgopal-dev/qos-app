@@ -32,7 +32,17 @@ import {
 } from "@/lib/workbook/validation/model";
 import { computeFieldDecisions, isDeferredColumn } from "@/lib/workbook/validation/capability";
 import { ACTIVE_FLAG_SHEETS, ARCHIVE_OPERATION_SHEETS, isDraftRecipeRecord, RECIPE_CHILD_SHEETS, standardUnitOfRow } from "@/lib/workbook/phase2-values";
-import { draftCopyOf, enforcePhase2, familyOfRecipeRow, referenced, standardUnitCandidates } from "@/lib/workbook/validation/phase2-review";
+import {
+  childOnVersion,
+  childShapeOfRow,
+  currentApprovedVersion,
+  draftCopyOf,
+  enforcePhase2,
+  familyOfRecipeRow,
+  openDraftOf,
+  referenced,
+  standardUnitTarget,
+} from "@/lib/workbook/validation/phase2-review";
 import { checkApplyParity, checkConditionalInputs, checkService, deferredFieldsOf, dropImportStatus, typeRow, type ServiceContext } from "@/lib/workbook/validation/rules";
 import { idColumnOf, RECIPE_FAMILY_LINKS, type ReviewSnapshot } from "@/lib/workbook/validation/snapshot";
 import { addDiagnostic, fromSource, hasErrors, type WorkRow } from "@/lib/workbook/validation/work";
@@ -49,9 +59,13 @@ import { addDiagnostic, fromSource, hasErrors, type WorkRow } from "@/lib/workbo
    service-parity rules refuse what apply cannot do (QOS-217). qos200.1: the
    Phase 2 sheets are reviewed for apply (QOS-200). qos200.2: a key moved to
    an open recipe draft is followed only by the plan that moved it; a new
-   upload chooses the draft (QOS-200 follow-up). A plan reviewed under an
-   older version must be re-reviewed before apply. */
-export const REVIEW_ENGINE_VERSION = "qos200.2";
+   upload chooses the draft (QOS-200 follow-up). qos200.3: a Units row
+   naming a standard unit resolves to the tenant's unit by code; a recipe key
+   whose linked version or child was discarded falls back to the family's
+   current approved version and its natural counterpart (QOS-200 follow-up
+   2). A plan reviewed under an older version must be re-reviewed before
+   apply. */
+export const REVIEW_ENGINE_VERSION = "qos200.3";
 
 type Row = Record<string, string>;
 
@@ -338,6 +352,94 @@ function followTypedLink(engine: Engine, work: WorkRow, linked: string, decision
   return "resolved";
 }
 
+/**
+ * QOS-200 follow-up 2: a Units row naming a standard unit the business
+ * already has is that unit (D11), with no decision and no link. A Match
+ * existing on that unit is kept; any other choice would add a second unit of
+ * the same code, which the unit service refuses.
+ */
+function resolveStandardUnit(engine: Engine, work: WorkRow, decision: RowDecision | undefined): "resolved" | null {
+  if (work.sheet !== "Units") return null;
+  // A skip row's cells are not typed; the code and name are read as written.
+  const publicId = standardUnitTarget(engine.snapshot, work.op === "skip" ? work.input.values : work.typed);
+  if (!publicId) return null;
+  if (decision?.kind === "match_existing" && decision.targetPublicId === publicId) {
+    work.decision = decision;
+  } else if (decision?.kind === "match_existing" || decision?.kind === "create_new") {
+    rejectDecision(work, decision, "standard_unit");
+  }
+  setTarget(work, publicId, "standard_code", recordsOf(engine, "Units").get(publicId));
+  return "resolved";
+}
+
+/**
+ * QOS-200 follow-up 2: a recipe key whose linked version, line, step or
+ * effect is no longer exported (its draft was discarded) still names its
+ * family. A Recipes row addresses the family's current approved version, as
+ * before the draft existed; with no approved version left, the open draft is
+ * the choice. A line, step or effect addresses its counterpart on the version
+ * its recipe row resolves to, by the natural key of what the key named (or,
+ * without it, of the row). Nothing found: today's rules apply.
+ */
+function recoverRecipeKey(engine: Engine, work: WorkRow, decision: RowDecision | undefined): "resolved" | "settled" | null {
+  const stale = engine.snapshot.staleLinks.get(work.sheet)?.get(work.key);
+  if (!stale) return null;
+  if (work.sheet === "Recipes") return recoverRecipeVersion(engine, work, decision);
+  if (RECIPE_CHILD_SHEETS.has(work.sheet)) return recoverRecipeChild(engine, work, stale, decision);
+  return null;
+}
+
+function recoverRecipeVersion(engine: Engine, work: WorkRow, decision: RowDecision | undefined): "resolved" | "settled" | null {
+  const family = familyOfRecipeRow(work, engine.snapshot, engine.input.keysVerified);
+  if (!family) return null;
+  const current = currentApprovedVersion(engine.snapshot, family);
+  if (current) {
+    if (decision?.kind === "match_existing" && openDraftChoice(engine, work, current, decision.targetPublicId)) {
+      // The operator chose the family's open draft for this row.
+      work.frozenSource = current;
+      if (applyMatchDecision(engine, work, decision)) return "resolved";
+      work.frozenSource = undefined;
+    }
+    return keepLinkedTarget(engine, work, current, "source_link", decision);
+  }
+  const draft = openDraftOf(engine.snapshot, family);
+  if (!draft) return null;
+  if (decision?.kind === "match_existing" && decision.targetPublicId === draft && applyMatchDecision(engine, work, decision)) return "resolved";
+  if (decision) rejectDecision(work, decision, "linked");
+  // A human-owned draft is never patched silently: the operator chooses it.
+  conflict(work, "existing_record_conflict", [candidateOf(engine.snapshot, "Recipes", draft, "name_collision")], { reason: "draft_exists" });
+  return "settled";
+}
+
+function recoverRecipeChild(engine: Engine, work: WorkRow, stale: string, decision: RowDecision | undefined): "resolved" | "settled" | null {
+  const version = work.endpoints.recipe_version_key;
+  if (!version) {
+    // The recipe row waits for a decision: this row waits with it, and is blocked by it.
+    const parent = work.edges.find((edge) => edge.column === "recipe_version_key")?.target;
+    if (!parent || parent.identity.targetPublicId || parent.classification !== "conflicting") return null;
+    work.classification = "update";
+    work.operation = "update";
+    return "settled";
+  }
+  const family = engine.snapshot.records.Recipes.get(version)?.recipe_key;
+  const facts = engine.snapshot.staleChildren.get(stale);
+  const shape = facts ? (facts.family === family ? facts : null) : childShapeOfRow(work, engine.snapshot);
+  const counterpart = shape ? childOnVersion(engine.snapshot, work.sheet, shape, version) : null;
+  if (!counterpart) return null;
+  return keepLinkedTarget(engine, work, counterpart, "endpoints", decision);
+}
+
+/** A target QOS knows for this key: a decision naming it is kept, any other is rejected (as for a typed link). */
+function keepLinkedTarget(engine: Engine, work: WorkRow, publicId: string, via: "source_link" | "endpoints", decision: RowDecision | undefined): "resolved" {
+  if (decision?.kind === "match_existing" && decision.targetPublicId === publicId) {
+    work.decision = decision;
+  } else if (decision) {
+    rejectDecision(work, decision, "linked");
+  }
+  setTarget(work, publicId, via, recordsOf(engine, work.sheet).get(publicId));
+  return "resolved";
+}
+
 function resolveEntityTarget(engine: Engine, work: WorkRow, decision: RowDecision | undefined): "resolved" | "settled" {
   const isCreate = work.op === "create";
   const id = namedId(engine, work);
@@ -352,6 +454,10 @@ function resolveEntityTarget(engine: Engine, work: WorkRow, decision: RowDecisio
     if (typedLinked) {
       return followTypedLink(engine, work, typedLinked, decision);
     }
+    const standard = resolveStandardUnit(engine, work, decision);
+    if (standard) return standard;
+    const recovered = recoverRecipeKey(engine, work, decision);
+    if (recovered) return recovered;
     if (decision?.kind === "match_existing") {
       return applyMatchDecision(engine, work, decision) ? "resolved" : resolveCreateConflicts(engine, work, undefined);
     }
@@ -386,12 +492,17 @@ function resolveEntityTarget(engine: Engine, work: WorkRow, decision: RowDecisio
     return "resolved";
   }
   if (work.op === "skip") {
-    return "settled";
+    // A skipped standard unit still anchors the rows that name its key.
+    return resolveStandardUnit(engine, work, undefined) ?? "settled";
   }
   const typedLinked = typedLinkTarget(engine, work);
   if (typedLinked) {
     return followTypedLink(engine, work, typedLinked, decision);
   }
+  const standard = resolveStandardUnit(engine, work, decision);
+  if (standard) return standard;
+  const recovered = recoverRecipeKey(engine, work, decision);
+  if (recovered) return recovered;
   if (decision?.kind === "match_existing" && applyMatchDecision(engine, work, decision)) {
     return "resolved";
   }
@@ -411,19 +522,14 @@ function resolveEntityTarget(engine: Engine, work: WorkRow, decision: RowDecisio
 }
 
 /**
- * Existing records a new row could be: loose name matches in scope, plus
- * (QOS-200) an existing standard unit of the same code. A Recipes row whose
- * family is already known is a new version of it, not a name collision.
+ * Existing records a new row could be: loose name matches in scope. A
+ * standard unit the business has is resolved by its code before this (QOS-200
+ * follow-up 2). A Recipes row whose family is already known is a new version
+ * of it, not a name collision.
  */
 function createCandidates(engine: Engine, work: WorkRow) {
   if (work.sheet === "Recipes" && familyOfRecipeRow(work, engine.snapshot, engine.input.keysVerified)) return [];
-  const candidates = nameCandidates(engine.snapshot, work.sheet, parentPublicId(work), work.input.values);
-  if (work.sheet === "Units") {
-    for (const candidate of standardUnitCandidates(engine.snapshot, work.typed)) {
-      if (!candidates.some((entry) => entry.publicId === candidate.publicId)) candidates.push(candidate);
-    }
-  }
-  return candidates;
+  return nameCandidates(engine.snapshot, work.sheet, parentPublicId(work), work.input.values);
 }
 
 /** A create row is a Create only when nothing existing could be the same record; otherwise it waits for a decision. */

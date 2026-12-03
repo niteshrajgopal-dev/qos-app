@@ -142,7 +142,8 @@ export type ReviewIdentity = {
   keyVerified: boolean;
   targetPublicId: string | null;
   targetRevision: string | null;
-  via: "qos_id" | "source_link" | "decision" | "endpoints" | null;
+  /** `standard_code`: a Units row naming a standard unit the business has, identified by its code (D11). */
+  via: "qos_id" | "source_link" | "decision" | "endpoints" | "standard_code" | null;
 };
 
 export type ReviewProvenance = NonNullable<WorkbookRow["source"]>;

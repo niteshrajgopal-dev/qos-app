@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { reviewWorkbook, REVIEW_ENGINE_VERSION } from "@/lib/workbook/validation/review";
 import { snapshotHashOf } from "@/lib/workbook/validation/snapshot";
 import { seedRecords, snapshotFrom, qosInput } from "@/lib/workbook/validation/test-support";
-import type { ReviewRow, WorkbookReview } from "@/lib/workbook/validation/model";
+import type { PlanDecision, ReviewRow, WorkbookReview } from "@/lib/workbook/validation/model";
 
 /* QOS-200 review rules of the Phase 2 sheets, pure (no database): the active
    flag, standard units (D11), the recipe draft policy (D4) and the
@@ -34,8 +34,8 @@ const rowOf = (result: WorkbookReview, sheet: string, key: string): ReviewRow =>
 const errors = (row: ReviewRow) => row.diagnostics.filter((entry) => entry.severity === "error").map((entry) => entry.params?.reason ?? entry.code);
 
 describe("Phase 2 review rules", () => {
-  it("is engine qos200.2", () => {
-    expect(REVIEW_ENGINE_VERSION).toBe("qos200.2");
+  it("is engine qos200.3", () => {
+    expect(REVIEW_ENGINE_VERSION).toBe("qos200.3");
   });
 
   it("reads the active flag as archive and restore, and refuses an inactive create", () => {
@@ -55,7 +55,7 @@ describe("Phase 2 review rules", () => {
     expect(errors(rowOf(result, "Suppliers", "s-new"))).toEqual(["create_inactive"]);
   });
 
-  it("adds standard units by code or by name, refuses custom units without code or Arabic name, and offers an existing standard unit", () => {
+  it("adds standard units by code or by name, refuses custom units without code or Arabic name, and resolves an existing standard unit by its code", () => {
     const result = review(
       {
         Units: [
@@ -71,7 +71,13 @@ describe("Phase 2 review rules", () => {
     expect(rowOf(result, "Units", "u1").classification).toBe("create");
     expect(errors(rowOf(result, "Units", "u2"))).toEqual(["code_required"]);
     expect(errors(rowOf(result, "Units", "u3"))).toEqual(["arabic_name_required"]);
-    expect(rowOf(result, "Units", "u4")).toMatchObject({ classification: "conflicting", candidates: [expect.objectContaining({ publicId: "unit_kg" })] });
+    // The business already has kg: the row is that unit (D11), and its new name is an update, not a question.
+    expect(rowOf(result, "Units", "u4")).toMatchObject({
+      classification: "update",
+      identity: expect.objectContaining({ via: "standard_code", targetPublicId: "unit_kg" }),
+      changes: [expect.objectContaining({ column: "name", before: "Kilogram", after: "Kilo" })],
+    });
+    expect(rowOf(result, "Units", "u4").candidates).toBeUndefined();
     expect(rowOf(result, "Units", "u5").classification).toBe("create");
     // Code, kind and standard are fixed after create.
     const update = review({ Units: [{ ...UNIT_KG, action: "update", code: "kilo" }] }, { Units: [UNIT_KG] });
@@ -259,5 +265,198 @@ describe("Phase 2 review rules", () => {
       const base = { records: { ...seedRecords(), ...records }, permittedBranches: [], brandPublicId: "brd_quotes" };
       expect(snapshotHashOf({ ...base, typedLinks: [keyLink] })).toBe(snapshotHashOf({ ...base, typedLinks: [{ ...keyLink, planId: undefined }] }));
     });
+  });
+});
+
+describe("a Units row that names a standard unit the business has (QOS-200 follow-up 2)", () => {
+  const template = { keysVerified: false, isExport: false };
+  const UNIT_BOX: Row = { unit_key: "unit_box", qos_unit_id: "unit_box", action: "skip", code: "box", name: "Box", name_ar: "صندوق", standard_code: "", quantity_kind: "PACK", decimal_places: "0", active: "TRUE", expected_revision: TOKEN };
+  const kgRow = (key: string, values: Row = {}) => ({ unit_key: key, action: "create", name: "kg", quantity_kind: "MASS", decimal_places: "3", active: "TRUE", ...values });
+  const units = (rows: Row[], records: Row[] = [UNIT_KG, UNIT_G], decisions: PlanDecision[] = [], typedLinks: Array<{ entityType: string; sourceKey: string; targetPublicId: string }> = []) =>
+    reviewWorkbook(qosInput({ Units: rows }, template), snapshotFrom({ records: { ...seedRecords(), Units: records }, typedLinks }), decisions);
+
+  it("resolves the row to that unit by code or exact English name, with no decision, on every upload", () => {
+    for (const values of [{}, { name: "Kilogram" }, { name: "KG" }, { name: "Kilo", standard_code: "kg" }] as Row[]) {
+      const result = units([kgRow("u-kg", values)]);
+      const unit = rowOf(result, "Units", "u-kg");
+      expect(unit.identity, JSON.stringify(values)).toMatchObject({ via: "standard_code", targetPublicId: "unit_kg" });
+      expect(unit.classification, JSON.stringify(values)).toBe(values.name === "Kilo" ? "update" : "unchanged");
+      expect(result.counts.conflicting).toBe(0);
+    }
+    const gram = units([{ unit_key: "u-g", action: "create", name: "Gram", standard_code: "g", quantity_kind: "MASS", decimal_places: "0", active: "TRUE" }]);
+    expect(rowOf(gram, "Units", "u-g")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ via: "standard_code", targetPublicId: "unit_g" }) });
+    // A key-only update row without a QOS id is that unit too.
+    const update = units([{ unit_key: "u-kg", action: "update", name: "kg", decimal_places: "3" }]);
+    expect(rowOf(update, "Units", "u-kg")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ via: "standard_code", targetPublicId: "unit_kg" }) });
+    const places = units([{ unit_key: "u-kg", action: "update", name: "kg", decimal_places: "2" }]);
+    expect(rowOf(places, "Units", "u-kg")).toMatchObject({ classification: "update", changes: [expect.objectContaining({ column: "decimal_places", before: "3", after: "2" })] });
+  });
+
+  it("anchors a skip row, so an ingredient that names its key uses that unit", () => {
+    const result = reviewWorkbook(
+      qosInput(
+        {
+          Units: [{ unit_key: "u-kg", action: "skip", name: "kg" }],
+          Ingredients: [{ ingredient_key: "i-flour", action: "create", name_en: "Flour", ingredient_type: "PURCHASED", storage_unit_key: "u-kg", recipe_unit_key: "u-kg", recipe_units_per_storage_unit: "1", active: "TRUE" }],
+        },
+        template,
+      ),
+      snapshotFrom({ records: { ...seedRecords(), Units: [UNIT_KG, UNIT_G] } }),
+    );
+    expect(rowOf(result, "Units", "u-kg")).toMatchObject({ classification: "skipped", identity: expect.objectContaining({ targetPublicId: "unit_kg" }) });
+    const flour = rowOf(result, "Ingredients", "i-flour");
+    expect(flour.classification).toBe("create");
+    expect(flour.after).toMatchObject({ storage_unit_key: "unit_kg", recipe_unit_key: "unit_kg" });
+  });
+
+  it("still asks when the business lacks the standard unit and a custom unit has its name, and a live link wins", () => {
+    const customGram: Row = { ...UNIT_BOX, unit_key: "unit_gram", qos_unit_id: "unit_gram", code: "gram", name: "Gram", name_ar: "غرام" };
+    const loose = units([{ unit_key: "u-g", action: "create", name: "Gram", quantity_kind: "MASS", decimal_places: "0", active: "TRUE" }], [UNIT_KG, customGram]);
+    const gram = rowOf(loose, "Units", "u-g");
+    expect(gram).toMatchObject({ classification: "conflicting", candidates: [expect.objectContaining({ publicId: "unit_gram" })] });
+    expect(gram.diagnostics).toContainEqual(expect.objectContaining({ code: "name_collision" }));
+    const linked = units([kgRow("u-kg")], [UNIT_KG, UNIT_G, UNIT_BOX], [], [{ entityType: "unit", sourceKey: "u-kg", targetPublicId: "unit_box" }]);
+    expect(rowOf(linked, "Units", "u-kg").identity).toMatchObject({ via: "source_link", targetPublicId: "unit_box" });
+  });
+
+  it("keeps a Match existing decision that names the same unit and rejects any other choice", () => {
+    const decide = (decision: PlanDecision) => rowOf(units([kgRow("u-kg")], [UNIT_KG, UNIT_G], [decision]), "Units", "u-kg");
+    const same = decide({ kind: "match_existing", sheet: "Units", row: 7, key: "u-kg", targetPublicId: "unit_kg" });
+    expect(same).toMatchObject({ classification: "unchanged", decision: expect.objectContaining({ kind: "match_existing", targetPublicId: "unit_kg" }) });
+    for (const decision of [
+      { kind: "match_existing" as const, sheet: "Units", row: 7, key: "u-kg", targetPublicId: "unit_g" },
+      { kind: "create_new" as const, sheet: "Units", row: 7, key: "u-kg" },
+    ]) {
+      const rejected = decide(decision);
+      expect(rejected, decision.kind).toMatchObject({ classification: "unchanged", decision: null, identity: expect.objectContaining({ targetPublicId: "unit_kg" }) });
+      expect(rejected.diagnostics).toContainEqual(expect.objectContaining({ code: "decision_rejected", params: expect.objectContaining({ kind: decision.kind, reason: "standard_unit" }) }));
+    }
+  });
+});
+
+describe("a key whose record was discarded (QOS-200 follow-up 2)", () => {
+  const template = { keysVerified: false, isExport: false };
+  const STEP: Row = { prep_step_key: "recs_1", qos_prep_step_id: "recs_1", action: "skip", recipe_version_key: "recv_1", step_number: "1", title: "", instruction: "Steam", expected_minutes: "", checkpoint_required: "", notes: "", expected_revision: TOKEN };
+  const EFFECT: Row = { effect_key: "eff_1", qos_effect_id: "eff_1", action: "skip", modifier_option_key: "opt_oat", recipe_version_key: "recv_1", effect_type: "ADD", target_recipe_line_key: "", ingredient_key: "item_milk", quantity_per_sold_unit: "5", notes: "", expected_revision: TOKEN };
+  const records = { Units: [UNIT_KG, UNIT_G], Ingredients: [ITEM], Recipes: [APPROVED], "Recipe Lines": [LINE], "Prep Steps": [STEP], "Modifier Effects": [EFFECT] };
+  // Every key once named a record of the discarded draft recv_9; only the family link is live.
+  const links = [
+    { entityType: "recipe", sourceKey: "r-latte", targetPublicId: "rec_latte" },
+    { entityType: "recipe_version", sourceKey: "rv-1", targetPublicId: "recv_9" },
+    { entityType: "recipe_line", sourceKey: "l-1", targetPublicId: "recl_9" },
+    { entityType: "prep_step", sourceKey: "s-1", targetPublicId: "recs_9" },
+    { entityType: "modifier_effect", sourceKey: "e-1", targetPublicId: "eff_9" },
+    { entityType: "unit", sourceKey: "u-g", targetPublicId: "unit_g" },
+  ];
+  // A full create row names its yield unit by key; QOS linked that key earlier.
+  const GRAM = { unit_key: "u-g", action: "update", decimal_places: "0" };
+  // What those discarded records were, as the snapshot loader reads them.
+  const staleChildren = [
+    { publicId: "recl_9", family: "rec_latte", ingredient: "item_milk" },
+    { publicId: "recs_9", family: "rec_latte", stepNumber: "1" },
+    { publicId: "eff_9", family: "rec_latte", option: "opt_oat", effectType: "ADD", ingredient: "item_milk", baseIngredient: "" },
+  ];
+  const recipe = (values: Row = {}) => ({ recipe_version_key: "rv-1", action: "update", recipe_key: "r-latte", yield_quantity: "1", ...values });
+  const line = (values: Row = {}) => ({ recipe_line_key: "l-1", action: "update", recipe_version_key: "rv-1", quantity_recipe_units: "200", ...values });
+  const step = (values: Row = {}) => ({ prep_step_key: "s-1", action: "update", recipe_version_key: "rv-1", instruction: "Steam", ...values });
+  const effect = (values: Row = {}) => ({ effect_key: "e-1", action: "update", recipe_version_key: "rv-1", quantity_per_sold_unit: "5", ...values });
+  const run = (sheets: Record<string, Row[]>, options: { records?: Record<string, Row[]>; typedLinks?: typeof links; decisions?: PlanDecision[] } = {}) =>
+    reviewWorkbook(
+      qosInput(sheets, template),
+      snapshotFrom({ records: { ...seedRecords(), ...(options.records ?? records) }, typedLinks: options.typedLinks ?? links, staleChildren }),
+      options.decisions ?? [],
+    );
+
+  it("keeps a link whose record is not exported out of the live links, and out of the snapshot hash", () => {
+    const source = { records: { ...seedRecords(), ...records }, permittedBranches: [], brandPublicId: "brd_quotes" };
+    const snapshot = snapshotFrom({ records: source.records, typedLinks: links });
+    expect(snapshot.typedLinks.get("Recipes")?.has("rv-1")).toBeFalsy();
+    expect(snapshot.staleLinks.get("Recipes")?.get("rv-1")).toBe("recv_9");
+    expect(snapshot.staleLinks.get("Recipe Lines")?.get("l-1")).toBe("recl_9");
+    expect(snapshot.staleLinks.has("Recipes:recipe_key")).toBe(false);
+    const live = links.filter((link) => !link.targetPublicId.endsWith("_9"));
+    expect(snapshotHashOf({ ...source, typedLinks: links })).toBe(snapshotHashOf({ ...source, typedLinks: live }));
+    expect(snapshot.snapshotHash).toBe(snapshotFrom({ records: source.records, typedLinks: live }).snapshotHash);
+  });
+
+  it("points a Recipes row at its family's current approved version: equal is unchanged, a change is an update", () => {
+    const same = rowOf(run({ Recipes: [recipe()] }), "Recipes", "rv-1");
+    expect(same).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: "recv_1", via: "source_link" }) });
+    expect(rowOf(run({ Recipes: [recipe({ yield_quantity: "2" })] }), "Recipes", "rv-1")).toMatchObject({
+      classification: "update",
+      identity: expect.objectContaining({ targetPublicId: "recv_1" }),
+      changes: [expect.objectContaining({ column: "yield_quantity", before: "1", after: "2" })],
+    });
+    const full = recipe({ action: "create", version_number: "1", name: "Latte", target_type: "SOLD_VARIANT", yield_unit_key: "u-g" });
+    expect(rowOf(run({ Units: [GRAM], Recipes: [full] }), "Recipes", "rv-1")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: "recv_1" }) });
+    // The newest approved version is the current one when none is open-ended.
+    const closed = { ...APPROVED, effective_to: "2026-11-20" };
+    const newer = { ...APPROVED, recipe_version_key: "recv_3", qos_recipe_version_id: "recv_3", version_number: "3", effective_from: "2026-11-20", effective_to: "2026-11-25" };
+    expect(rowOf(run({ Recipes: [recipe()] }, { records: { ...records, Recipes: [closed, newer] } }), "Recipes", "rv-1").identity.targetPublicId).toBe("recv_3");
+  });
+
+  it("points line, step and effect keys at their counterparts on that version, from the row or from what the key named", () => {
+    const sheets = { Recipes: [recipe()], "Recipe Lines": [line()], "Prep Steps": [step()], "Modifier Effects": [effect()] };
+    const same = run(sheets);
+    expect(rowOf(same, "Recipe Lines", "l-1")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: "recl_1", via: "endpoints" }) });
+    expect(rowOf(same, "Prep Steps", "s-1")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: "recs_1", via: "endpoints" }) });
+    expect(rowOf(same, "Modifier Effects", "e-1")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: "eff_1", via: "endpoints" }) });
+    expect(rowOf(same, "Recipes", "rv-1").classification).toBe("unchanged");
+    expect(same.counts).toMatchObject({ create: 0, invalid: 0, conflicting: 0 });
+
+    // A changed line makes its recipe row the update that creates the draft.
+    const changed = run({ ...sheets, "Recipe Lines": [line({ quantity_recipe_units: "250" })] });
+    expect(rowOf(changed, "Recipe Lines", "l-1")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: "recl_1" }) });
+    expect(rowOf(changed, "Recipes", "rv-1")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: "recv_1" }) });
+    expect(rowOf(changed, "Recipes", "rv-1").diagnostics).toContainEqual(expect.objectContaining({ code: "recipe_draft_created" }));
+
+    // Without the loader's facts, the row's own values find the counterpart.
+    const fromRow = reviewWorkbook(
+      qosInput({ Recipes: [recipe()], "Prep Steps": [step({ step_number: "1" })] }, template),
+      snapshotFrom({ records: { ...seedRecords(), ...records }, typedLinks: links }),
+    );
+    expect(rowOf(fromRow, "Prep Steps", "s-1")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: "recs_1" }) });
+  });
+
+  it("keeps today's rules when there is no counterpart: a create row adds it, an update row cannot be matched", () => {
+    const create = run({ Recipes: [recipe()], "Prep Steps": [step({ action: "create", step_number: "2", instruction: "Pour" })] }, { records: { ...records, "Prep Steps": [] } });
+    expect(rowOf(create, "Prep Steps", "s-1").classification).toBe("create");
+    // The new step makes the recipe row the update that creates the draft it is added to.
+    expect(rowOf(create, "Recipes", "rv-1")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: "recv_1" }) });
+    const update = run({ Recipes: [recipe()], "Prep Steps": [step({ instruction: "Pour" })] }, { records: { ...records, "Prep Steps": [] } });
+    expect(rowOf(update, "Prep Steps", "s-1").classification).toBe("invalid");
+    expect(errors(rowOf(update, "Prep Steps", "s-1"))).toEqual(["update_requires_id"]);
+  });
+
+  it("makes a change Conflicting with the family's open draft and blocks its children until it is chosen", () => {
+    const withDraft = { ...records, Recipes: [APPROVED, DRAFT] };
+    const sheets = { Recipes: [recipe({ yield_quantity: "2" })], "Recipe Lines": [line({ quantity_recipe_units: "250" })] };
+    expect(rowOf(run({ Recipes: [recipe()] }, { records: withDraft }), "Recipes", "rv-1").classification).toBe("unchanged");
+    const conflicted = run(sheets, { records: withDraft });
+    const parent = rowOf(conflicted, "Recipes", "rv-1");
+    expect(parent).toMatchObject({ classification: "conflicting", candidates: [expect.objectContaining({ publicId: "recv_2" })] });
+    expect(parent.diagnostics).toContainEqual(expect.objectContaining({ code: "existing_record_conflict", params: expect.objectContaining({ reason: "draft_exists" }) }));
+    expect(rowOf(conflicted, "Recipe Lines", "l-1")).toMatchObject({ classification: "blocked" });
+    const chosen = run(sheets, { records: withDraft, decisions: [{ kind: "match_existing", sheet: "Recipes", row: 7, key: "rv-1", targetPublicId: "recv_2" }] });
+    expect(rowOf(chosen, "Recipes", "rv-1")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: "recv_2" }) });
+  });
+
+  it("makes a family with only an open draft Conflicting with that draft", () => {
+    const onlyDraft = { ...records, Recipes: [DRAFT], "Recipe Lines": [], "Prep Steps": [], "Modifier Effects": [] };
+    const sheets = { Recipes: [recipe()], "Recipe Lines": [line()] };
+    const result = run(sheets, { records: onlyDraft });
+    expect(rowOf(result, "Recipes", "rv-1")).toMatchObject({ classification: "conflicting", candidates: [expect.objectContaining({ publicId: "recv_2" })] });
+    expect(rowOf(result, "Recipe Lines", "l-1")).toMatchObject({ classification: "blocked" });
+    const chosen = run({ Recipes: [recipe()] }, { records: onlyDraft, decisions: [{ kind: "match_existing", sheet: "Recipes", row: 7, key: "rv-1", targetPublicId: "recv_2" }] });
+    expect(rowOf(chosen, "Recipes", "rv-1")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: "recv_2" }) });
+  });
+
+  it("keeps today's rules for an unknown family, a blank recipe key and a key QOS never linked", () => {
+    const unknownFamily = run({ Recipes: [recipe({ recipe_key: "r-other" })] });
+    expect(errors(rowOf(unknownFamily, "Recipes", "rv-1"))).toEqual(["update_requires_id"]);
+    const blank = run({ Recipes: [recipe({ recipe_key: "" })] });
+    expect(rowOf(blank, "Recipes", "rv-1").classification).toBe("invalid");
+    const neverLinked = run({ Units: [GRAM], Recipes: [{ ...recipe({ action: "create", name: "Latte", target_type: "SOLD_VARIANT", yield_unit_key: "u-g" }), recipe_version_key: "rv-new" }] });
+    expect(rowOf(neverLinked, "Recipes", "rv-new")).toMatchObject({ classification: "create", identity: expect.objectContaining({ targetPublicId: null }) });
   });
 });

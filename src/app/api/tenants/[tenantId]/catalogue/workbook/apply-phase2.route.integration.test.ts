@@ -13,7 +13,7 @@ import { createUnit, getUnit, listUnits } from "@/lib/inventory/units";
 import { getWarehouse } from "@/lib/inventory/warehouses";
 import type { ActiveStaffMembership } from "@/lib/staff/auth";
 import { getRecipe } from "@/lib/recipes/recipes";
-import { approveVersion, createDraftFromVersion } from "@/lib/recipes/versions";
+import { approveVersion, createDraftFromVersion, updateDraftVersion } from "@/lib/recipes/versions";
 import { flowerTenantFixture } from "@/lib/tenant/fixtures";
 import { createQuotesTwoLocationTenant } from "@/lib/tenant/fixtures-two-locations";
 import { createTenantHierarchy } from "@/lib/tenant/repository";
@@ -997,31 +997,165 @@ integrationDescribe("Phase 2 workbook apply (DB)", () => {
     }
   });
 
-  it("remembers a Match existing decision on a standard unit through a typed link, so a re-upload does not conflict again", async () => {
+  it("standard units named by code or English name resolve to the tenant's units without a decision, an apply or a link, on every upload", async () => {
     const fx = await seed();
     const { tenantId, admin } = fx;
     const kg = await createUnit(db, tenantId, admin, ADMIN, { source: "standard", standardCode: "kg" });
-    const bytes = await templateBytes(tenantId, { Units: [{ unit_key: "u-kg-2", action: "create", name: "kg", quantity_kind: "MASS", decimal_places: "3", active: "TRUE" }] });
+    const g = await createUnit(db, tenantId, admin, ADMIN, { source: "standard", standardCode: "g" });
+    const bytes = await templateBytes(tenantId, {
+      Units: [
+        { unit_key: "QA200-U-BOX", action: "create", code: "box6", name: "Box of 6", name_ar: "علبة ٦", quantity_kind: "PACK", decimal_places: "0", active: "TRUE" },
+        { unit_key: "QA200-U-KG", action: "create", name: "kg", quantity_kind: "MASS", decimal_places: "3", active: "TRUE" },
+        { unit_key: "QA200-U-G", action: "create", name: "Gram", standard_code: "g", quantity_kind: "MASS", decimal_places: "0", active: "TRUE" },
+      ],
+      Suppliers: [{ supplier_key: "QA200-S-1", action: "create", name: "QA farm", active: "TRUE" }],
+    });
+    const expectStandard = (result: WorkbookReviewResult) => {
+      expect(row(result, "Units", "QA200-U-KG")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ via: "standard_code", targetPublicId: kg.publicId }) });
+      expect(row(result, "Units", "QA200-U-G")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ via: "standard_code", targetPublicId: g.publicId }) });
+      expect(result.counts.conflicting).toBe(0);
+      expect(result.readiness.blockers).not.toContain("conflicting");
+    };
+
+    // Two uploads with nothing applied in between: the standard units are known both times.
+    for (let round = 0; round < 2; round += 1) {
+      const previewed = await ok(await previewAs(ADMIN, tenantId, bytes));
+      expectStandard(previewed);
+      expect(row(previewed, "Units", "QA200-U-BOX").classification).toBe("create");
+      expect(row(previewed, "Suppliers", "QA200-S-1").classification).toBe("create");
+    }
+
+    const applied = await ok(await applyAs(ADMIN, tenantId, await completeReview(tenantId, await ok(await previewAs(ADMIN, tenantId, bytes)))));
+    expect(applied.plan.status).toBe("applied");
+    const again = await ok(await previewAs(ADMIN, tenantId, bytes));
+    expectStandard(again);
+    expect(again.rows.filter((entry) => entry.classification !== "unchanged").map((entry) => [entry.sheet, entry.key, entry.classification])).toEqual([]);
+    // Only the records the apply created got a link; the standard units need none.
+    const links = await db.select().from(workbookSourceLinks).where(eq(workbookSourceLinks.tenantId, tenantId));
+    expect(links.map((link) => [link.entityType, link.sourceKey]).sort()).toEqual([
+      ["supplier", "QA200-S-1"],
+      ["unit", "QA200-U-BOX"],
+    ]);
+    expect((await listUnits(db, tenantId)).units).toHaveLength(3);
+
+    // Another file naming kg under another key is that unit too, at its first upload.
+    const other = await ok(await previewAs(ADMIN, tenantId, await templateBytes(tenantId, { Units: [{ unit_key: "QA200-V14-U-KG", action: "create", name: "kg", quantity_kind: "MASS", decimal_places: "3", active: "TRUE" }] })));
+    expect(row(other, "Units", "QA200-V14-U-KG")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ via: "standard_code", targetPublicId: kg.publicId }) });
+  });
+
+  it("remembers a Match existing decision on a custom unit through a typed link, so a re-upload does not conflict again", async () => {
+    const fx = await seed();
+    const { tenantId, admin } = fx;
+    const box = await createUnit(db, tenantId, admin, ADMIN, { source: "custom", code: "box12", nameEn: "Box of 12", nameAr: "صندوق ١٢", quantityKind: "pack", decimalPlaces: 0 });
+    const bytes = await templateBytes(tenantId, { Units: [{ unit_key: "u-box-2", action: "create", code: "box12", name: "Box of 12", name_ar: "صندوق ١٢", quantity_kind: "PACK", decimal_places: "0", active: "TRUE" }] });
 
     const previewed = await ok(await previewAs(ADMIN, tenantId, bytes));
-    const unitRow = row(previewed, "Units", "u-kg-2");
-    expect(unitRow).toMatchObject({ classification: "conflicting", candidates: [expect.objectContaining({ publicId: kg.publicId })] });
-    const decided = await completeReview(tenantId, previewed, [{ kind: "match_existing", sheet: "Units", row: unitRow.row, key: "u-kg-2", targetPublicId: kg.publicId }]);
-    expect(row(decided, "Units", "u-kg-2")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: kg.publicId }) });
+    const unitRow = row(previewed, "Units", "u-box-2");
+    expect(unitRow).toMatchObject({ classification: "conflicting", candidates: [expect.objectContaining({ publicId: box.publicId })] });
+    const decided = await completeReview(tenantId, previewed, [{ kind: "match_existing", sheet: "Units", row: unitRow.row, key: "u-box-2", targetPublicId: box.publicId }]);
+    expect(row(decided, "Units", "u-box-2")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: box.publicId }) });
     const applied = await ok(await applyAs(ADMIN, tenantId, decided));
     expect(applied.plan.status).toBe("applied");
-    expect(row(applied, "Units", "u-kg-2").apply).toMatchObject({
+    expect(row(applied, "Units", "u-box-2").apply).toMatchObject({
       state: "not_applied",
-      result: { reason: "unchanged", links: [expect.objectContaining({ entityType: "unit", sourceKey: "u-kg-2", targetPublicId: kg.publicId })] },
+      result: { reason: "unchanged", links: [expect.objectContaining({ entityType: "unit", sourceKey: "u-box-2", targetPublicId: box.publicId })] },
     });
-    expect(await linkTarget("unit", "u-kg-2")).toEqual([kg.publicId]);
+    expect(await linkTarget("unit", "u-box-2")).toEqual([box.publicId]);
     expect((await listUnits(db, tenantId)).units).toHaveLength(1);
 
     // The next upload of the same file resolves the key through the link: unchanged, no conflict, nothing to decide.
     const again = await ok(await previewAs(ADMIN, tenantId, bytes));
-    expect(row(again, "Units", "u-kg-2")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: kg.publicId, via: "source_link" }) });
+    expect(row(again, "Units", "u-box-2")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: box.publicId, via: "source_link" }) });
     expect(again.readiness.blockers).not.toContain("conflicting");
   });
+
+  it("after the draft an import made is discarded, key files resolve to the approved version again: the same file is unchanged, a key edit makes one new draft, an open editor draft is a conflict", async () => {
+    const { fx, applied } = await applyFirst();
+    const { tenantId, admin } = fx;
+    const { familyId, v1, before } = await approveLatte(fx, applied);
+    const editBytes = await templateBytes(tenantId, APPROVED_EDIT);
+    const made = await ok(await applyAs(ADMIN, tenantId, await completeReview(tenantId, await ok(await previewAs(ADMIN, tenantId, editBytes)))));
+    expect(made.plan.status).toBe("applied");
+    const v2 = row(made, "Recipes", "r-latte-1").apply!.appliedPublicId!;
+    const discard = async (versionId: string) => {
+      const detail = await getRecipe(db, tenantId, familyId);
+      const version = detail.versions.find((entry) => entry.publicId === versionId)!;
+      await updateDraftVersion(db, tenantId, admin, ADMIN, familyId, versionId, { expectedVersion: version.version, status: "discarded" });
+    };
+    await discard(v2);
+    const v2State = await versionState(v2);
+    const v1Children = await draftChildren(tenantId, familyId, v1, applied);
+
+    // (1) The first workbook again: every recipe row resolves to the approved version and is unchanged.
+    const first = await ok(await previewAs(ADMIN, tenantId, await firstWorkbook(tenantId, fx)));
+    expect(row(first, "Recipes", "r-latte-1")).toMatchObject({ classification: "unchanged", identity: expect.objectContaining({ targetPublicId: v1, via: "source_link" }) });
+    for (const [sheet, key] of [["Recipe Lines", "l-milk"], ["Recipe Lines", "l-syrup"], ["Prep Steps", "p-steam"], ["Prep Steps", "p-pour"], ["Modifier Effects", "e-sweet"], ["Modifier Effects", "e-nosyrup"]] as const) {
+      const child = row(first, sheet, key);
+      expect(child.classification, `${sheet} ${key} ${JSON.stringify(child.diagnostics)}`).toBe("unchanged");
+    }
+    expect(row(first, "Recipe Lines", "l-milk").identity.targetPublicId).toBe(v1Children.line.publicId);
+    expect(row(first, "Prep Steps", "p-steam").identity.targetPublicId).toBe(v1Children.step.publicId);
+    expect(row(first, "Modifier Effects", "e-sweet").identity.targetPublicId).toBe(v1Children.effect.publicId);
+    expect(first.counts.create).toBe(0);
+    const countsBefore = await counts();
+    const reapplied = await ok(await applyAs(ADMIN, tenantId, await completeReview(tenantId, first)));
+    expect(reapplied.plan.status).toBe("applied");
+    expect(await counts()).toEqual(countsBefore);
+    expect((await getRecipe(db, tenantId, familyId)).versions.filter((version) => version.status === "draft")).toEqual([]);
+
+    // (2) The key edit file again: four updates of the approved records; apply makes exactly one new draft.
+    const edit = await ok(await previewAs(ADMIN, tenantId, editBytes));
+    expect(row(edit, "Recipes", "r-latte-1")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: v1 }) });
+    expect(row(edit, "Recipe Lines", "l-milk")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: v1Children.line.publicId }) });
+    expect(row(edit, "Prep Steps", "p-steam")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: v1Children.step.publicId }) });
+    expect(row(edit, "Modifier Effects", "e-sweet")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: v1Children.effect.publicId }) });
+    const saved = await ok(await applyAs(ADMIN, tenantId, await completeReview(tenantId, edit)));
+    expect(saved.plan.status, JSON.stringify(saved.rows.filter((entry) => entry.apply?.state === "failed").map((entry) => [entry.sheet, entry.key, entry.apply?.error]))).toBe("applied");
+    const v3 = row(saved, "Recipes", "r-latte-1").apply!.appliedPublicId!;
+    expect([v1, v2]).not.toContain(v3);
+    const { draft, line, step, effect } = await draftChildren(tenantId, familyId, v3, applied);
+    expect(draft).toMatchObject({ status: "draft", versionNumber: 3, yieldQuantity: "3" });
+    expect(line.quantity).toBe("250");
+    expect(step.textEn).toBe("Steam to 60 degrees");
+    expect(effect.quantity).toBe("7");
+    expect(await versionState(v1)).toEqual(before);
+    expect(await versionState(v2)).toEqual(v2State);
+    const afterEdit = await getRecipe(db, tenantId, familyId);
+    expect(afterEdit.versions.filter((version) => version.status === "draft").map((version) => version.publicId)).toEqual([v3]);
+    expect(afterEdit.versions.find((version) => version.publicId === v2)!.status).toBe("discarded");
+    expect(await linkTarget("recipe_version", "r-latte-1")).toEqual([v3]);
+    expect(await linkTarget("recipe_line", "l-milk")).toEqual([line.publicId]);
+    expect(await linkTarget("prep_step", "p-steam")).toEqual([step.publicId]);
+    expect(await linkTarget("modifier_effect", "e-sweet")).toEqual([effect.publicId]);
+    expect(await counts()).toMatchObject({ snapshots: 1, publishes: 0, live: 0 });
+
+    // (3) v3 discarded too, and a draft opened in the editor: the key edit is a conflict with that draft.
+    await discard(v3);
+    const opened = await createDraftFromVersion(db, tenantId, admin, ADMIN, familyId, { fromVersionPublicId: v1 });
+    const editorDraft = opened.versions.find((version) => version.status === "draft")!.publicId;
+    const conflicting = await ok(await previewAs(ADMIN, tenantId, editBytes));
+    const recipe = row(conflicting, "Recipes", "r-latte-1");
+    expect(recipe.classification).toBe("conflicting");
+    expect(recipe.candidates?.map((candidate) => candidate.publicId)).toEqual([editorDraft]);
+    expect(recipe.diagnostics).toContainEqual(expect.objectContaining({ code: "existing_record_conflict", params: expect.objectContaining({ reason: "draft_exists" }) }));
+    for (const [sheet, key] of [["Recipe Lines", "l-milk"], ["Prep Steps", "p-steam"], ["Modifier Effects", "e-sweet"]] as const) {
+      const child = row(conflicting, sheet, key);
+      expect(child.classification, `${sheet} ${key}`).toBe("blocked");
+      expect(child.diagnostics).toContainEqual(expect.objectContaining({ code: "blocked_by_dependency", params: expect.objectContaining({ refSheet: "Recipes", reason: "conflicting" }) }));
+    }
+    const editorChildren = await draftChildren(tenantId, familyId, editorDraft, applied);
+    const chosen = await ok(
+      await reviewAs(ADMIN, tenantId, conflicting.plan.publicId, {
+        expectedPlanHash: conflicting.plan.planHash,
+        decisions: [{ kind: "match_existing", sheet: "Recipes", row: recipe.row, key: "r-latte-1", targetPublicId: editorDraft }],
+      }),
+    );
+    expect(row(chosen, "Recipes", "r-latte-1")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: editorDraft }) });
+    expect(row(chosen, "Recipe Lines", "l-milk")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: editorChildren.line.publicId }) });
+    expect(row(chosen, "Prep Steps", "p-steam")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: editorChildren.step.publicId }) });
+    expect(row(chosen, "Modifier Effects", "e-sweet")).toMatchObject({ classification: "update", identity: expect.objectContaining({ targetPublicId: editorChildren.effect.publicId }) });
+    expect(await versionState(v1)).toEqual(before);
+  }, 30_000);
   it("a dependency refusal fails only its row, with the real reason and counts instead of a concurrency message", async () => {
     const { fx, applied } = await applyFirst();
     const { tenantId } = fx;
