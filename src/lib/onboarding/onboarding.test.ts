@@ -12,6 +12,7 @@ import {
 import {
   hasIntegrationDatabase,
   resetAndMigrate,
+  runAsRole,
 } from "@/db/test-utils";
 import { addTenantLocation } from "@/lib/onboarding/add-location";
 import {
@@ -104,19 +105,13 @@ describeIntegration("operator onboarding", () => {
     expect(flowers.platformDomain.hostname).not.toBe(quotes.platformDomain.hostname);
   });
 
-  it("replays the same idempotency key without creating a duplicate tenant", async () => {
-    const first = await provisionBusiness(
-      db,
-      operator,
-      "op-idempotent-1",
-      quotesPayload,
-    );
-    const second = await provisionBusiness(
-      db,
-      operator,
-      "op-idempotent-1",
-      quotesPayload,
-    );
+  it("provisions and replays as the runtime role without creating a duplicate tenant", async () => {
+    const [first, second] = await runAsRole(sqlClient, "qos_app", async () => {
+      const key = "op-idempotent-1";
+      const created = await provisionBusiness(db, operator, key, quotesPayload);
+      const replay = await provisionBusiness(db, operator, key, quotesPayload);
+      return [created, replay] as const;
+    });
 
     expect(second.idempotentReplay).toBe(true);
     expect(second.tenant.id).toBe(first.tenant.id);

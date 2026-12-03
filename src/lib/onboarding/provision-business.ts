@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 
 import type { DbClient } from "@/db/client";
@@ -200,21 +201,25 @@ export async function provisionBusiness(
       throw new Error("locationName must produce a valid slug.");
     }
 
-    const [tenant] = await tx
-      .insert(tenants)
-      .values({
-        publicId: tenantPublicId,
-        name: normalized.businessName,
-        businessProfile: normalized.businessProfile,
-        baseCurrency: normalized.baseCurrency,
-        defaultLocale: normalized.defaultLocale,
-        defaultTimezone: normalized.locationTimezone,
-        supportedLocales: normalized.supportedLocales,
-        provisionedByOperatorId: operator.subject,
-      })
-      .returning();
+    // The operator can insert a tenant, but RLS permits reading it only in its own context.
+    const tenantId = randomUUID();
+    await tx.insert(tenants).values({
+      id: tenantId,
+      publicId: tenantPublicId,
+      name: normalized.businessName,
+      businessProfile: normalized.businessProfile,
+      baseCurrency: normalized.baseCurrency,
+      defaultLocale: normalized.defaultLocale,
+      defaultTimezone: normalized.locationTimezone,
+      supportedLocales: normalized.supportedLocales,
+      provisionedByOperatorId: operator.subject,
+    });
 
-    await setTenantContext(tx, tenant.id);
+    await setTenantContext(tx, tenantId);
+    const [tenant] = await tx.select().from(tenants).where(eq(tenants.id, tenantId));
+    if (!tenant) {
+      throw new Error("Newly provisioned tenant is unavailable in its own context.");
+    }
 
     const [organization] = await tx
       .insert(organizations)
