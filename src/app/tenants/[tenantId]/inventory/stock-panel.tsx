@@ -523,6 +523,7 @@ function MovementRow({ tenantId, movement }: { tenantId: string; movement: Ledge
   const { locale } = useStaffLocale();
   const t = (key: StaffUiCopyKey) => staffUiCopy(locale, key);
   const itemName = localName(locale, movement.item.nameEn, movement.item.nameAr);
+  const warehouseName = localName(locale, movement.warehouse.nameEn, movement.warehouse.nameAr);
   const unit = movement.storageUnit.code;
   const converted = movement.enteredUnit.publicId !== movement.storageUnit.publicId;
   return (
@@ -536,8 +537,9 @@ function MovementRow({ tenantId, movement }: { tenantId: string; movement: Ledge
           <code className="qosp-code" dir="ltr">
             {movement.warehouse.code}
           </code>{" "}
-          <bdi>{movement.branch.name}</bdi>
+          <bdi dir={warehouseName.dir}>{warehouseName.text}</bdi>
         </span>
+        <bdi className="qosp-meta-line">{movement.branch.name}</bdi>
       </div>
       <div className="qosp-branch-row-main">
         <span className="qosp-branch-row-label">{t("stockQuantity")}</span>
