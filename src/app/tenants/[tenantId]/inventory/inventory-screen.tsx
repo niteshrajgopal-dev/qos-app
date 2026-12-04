@@ -14,6 +14,7 @@ import {
 } from "@/app/tenants/[tenantId]/inventory/inventory-client";
 import { DEFAULT_ITEM_FILTERS, filterItems, type ItemFilters } from "@/app/tenants/[tenantId]/inventory/inventory-filters";
 import { type InventoryTab, inventoryTabFrom } from "@/app/tenants/[tenantId]/inventory/inventory-tabs";
+import { StockPanel } from "@/app/tenants/[tenantId]/inventory/stock-panel";
 import { usePortalShell } from "@/components/portal/portal-shell-context";
 import {
   PortalArea,
@@ -39,7 +40,7 @@ import { staffCopyWith, staffCount, staffUiCopy, type StaffUiCopyKey } from "@/l
    cost status (QOS-197). Lists come from the inventory API; administrators
    get the add actions for the open tab, other members a read-only notice.
    Item search and filters run on the loaded list (pilot lists are small).
-   Stock levels are a later leaf and are named, not simulated. */
+   The stock tab (QOS-201) reads balances and movements from the stock API. */
 
 type Loaded = {
   items: ItemSummaryView[];
@@ -49,7 +50,17 @@ type Loaded = {
   warehouses: WarehouseView[];
 };
 
-export function InventoryScreen({ tenantId, initialTab }: { tenantId: string; initialTab: InventoryTab }) {
+export function InventoryScreen({
+  tenantId,
+  initialTab,
+  initialStockItem = null,
+  initialStockWarehouse = null,
+}: {
+  tenantId: string;
+  initialTab: InventoryTab;
+  initialStockItem?: string | null;
+  initialStockWarehouse?: string | null;
+}) {
   const { locale } = useStaffLocale();
   const { branch } = usePortalShell();
   const router = useRouter();
@@ -98,12 +109,12 @@ export function InventoryScreen({ tenantId, initialTab }: { tenantId: string; in
         title={t("ingredientsAndStock")}
         description={t("inventoryDescription")}
         meta={<span className="qosp-meta-line">{t("inventoryMasterDataNote")}</span>}
-        actions={isAdministrator ? <TabActions tenantId={tenantId} tab={tab} /> : null}
+        actions={isAdministrator && tab !== "stock" ? <TabActions tenantId={tenantId} tab={tab} /> : null}
       />
 
       <div className="qosp-stack">
         <PortalNotice tone="info">{t("inventoryEmptyBody")}</PortalNotice>
-        {branch.status === "ready" && !isAdministrator ? (
+        {branch.status === "ready" && !isAdministrator && tab !== "stock" ? (
           <PortalNotice tone="info">{t("inventoryReadOnlyNote")}</PortalNotice>
         ) : null}
 
@@ -118,6 +129,7 @@ export function InventoryScreen({ tenantId, initialTab }: { tenantId: string; in
             { id: "categories", label: t("inventoryCategoriesTab"), count: data?.categories.length },
             { id: "suppliers", label: t("inventorySuppliersTab"), count: data?.suppliers.length },
             { id: "warehouses", label: t("inventoryWarehousesTab"), count: data?.warehouses.length },
+            { id: "stock", label: t("stockTab") },
           ]}
         />
 
@@ -138,8 +150,15 @@ export function InventoryScreen({ tenantId, initialTab }: { tenantId: string; in
             <CategoriesList tenantId={tenantId} categories={data.categories} />
           ) : tab === "suppliers" ? (
             <SuppliersList tenantId={tenantId} suppliers={data.suppliers} />
-          ) : (
+          ) : tab === "warehouses" ? (
             <WarehousesList tenantId={tenantId} warehouses={data.warehouses} />
+          ) : (
+            <StockPanel
+              tenantId={tenantId}
+              warehouses={data.warehouses}
+              initialItem={initialStockItem}
+              initialWarehouse={initialStockWarehouse}
+            />
           )}
         </div>
       </div>

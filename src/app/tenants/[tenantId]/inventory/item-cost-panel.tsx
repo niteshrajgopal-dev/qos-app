@@ -384,10 +384,10 @@ export function ItemCostPanel({
 
 /**
  * QOS-198: the recipes that use this item, the prepared recipe that makes it
- * and its direct-stock links, from the item detail. Stock movements still do
- * not exist, so that line stays an honest empty state.
+ * and its direct-stock links, from the item detail. QOS-201: stock lives in
+ * the stock tab, filtered to this item.
  */
-export function ItemRelatedPanel({ tenantId, usage }: { tenantId: string; usage: ItemRecipeUsage }) {
+export function ItemRelatedPanel({ tenantId, itemPublicId, usage }: { tenantId: string; itemPublicId: string; usage: ItemRecipeUsage }) {
   const { locale } = useStaffLocale();
   const t = (key: StaffUiCopyKey) => staffUiCopy(locale, key);
   const recipeName = (entry: { nameEn: string; nameAr: string | null }) =>
@@ -425,7 +425,9 @@ export function ItemRelatedPanel({ tenantId, usage }: { tenantId: string; usage:
           );
         })}
         {usage.directStockLinks > 0 ? <li>{staffCount(locale, "relatedDirectStockLinks", usage.directStockLinks)}</li> : null}
-        <li>{t("relatedStockNone")}</li>
+        <li>
+          <Link href={`/tenants/${tenantId}/inventory?tab=stock&item=${encodeURIComponent(itemPublicId)}`}>{t("stockOpenForItem")}</Link>
+        </li>
       </ul>
     </PortalPanel>
   );

@@ -35,9 +35,10 @@ describe("parseCategoryFields", () => {
 });
 
 describe("inventory tabs", () => {
-  it("accepts the categories tab between units and suppliers", () => {
-    expect(INVENTORY_TABS).toEqual(["items", "units", "categories", "suppliers", "warehouses"]);
+  it("accepts the categories tab between units and suppliers, and the stock tab last", () => {
+    expect(INVENTORY_TABS).toEqual(["items", "units", "categories", "suppliers", "warehouses", "stock"]);
     expect(inventoryTabFrom("categories")).toBe("categories");
+    expect(inventoryTabFrom("stock")).toBe("stock");
     expect(inventoryTabFrom("costs")).toBe("items");
   });
 });

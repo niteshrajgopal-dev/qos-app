@@ -7,17 +7,20 @@ import { type StaffCountKey, staffCount, staffUiCopy } from "@/lib/staff/locale"
 
 /* QOS-196: explains a refused archive or reassignment with the records that
    block it, as returned in the API's `dependencies` list. Kinds without copy
-   yet (stock records arrive with later leaves) are not listed; the error text
-   above the list still explains the refusal. QOS-197: `itemsCountKey` words
+   are not listed; the error text above the list still explains the refusal.
+   QOS-197: `itemsCountKey` words
    the item count for the screen (a supplier's or a category's items).
    QOS-198 adds the recipe lines, sellable links and prepared recipes that
-   keep an item (or a recipe) in use; QOS-199 the modifier effects. */
+   keep an item (or a recipe) in use; QOS-199 the modifier effects; QOS-201
+   the stock movements of a warehouse and the warehouses holding an item. */
 
 const RECIPE_DEPENDENCY_COPY: Partial<Record<string, StaffCountKey>> = {
   recipe_lines: "recipeLinesDependency",
   sellable_links: "sellableLinksDependency",
   recipe_outputs: "recipeOutputsDependency",
   recipe_effects: "recipeEffectsDependency",
+  stock_movements: "stockMovementsDependency",
+  stock_balances: "stockBalancesDependency",
 };
 
 export function DependencyNotice({
