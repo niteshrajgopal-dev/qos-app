@@ -294,7 +294,8 @@ integrationDescribe("stock posting service (QOS-201)", () => {
           // The server process dies after every row is written but before commit.
           const [backend] = (await tx.execute(drizzleSql`SELECT pg_backend_pid() AS pid`)) as unknown as Array<{ pid: number }>;
           await sql`SELECT pg_terminate_backend(${backend!.pid})`;
-          await tx.execute(drizzleSql`SELECT 1`);
+          // Let the client see the closed socket before it tries to commit.
+          await sleep(250);
         }),
       ).rejects.toThrow();
     } finally {
