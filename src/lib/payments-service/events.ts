@@ -22,11 +22,11 @@ import {
   type PaymentsEventHeaders,
 } from "@/lib/payments-service/event-signature";
 import {
-  applyServiceStatus,
-  lockServiceAttempt,
+  applyVerifiedPaymentRead,
   PAYMENTS_EVENT_PROVIDER,
   PAYMENTS_EVENT_TYPE,
   PAYMENTS_SERVICE_OWNER,
+  type PaymentsServiceDeps,
 } from "@/lib/payments-service/service-attempt";
 import { withTenantContext } from "@/lib/tenant/context";
 import type { EnvSource } from "@/lib/env";
@@ -43,6 +43,7 @@ export class PaymentsEventError extends Error {
 
 export type PaymentsEventResult =
   | { outcome: "applied"; status: string; ignored: boolean }
+  | { outcome: "mismatch"; reason: string }
   | { outcome: "duplicate" }
   | { outcome: "queued" }
   | { outcome: "ignored"; reason: string };
@@ -54,9 +55,6 @@ type PaymentEventBody = {
   paymentId: string;
   status: PaymentsStatus;
   occurredAt: Date;
-  amountMinor?: string;
-  currency?: string;
-  clientReference?: string;
 };
 
 const REQUIRED_FIELDS = [
@@ -69,7 +67,6 @@ const REQUIRED_FIELDS = [
   "status",
   "occurred_at",
 ] as const;
-const OPTIONAL_VERIFIED_FIELDS = ["amount_minor", "currency", "client_reference"] as const;
 
 function parseEventBody(
   rawBody: Buffer,
@@ -95,7 +92,7 @@ function parseEventBody(
     return { unsupported: `${String(body.event_type)}@${String(body.event_version)}` };
   }
 
-  const allowed = new Set<string>([...REQUIRED_FIELDS, ...OPTIONAL_VERIFIED_FIELDS]);
+  const allowed = new Set<string>(REQUIRED_FIELDS);
   for (const key of Object.keys(body)) {
     if (!allowed.has(key)) {
       throw new PaymentsEventError(`Unsupported Payments event field ${key}.`, 400);
@@ -116,12 +113,6 @@ function parseEventBody(
     throw new PaymentsEventError("Payments event body is invalid.", 400);
   }
 
-  for (const key of OPTIONAL_VERIFIED_FIELDS) {
-    if (key in body && typeof body[key] !== "string") {
-      throw new PaymentsEventError("Payments event body is invalid.", 400);
-    }
-  }
-
   return {
     eventId: headerEventId,
     applicationId: body.application_id,
@@ -129,9 +120,6 @@ function parseEventBody(
     paymentId: body.payment_id,
     status: body.status as PaymentsStatus,
     occurredAt,
-    amountMinor: body.amount_minor as string | undefined,
-    currency: body.currency as string | undefined,
-    clientReference: body.client_reference as string | undefined,
   };
 }
 
@@ -156,6 +144,7 @@ export async function processPaymentsServiceEvent(
     nowSeconds?: number;
   },
   source: EnvSource = process.env,
+  deps: PaymentsServiceDeps = {},
 ): Promise<PaymentsEventResult> {
   const mapping = PAYMENTS_MERCHANT_MAPPINGS[input.merchantKey];
 
@@ -204,7 +193,7 @@ export async function processPaymentsServiceEvent(
 
   const bodySha256 = createHash("sha256").update(input.rawBody).digest("hex");
 
-  return withTenantContext(db, tenantId, async (tx) => {
+  const receipt = await withTenantContext(db, tenantId, async (tx) => {
     const [inserted] = await tx
       .insert(storefrontCheckoutProviderEvents)
       .values({
@@ -233,8 +222,7 @@ export async function processPaymentsServiceEvent(
       })
       .returning();
 
-    let receipt = inserted;
-    if (!receipt) {
+    if (!inserted) {
       const [existing] = await tx
         .select()
         .from(storefrontCheckoutProviderEvents)
@@ -259,11 +247,9 @@ export async function processPaymentsServiceEvent(
         );
       }
 
-      if (existing.processingStatus !== "received" || existing.paymentAttemptId) {
-        return { outcome: "duplicate" as const };
+      if (existing.processingStatus !== "received") {
+        return { kind: "duplicate" as const };
       }
-
-      receipt = existing;
     }
 
     const [match] = await tx
@@ -280,56 +266,38 @@ export async function processPaymentsServiceEvent(
       .limit(1);
 
     if (!match) {
-      return { outcome: "queued" as const };
+      return { kind: "queued" as const };
     }
-
-    const attempt = await lockServiceAttempt(tx, tenantId, match.id);
-    if (!attempt) {
-      return { outcome: "queued" as const };
-    }
-
-    const mismatch =
-      (parsed.amountMinor !== undefined && parsed.amountMinor !== String(attempt.amountMinor)) ||
-      (parsed.currency !== undefined && parsed.currency !== attempt.currency) ||
-      (parsed.clientReference !== undefined &&
-        parsed.clientReference !== attempt.businessPaymentKey);
-
-    if (mismatch) {
-      await tx
-        .update(storefrontCheckoutProviderEvents)
-        .set({
-          paymentAttemptId: attempt.id,
-          processingStatus: "rejected",
-          rejectionReason: "Event amount, currency or reference does not match the attempt.",
-          processedAt: new Date(),
-        })
-        .where(eq(storefrontCheckoutProviderEvents.id, receipt.id));
-      await tx
-        .update(storefrontCheckoutPaymentAttempts)
-        .set({ needsReconciliation: true, updatedAt: new Date() })
-        .where(eq(storefrontCheckoutPaymentAttempts.id, attempt.id));
-      return { outcome: "ignored" as const, reason: "attempt_mismatch" };
-    }
-
-    const transition = await applyServiceStatus(tx, attempt, parsed.status, {
-      kind: "event",
-      eventId: parsed.eventId,
-    });
 
     await tx
       .update(storefrontCheckoutProviderEvents)
-      .set({
-        paymentAttemptId: attempt.id,
-        processingStatus: transition.ignored ? "ignored" : "processed",
-        rejectionReason: transition.ignored ? "Stale or regressive Payments status." : null,
-        processedAt: new Date(),
-      })
-      .where(eq(storefrontCheckoutProviderEvents.id, receipt.id));
+      .set({ paymentAttemptId: match.id })
+      .where(
+        and(
+          eq(storefrontCheckoutProviderEvents.tenantId, tenantId),
+          eq(storefrontCheckoutProviderEvents.provider, PAYMENTS_EVENT_PROVIDER),
+          eq(storefrontCheckoutProviderEvents.providerEventId, parsed.eventId),
+        ),
+      );
 
-    return {
-      outcome: "applied" as const,
-      status: transition.status,
-      ignored: transition.ignored,
-    };
+    return { kind: "verify" as const, attemptId: match.id };
   });
+
+  if (receipt.kind === "duplicate") {
+    return { outcome: "duplicate" };
+  }
+  if (receipt.kind === "queued") {
+    return { outcome: "queued" };
+  }
+
+  const settled = await applyVerifiedPaymentRead(db, tenantId, receipt.attemptId, deps);
+  if (settled.outcome === "unverified") {
+    // The event stays recorded and unapplied; Payments redelivers on 503.
+    throw new PaymentsEventError("Payment could not be confirmed with Payments yet.", 503);
+  }
+  if (settled.outcome === "mismatch") {
+    return { outcome: "mismatch", reason: settled.reason };
+  }
+
+  return { outcome: "applied", status: settled.status, ignored: settled.ignored };
 }

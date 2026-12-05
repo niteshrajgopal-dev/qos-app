@@ -89,16 +89,14 @@ export interface PaymentsServiceClient {
   createPaymentIntent(
     input: CreatePaymentIntentInput,
   ): Promise<PaymentsCallResult<PaymentsIntent>>;
-  getPaymentIntent(
-    paymentId: string,
-    expected: ExpectedPaymentIntent,
-  ): Promise<PaymentsCallResult<PaymentsIntent>>;
+  getPaymentIntent(paymentId: string): Promise<PaymentsCallResult<PaymentsIntent>>;
   createRefund(input: CreateRefundInput): Promise<PaymentsCallResult<PaymentsRefund>>;
 }
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const AMOUNT_PATTERN = /^[1-9][0-9]{0,18}$/;
+const CURRENCY_PATTERN = /^[A-Z]{3}$/;
 const IDEMPOTENCY_KEY_PATTERN = /^[a-zA-Z0-9._-]{16,200}$/;
 
 export function isPaymentsUuid(value: unknown): value is string {
@@ -170,11 +168,28 @@ function isRedirectAllowed(value: unknown, allowedHosts: readonly string[]) {
   }
 }
 
-function readIntent(
-  body: unknown,
+export type PaymentsIntentMismatch =
+  | "amount_mismatch"
+  | "currency_mismatch"
+  | "merchant_mismatch"
+  | "client_reference_mismatch";
+
+/**
+ * Compares an authenticated Payments read with the QOS obligation. Amounts are
+ * compared as exact decimal minor-unit strings, never as numbers.
+ */
+export function findPaymentsIntentMismatch(
+  intent: Pick<PaymentsIntent, "amountMinor" | "currency" | "merchantId" | "clientReference">,
   expected: ExpectedPaymentIntent,
-  allowedHosts: readonly string[],
-): PaymentsIntent | null {
+): PaymentsIntentMismatch | null {
+  if (intent.amountMinor !== expected.amountMinor) return "amount_mismatch";
+  if (intent.currency !== expected.currency) return "currency_mismatch";
+  if (intent.merchantId !== expected.merchantReference) return "merchant_mismatch";
+  if (intent.clientReference !== expected.clientReference) return "client_reference_mismatch";
+  return null;
+}
+
+function readIntent(body: unknown, allowedHosts: readonly string[]): PaymentsIntent | null {
   if (typeof body !== "object" || body === null) {
     return null;
   }
@@ -183,11 +198,13 @@ function readIntent(
   const status = data.status;
   if (
     !isPaymentsUuid(data.id) ||
-    data.merchant_id !== expected.merchantReference ||
-    data.amount_minor !== expected.amountMinor ||
-    data.currency !== expected.currency ||
+    typeof data.merchant_id !== "string" ||
+    typeof data.amount_minor !== "string" ||
+    !AMOUNT_PATTERN.test(data.amount_minor) ||
+    typeof data.currency !== "string" ||
+    !CURRENCY_PATTERN.test(data.currency) ||
     data.provider !== "stripe" ||
-    data.client_reference !== expected.clientReference ||
+    typeof data.client_reference !== "string" ||
     typeof status !== "string" ||
     !(PAYMENTS_STATUSES as readonly string[]).includes(status)
   ) {
@@ -352,8 +369,8 @@ export function createPaymentsServiceClient(
 
       const body = await readJson(response);
       if (response.status === 200 || response.status === 201) {
-        const intent = readIntent(body, input, config.allowedRedirectHosts);
-        return intent
+        const intent = readIntent(body, config.allowedRedirectHosts);
+        return intent && !findPaymentsIntentMismatch(intent, input)
           ? { kind: "ok", value: intent }
           : { kind: "unknown", reason: "response_mismatch", httpStatus: response.status };
       }
@@ -381,7 +398,7 @@ export function createPaymentsServiceClient(
       return { kind: "unknown", reason: `http_${response.status}`, httpStatus: response.status };
     },
 
-    async getPaymentIntent(paymentId, expected) {
+    async getPaymentIntent(paymentId) {
       if (!isPaymentsUuid(paymentId)) {
         return { kind: "rejected", reason: "invalid_request" };
       }
@@ -404,7 +421,7 @@ export function createPaymentsServiceClient(
 
       const body = await readJson(response);
       if (response.status === 200) {
-        const intent = readIntent(body, expected, config.allowedRedirectHosts);
+        const intent = readIntent(body, config.allowedRedirectHosts);
         return intent && intent.id === paymentId
           ? { kind: "ok", value: intent }
           : { kind: "unknown", reason: "response_mismatch", httpStatus: 200 };

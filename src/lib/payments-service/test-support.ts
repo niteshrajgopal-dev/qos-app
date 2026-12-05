@@ -54,7 +54,7 @@ type CreateBehaviour =
 
 /**
  * In-memory stand-in for the Payments sandbox API that speaks the contract on
- * payments-platform cursor/payments-sandbox-api (740c558a6d5801250667f83c553afafd2f45e7b0)
+ * payments-platform cursor/payments-sandbox-api (2934a9fffd00b17ce325d92c6693d75a3007fc35)
  * over `fetch`. Only the create response that opens the checkout carries
  * `next_action`; a replay with the same idempotency key returns the same
  * payment with `next_action: null`, and reads never carry it.
@@ -67,6 +67,7 @@ export function createFakePaymentsService(
   const requests: RecordedPaymentsRequest[] = [];
   const createBehaviours: CreateBehaviour[] = [];
   let readBehaviour: "ok" | "server_error" = "ok";
+  const readOverrides = new Map<string, Partial<Pick<FakeIntent, "amountMinor" | "currency">>>();
 
   function intentBody(
     intent: FakeIntent,
@@ -160,7 +161,9 @@ export function createFakePaymentsService(
         return json(503, { code: "UNAVAILABLE" });
       }
       const intent = [...intents.values()].find((candidate) => candidate.id === lookup[1]);
-      return intent ? json(200, intentBody(intent)) : json(404, { code: "NOT_FOUND" });
+      return intent
+        ? json(200, intentBody({ ...intent, ...readOverrides.get(intent.id) }))
+        : json(404, { code: "NOT_FOUND" });
     }
 
     const refund = /^\/v1\/payment-intents\/([^/]+)\/refunds$/.exec(url.pathname);
@@ -204,6 +207,17 @@ export function createFakePaymentsService(
     },
     setReadBehaviour(behaviour: "ok" | "server_error") {
       readBehaviour = behaviour;
+    },
+    /** Changes what reads report without changing the create response. */
+    setReadFields(paymentId: string, fields: Partial<Pick<FakeIntent, "amountMinor" | "currency">>) {
+      readOverrides.set(paymentId, fields);
+    },
+    setIntentFields(paymentId: string, fields: Partial<Pick<FakeIntent, "amountMinor" | "currency">>) {
+      const intent = [...intents.values()].find((candidate) => candidate.id === paymentId);
+      if (!intent) {
+        throw new Error(`Unknown fake payment ${paymentId}`);
+      }
+      Object.assign(intent, fields);
     },
     setStatus(paymentId: string, status: PaymentsStatus) {
       const intent = [...intents.values()].find((candidate) => candidate.id === paymentId);

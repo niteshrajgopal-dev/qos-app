@@ -1,4 +1,4 @@
-import { and, asc, eq, isNull } from "drizzle-orm";
+import { and, asc, eq, inArray, isNull } from "drizzle-orm";
 
 import type { DbClient } from "@/db/client";
 import {
@@ -8,6 +8,7 @@ import {
 import type { CheckoutPaymentOutcomeStatus } from "@/lib/checkout/checkout-payment-outcome-contract";
 import {
   createPaymentsServiceClient,
+  findPaymentsIntentMismatch,
   formatAmountMinor,
   type PaymentsCallResult,
   type PaymentsIntent,
@@ -157,21 +158,21 @@ export async function applyServiceStatus(
 }
 
 /**
- * Applies signed events that arrived before QOS stored the Payments ID, in
- * the order Payments says they occurred.
+ * Links signed events that arrived before QOS stored the Payments ID. They
+ * stay `received` until an authenticated Payments read confirms the payment.
  */
-async function applyUnmatchedEvents(
+async function linkUnmatchedEvents(
   tx: TenantDbExecutor,
   attempt: AttemptRow,
   merchantKey: PaymentsMerchantKey,
 ) {
   if (!attempt.paymentsPaymentId) {
-    return;
+    return 0;
   }
 
-  const pending = await tx
-    .select()
-    .from(storefrontCheckoutProviderEvents)
+  const linked = await tx
+    .update(storefrontCheckoutProviderEvents)
+    .set({ paymentAttemptId: attempt.id })
     .where(
       and(
         eq(storefrontCheckoutProviderEvents.tenantId, attempt.tenantId),
@@ -182,37 +183,137 @@ async function applyUnmatchedEvents(
         isNull(storefrontCheckoutProviderEvents.paymentAttemptId),
       ),
     )
-    .orderBy(
-      asc(storefrontCheckoutProviderEvents.occurredAt),
-      asc(storefrontCheckoutProviderEvents.receivedAt),
+    .returning({ id: storefrontCheckoutProviderEvents.id });
+
+  return linked.length;
+}
+
+export type VerifiedReadResult =
+  | { outcome: "applied"; status: CheckoutPaymentOutcomeStatus; ignored: boolean }
+  | { outcome: "mismatch"; reason: string }
+  | { outcome: "unverified"; reason: string };
+
+/**
+ * Signed events carry status only. Before any status change QOS reads the
+ * payment from Payments with its own token and requires the exact amount
+ * (decimal minor-unit string), AED, merchant and business key of the attempt.
+ * The read is authoritative, so its status is applied, and every signed event
+ * linked to the attempt and still `received` is closed exactly once here. On a
+ * mismatch nothing is fulfilled: the events are rejected with the reason and
+ * the attempt is left flagged for reconciliation.
+ */
+export async function applyVerifiedPaymentRead(
+  db: DbClient,
+  tenantId: string,
+  attemptId: string,
+  deps: PaymentsServiceDeps = {},
+): Promise<VerifiedReadResult> {
+  const attempt = await withTenantContext(db, tenantId, async (tx) => {
+    const [row] = await tx
+      .select()
+      .from(storefrontCheckoutPaymentAttempts)
+      .where(
+        and(
+          eq(storefrontCheckoutPaymentAttempts.tenantId, tenantId),
+          eq(storefrontCheckoutPaymentAttempts.id, attemptId),
+          eq(storefrontCheckoutPaymentAttempts.processingOwner, PAYMENTS_SERVICE_OWNER),
+        ),
+      )
+      .limit(1);
+    return row ?? null;
+  });
+
+  if (!attempt?.paymentsPaymentId) {
+    return { outcome: "unverified", reason: "not_correlated" };
+  }
+
+  let client: PaymentsServiceClient;
+  try {
+    client = resolvePaymentsClient(deps);
+  } catch {
+    return { outcome: "unverified", reason: "client_unavailable" };
+  }
+
+  let read: PaymentsCallResult<PaymentsIntent>;
+  try {
+    read = await client.getPaymentIntent(attempt.paymentsPaymentId);
+  } catch {
+    read = { kind: "unknown", reason: "client_error" };
+  }
+  if (read.kind !== "ok") {
+    return { outcome: "unverified", reason: read.reason };
+  }
+
+  const intent = read.value;
+  const mismatch = findPaymentsIntentMismatch(intent, expectedIntent(attempt));
+
+  return withTenantContext(db, tenantId, async (tx) => {
+    const locked = await lockServiceAttempt(tx, tenantId, attemptId);
+    if (!locked) {
+      return { outcome: "unverified" as const, reason: "attempt_missing" };
+    }
+
+    const pendingEvents = await tx
+      .select({
+        id: storefrontCheckoutProviderEvents.id,
+        providerEventId: storefrontCheckoutProviderEvents.providerEventId,
+      })
+      .from(storefrontCheckoutProviderEvents)
+      .where(
+        and(
+          eq(storefrontCheckoutProviderEvents.tenantId, tenantId),
+          eq(storefrontCheckoutProviderEvents.provider, PAYMENTS_EVENT_PROVIDER),
+          eq(storefrontCheckoutProviderEvents.paymentAttemptId, attemptId),
+          eq(storefrontCheckoutProviderEvents.processingStatus, "received"),
+        ),
+      )
+      .orderBy(
+        asc(storefrontCheckoutProviderEvents.occurredAt),
+        asc(storefrontCheckoutProviderEvents.receivedAt),
+      )
+      .for("update");
+    const eventIds = pendingEvents.map((event) => event.id);
+    const now = new Date();
+
+    if (mismatch) {
+      if (eventIds.length) {
+        await tx
+          .update(storefrontCheckoutProviderEvents)
+          .set({
+            processingStatus: "rejected",
+            rejectionReason: `Payments read ${mismatch}: expected ${locked.amountMinor} ${locked.currency}, got ${intent.amountMinor} ${intent.currency}.`,
+            processedAt: now,
+          })
+          .where(inArray(storefrontCheckoutProviderEvents.id, eventIds));
+      }
+      await tx
+        .update(storefrontCheckoutPaymentAttempts)
+        .set({ needsReconciliation: true, updatedAt: now })
+        .where(eq(storefrontCheckoutPaymentAttempts.id, locked.id));
+      return { outcome: "mismatch" as const, reason: mismatch };
+    }
+
+    const lastEvent = pendingEvents.at(-1);
+    const transition = await applyServiceStatus(
+      tx,
+      locked,
+      intent.status,
+      lastEvent ? { kind: "event", eventId: lastEvent.providerEventId } : { kind: "status_lookup" },
     );
 
-  for (const event of pending) {
-    const current = await lockServiceAttempt(tx, attempt.tenantId, attempt.id);
-    if (!current) {
-      return;
+    if (eventIds.length) {
+      await tx
+        .update(storefrontCheckoutProviderEvents)
+        .set({
+          processingStatus: transition.ignored ? "ignored" : "processed",
+          rejectionReason: transition.ignored ? "Stale or regressive Payments status." : null,
+          processedAt: now,
+        })
+        .where(inArray(storefrontCheckoutProviderEvents.id, eventIds));
     }
 
-    const status = (event.payloadSummary as { status?: PaymentsStatus }).status;
-    if (!status) {
-      continue;
-    }
-
-    const transition = await applyServiceStatus(tx, current, status, {
-      kind: "event",
-      eventId: event.providerEventId,
-    });
-
-    await tx
-      .update(storefrontCheckoutProviderEvents)
-      .set({
-        paymentAttemptId: attempt.id,
-        processingStatus: transition.ignored ? "ignored" : "processed",
-        rejectionReason: transition.ignored ? "Stale or regressive Payments status." : null,
-        processedAt: new Date(),
-      })
-      .where(eq(storefrontCheckoutProviderEvents.id, event.id));
-  }
+    return { outcome: "applied" as const, status: transition.status, ignored: transition.ignored };
+  });
 }
 
 export type ServiceSubmissionResult =
@@ -260,27 +361,47 @@ async function recordCorrelation(
       .where(eq(storefrontCheckoutPaymentAttempts.id, locked.id));
 
     const correlated = { ...locked, paymentsPaymentId: intent.id };
-    const transition = await applyServiceStatus(tx, correlated, intent.status, {
-      kind: "create_response",
-    });
-    await applyUnmatchedEvents(
+    // A create response can only move the attempt forward to a non-terminal
+    // status; success, failure and cancellation wait for a verified read.
+    const terminal = isTerminalCheckoutStatus(mapPaymentsStatusToCheckoutStatus(intent.status));
+    const status = terminal
+      ? (locked.status as CheckoutPaymentOutcomeStatus)
+      : (await applyServiceStatus(tx, correlated, intent.status, { kind: "create_response" })).status;
+    const linkedEvents = await linkUnmatchedEvents(
       tx,
-      { ...correlated, status: transition.status },
+      correlated,
       locked.paymentsMerchantKey as PaymentsMerchantKey,
     );
 
-    const [final] = await tx
-      .select({ status: storefrontCheckoutPaymentAttempts.status })
-      .from(storefrontCheckoutPaymentAttempts)
-      .where(eq(storefrontCheckoutPaymentAttempts.id, locked.id))
-      .limit(1);
-
     return {
       kind: "handoff" as const,
-      status: final!.status as CheckoutPaymentOutcomeStatus,
+      status,
       redirectUrl: intent.redirectUrl,
+      needsVerifiedRead: terminal || linkedEvents > 0,
     };
   });
+}
+
+/** Correlates, then settles early signed events or a terminal create status through a verified read. */
+async function correlateAndSettle(
+  db: DbClient,
+  attempt: AttemptRow,
+  intent: PaymentsIntent,
+  deps: PaymentsServiceDeps,
+): Promise<ServiceSubmissionResult> {
+  const correlated = await recordCorrelation(db, attempt, intent);
+  if (correlated.kind !== "handoff" || !correlated.needsVerifiedRead) {
+    return correlated.kind === "handoff"
+      ? { kind: "handoff", status: correlated.status, redirectUrl: correlated.redirectUrl }
+      : correlated;
+  }
+
+  const settled = await applyVerifiedPaymentRead(db, attempt.tenantId, attempt.id, deps);
+  return {
+    kind: "handoff",
+    status: settled.outcome === "applied" ? settled.status : correlated.status,
+    redirectUrl: correlated.redirectUrl,
+  };
 }
 
 async function markAttempt(
@@ -354,7 +475,7 @@ export async function submitServiceAttempt(
 
   if (result.kind === "ok") {
     try {
-      return await recordCorrelation(db, attempt, result.value);
+      return await correlateAndSettle(db, attempt, result.value, deps);
     } catch {
       await markAttempt(db, attempt, { status: "unknown", needsReconciliation: true });
       return { kind: "unknown", reason: "correlation_failed" };
@@ -408,7 +529,7 @@ export async function reconcileServiceAttempt(
     const replay = await callCreate(attempt, client);
     if (replay.kind === "ok") {
       try {
-        await recordCorrelation(db, attempt, replay.value);
+        await correlateAndSettle(db, attempt, replay.value, deps);
       } catch {
         // The next read retries the same idempotent replay.
       }
@@ -416,17 +537,5 @@ export async function reconcileServiceAttempt(
     return;
   }
 
-  const lookup = await client.getPaymentIntent(attempt.paymentsPaymentId, expectedIntent(attempt));
-  if (lookup.kind !== "ok") {
-    return;
-  }
-
-  await withTenantContext(db, attempt.tenantId, async (tx) => {
-    const locked = await lockServiceAttempt(tx, attempt.tenantId, attempt.id);
-    if (!locked) {
-      return;
-    }
-
-    await applyServiceStatus(tx, locked, lookup.value.status, { kind: "status_lookup" });
-  });
+  await applyVerifiedPaymentRead(db, attempt.tenantId, attempt.id, deps);
 }

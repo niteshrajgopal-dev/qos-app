@@ -1,6 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { createPaymentsServiceClient } from "@/lib/payments-service/client";
+import {
+  createPaymentsServiceClient,
+  findPaymentsIntentMismatch,
+} from "@/lib/payments-service/client";
 import {
   createFakePaymentsService,
   makeTestAccessToken,
@@ -132,25 +135,63 @@ describe("Payments service client", () => {
     expect(fake.intents.size).toBe(1);
   });
 
-  it("reads an intent only when it matches the expected obligation", async () => {
+  it("reads a payment with the read role and reports amount and currency as Payments states them", async () => {
     const fake = createFakePaymentsService();
     const { client } = clientFor(fake);
     const created = await client.createPaymentIntent(CREATE_INPUT);
     if (created.kind !== "ok") throw new Error("expected ok");
     fake.setStatus(created.value.id, "succeeded");
 
-    await expect(client.getPaymentIntent(created.value.id, CREATE_INPUT)).resolves.toMatchObject({
+    const read = await client.getPaymentIntent(created.value.id);
+    expect(read).toMatchObject({
       kind: "ok",
-      value: { status: "succeeded" },
+      value: { status: "succeeded", amountMinor: "3600", currency: "AED", redirectUrl: null },
     });
+    expect(fake.requests.at(-1)).toMatchObject({
+      method: "GET",
+      path: `/v1/payment-intents/${created.value.id}`,
+    });
+    expect(fake.requests.at(-1)?.headers.authorization).toMatch(/^Bearer /);
+
+    fake.setIntentFields(created.value.id, { amountMinor: "3601", currency: "USD" });
+    await expect(client.getPaymentIntent(created.value.id)).resolves.toMatchObject({
+      kind: "ok",
+      value: { amountMinor: "3601", currency: "USD" },
+    });
+
     await expect(
-      client.getPaymentIntent(created.value.id, { ...CREATE_INPUT, amountMinor: "3700" }),
-    ).resolves.toMatchObject({ kind: "unknown", reason: "response_mismatch" });
+      clientFor(fake, ["Payments.Create"]).client.getPaymentIntent(created.value.id),
+    ).resolves.toEqual({ kind: "rejected", reason: "missing_role:Payments.Read" });
 
     fake.setReadBehaviour("server_error");
-    await expect(client.getPaymentIntent(created.value.id, CREATE_INPUT)).resolves.toMatchObject({
+    await expect(client.getPaymentIntent(created.value.id)).resolves.toMatchObject({
       kind: "unknown",
     });
+  });
+
+  it("compares a Payments read with the obligation as exact strings", () => {
+    const intent = {
+      amountMinor: "3600",
+      currency: "AED",
+      merchantId: "quotes-sandbox",
+      clientReference: "qos:ten_quotes_dev:pa_01",
+    };
+    expect(findPaymentsIntentMismatch(intent, CREATE_INPUT)).toBeNull();
+    expect(findPaymentsIntentMismatch({ ...intent, amountMinor: "03600" }, CREATE_INPUT)).toBe(
+      "amount_mismatch",
+    );
+    expect(findPaymentsIntentMismatch({ ...intent, amountMinor: "360" }, CREATE_INPUT)).toBe(
+      "amount_mismatch",
+    );
+    expect(findPaymentsIntentMismatch({ ...intent, currency: "USD" }, CREATE_INPUT)).toBe(
+      "currency_mismatch",
+    );
+    expect(findPaymentsIntentMismatch({ ...intent, merchantId: "azur-sandbox" }, CREATE_INPUT)).toBe(
+      "merchant_mismatch",
+    );
+    expect(
+      findPaymentsIntentMismatch({ ...intent, clientReference: "qos:ten_quotes_dev:pa_02" }, CREATE_INPUT),
+    ).toBe("client_reference_mismatch");
   });
 
   it("requests refunds with the refund role and a stable idempotency key", async () => {
