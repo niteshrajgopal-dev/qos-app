@@ -11,7 +11,7 @@ Contract: payments-platform branch `cursor/payments-sandbox-api` at contract com
 - The owner is `payments_service` only when the store's pilot flag is on and the tenant, storefront and branch match the server-side mapping. Otherwise it is `legacy_qos`, which is the existing QOS-43/QOS-44 Stripe Checkout path.
 - The owner never changes after insert. Status, events, browser returns and refunds follow the stored owner, not the flag.
 - Only the first successful create response carries the hosted URL. A replay with the same idempotency key returns the same payment ID with `next_action: null`. Suppose a customer retries while the obligation is unresolved or already paid. QOS then reconciles and returns the original attempt as `pending`, and it never starts a second payment. This is Nitesh Rajgopal's requirement.
-- Signed `payment.status_changed` events arrive at `POST /api/webhooks/payments/quotes` or `POST /api/webhooks/payments/azur`. Each endpoint has its own verifier key. QOS verifies Standard Webhooks v1 signatures within ±300 seconds and records each `event_id` once. Events carry status only, so QOS then reads the payment with its own token (`GET /v1/payment-intents/{id}`, Payments.Read) and fulfils only when `amount_minor` (exact decimal string), `AED`, the merchant and the business key match the attempt. The read's status is applied, at most once per event. On a mismatch QOS does not fulfil: the event is rejected with the reason and the attempt is flagged for reconciliation. If the read fails, the event stays received and QOS answers 503 so Payments redelivers. An event that arrives before correlation is held and verified the same way once the payment ID is stored. A create response never fulfils on its own: a terminal status in it also waits for a verified read. A terminal status is never regressed.
+- Signed `payment.status_changed` events for both stores arrive at one inbox, `POST /api/webhooks/payments`, signed with one destination key. This is Nitesh Rajgopal's requirement. QOS checks, in order: the Standard Webhooks v1 signature over the exact bytes (401 on failure), then that `application_id` is the QOS application (403), then the strict body (400). Only then does the signed `merchant_id` pick the store, by matching `PAYMENTS_QUOTES_EVENT_MERCHANT_ID` or `PAYMENTS_AZUR_EVENT_MERCHANT_ID`. An event for any other merchant gets 403 and nothing is recorded or fulfilled. Timestamps must be within ±300 seconds, and each `event_id` is recorded once, so a redelivery is applied once. Events carry status only, so QOS then reads the payment with its own token (`GET /v1/payment-intents/{id}`, Payments.Read) and fulfils only when `amount_minor` (exact decimal string), `AED`, the merchant and the business key match the attempt. The read's status is applied, at most once per event. On a mismatch QOS does not fulfil: the event is rejected with the reason and the attempt is flagged for reconciliation. If the read fails, the event stays received and QOS answers 503 so Payments redelivers. An event that arrives before correlation is held and verified the same way once the payment ID is stored. A create response never fulfils on its own: a terminal status in it also waits for a verified read. A terminal status is never regressed.
 - Browser returns use `GET /api/public/checkout/payment-returns/latest` or `GET /api/public/checkout/payment-attempts/{id}`. Each read asks Payments for the status while the event is pending. Legacy returns keep the Stripe `session_id` lookup.
 - Refunds use `POST /api/tenants/{tenantId}/checkout/payment-attempts/{attemptId}/refunds` and are administrator only. A legacy attempt is refunded through QOS's Stripe sandbox key. A service attempt is refunded through Payments (`POST /v1/payment-intents/{id}/refunds`) in AED, with the exact minor-unit amount as a decimal string. At `e5361b7` Payments refunds AED and USD payments, always in the payment's own currency.
 - Refund status and corrections: a refund that first succeeded can later fail at Stripe. Payments then sends one correction `payment.status_changed` event (for example `refunded` back to `partially_refunded` or `succeeded`); the event still carries status only. QOS verifies the signature, reads the payment and checks the amount and `AED` exactly as for any event. After the verified payment read, QOS also reads each open or succeeded Payments refund of the attempt (`GET /v1/refunds/{id}`, Payments.Read) and checks its payment, amount and `AED`. If Payments later reports a succeeded refund as failed, QOS marks it failed and sets `reversed_at` once. That releases the amount back to the refundable balance exactly once, however many events or reads report it. If a refund read fails, the event stays received and QOS answers 503 so Payments redelivers. A refund that does not match the QOS refund is not applied, and the attempt is flagged for reconciliation.
@@ -25,8 +25,7 @@ Contract: payments-platform branch `cursor/payments-sandbox-api` at contract com
 | Storefront | `stf_quotes_e748d7fc` | `stf_azur_08f83237` | code |
 | Branch | any branch bound to the storefront | `loc_al-warqaa_a8e66638` | code |
 | Merchant reference sent at create | `PAYMENTS_QUOTES_MERCHANT_REFERENCE` | `PAYMENTS_AZUR_MERCHANT_REFERENCE` | required when on |
-| Payments merchant UUID in events | `PAYMENTS_QUOTES_EVENT_MERCHANT_ID` | `PAYMENTS_AZUR_EVENT_MERCHANT_ID` | required when on |
-| Event verifier (Key Vault reference) | `PAYMENTS_QUOTES_EVENT_SIGNING_SECRET` → `kv-qos-dev-runtime/payments-quotes-event-signing-secret` | `PAYMENTS_AZUR_EVENT_SIGNING_SECRET` → `kv-qos-dev-runtime/payments-azur-event-signing-secret` | required when on |
+| Payments merchant UUID that routes events | `PAYMENTS_QUOTES_EVENT_MERCHANT_ID` | `PAYMENTS_AZUR_EVENT_MERCHANT_ID` | required when on; keep it set while the store's service attempts drain |
 | Return URL | `PAYMENTS_QUOTES_RETURN_URL` | `PAYMENTS_AZUR_RETURN_URL` | required when on |
 | Cancel URL | `PAYMENTS_QUOTES_CANCEL_URL` | `PAYMENTS_AZUR_CANCEL_URL` | required when on |
 
@@ -35,7 +34,8 @@ These settings are shared by both stores:
 - `PAYMENTS_SERVICE_MODE=sandbox`.
 - `PAYMENTS_SERVICE_BASE_URL`: the Payments API origin.
 - `PAYMENTS_SERVICE_TOKEN_SCOPE=<Payments API Application ID URI>/.default`.
-- `PAYMENTS_SERVICE_APPLICATION_ID`: the QOS application UUID registered in Payments.
+- `PAYMENTS_SERVICE_APPLICATION_ID`: the QOS application UUID registered in Payments. It is sent at create and is also the `application_id` every inbound event must carry.
+- `PAYMENTS_SERVICE_EVENT_SIGNING_SECRET`: the single event verifier, a Key Vault reference to `kv-qos-dev-runtime/payments-qos-event-signing-secret`.
 - `PAYMENTS_SERVICE_ALLOWED_REDIRECT_HOSTS`: defaults to `checkout.stripe.com`.
 
 The Quotes branch mapping is "any bound branch" because existing code names two HBZ location IDs (`loc_quotes_hbz` and `loc_hbz-stadium_a02d8b1b`).
@@ -44,7 +44,9 @@ If Payments has stopped new checkouts, create returns 503 `new_checkouts_disable
 
 A store with its flag on but its configuration incomplete returns 503 "Payments are temporarily unavailable for this storefront." QOS never falls back to legacy for that request.
 
-The verifier secret is the Payments destination key in `whsec_<base64 32 bytes>` form. During rotation, both values are separated by a space. QOS holds no Payments admin credentials and no provider secret for this path. The storefront holds no secrets.
+Event routing reads each store's merchant UUID whether or not its flag is on, so events for a store that was rolled back still apply. Two stores configured with the same merchant UUID make the inbox answer 503 rather than guess.
+
+The verifier secret is the single Payments destination key in `whsec_<base64 32 bytes>` form, the same base64 key as that destination's entry in the Payments worker's `SANDBOX_OUTBOX_ROUTES`. During rotation, both values are separated by a space. QOS holds no Payments admin credentials and no provider secret for this path. The storefront holds no secrets.
 
 ## Steps outside this repository (not performed by the agent)
 
@@ -55,9 +57,10 @@ The verifier secret is the Payments destination key in `whsec_<base64 32 bytes>`
 3. **Payments routes:** add one entry per store to the Payments API's `SANDBOX_CHECKOUT_ROUTES` backend secret reference.
    - Both entries use the QOS-QUOTES-DEV test key. Its QOS copy is the reference `kv-qos-dev-runtime/stripe-secret-key`; copy the key between vaults without ever writing the value down.
    - `success_url` and `cancel_url` must equal the store's `PAYMENTS_<STORE>_RETURN_URL` and `PAYMENTS_<STORE>_CANCEL_URL`, so each checkout returns to its own storefront.
-4. **Event destinations:** create one Payments event destination per store, pointing at `https://<qos-api-host>/api/webhooks/payments/quotes` and `.../azur`.
-   - Put each destination key in its own `kv-qos-dev-runtime` secret, as listed above.
-   - Reference that secret from the container app setting. Don't store the value directly.
+4. **Event destination:** create one Payments event destination for the QOS application, not one per store (payments-platform `docs/OPERATIONS.md`: one `payments.event_destinations` row plus one `SANDBOX_OUTBOX_ROUTES` entry with a single key).
+   - Its endpoint is `https://<QOS API FQDN>/api/webhooks/payments`.
+   - Put its key in `kv-qos-dev-runtime/payments-qos-event-signing-secret` and reference it from `PAYMENTS_SERVICE_EVENT_SIGNING_SECRET` on `ca-qos-dev-api`. Don't store the value directly.
+   - Remove any per-store event signing settings and their per-store Key Vault references from earlier drafts of this pilot. QOS no longer reads them; the pull request lists the names.
 5. **Stripe dashboard:** no change. The shared-sandbox Stripe events that Payments creates carry no QOS metadata, so the legacy QOS Stripe webhook acknowledges them as `not_qos_owned`.
 6. **Currency:** at `e5361b7` the Stripe sandbox adapter accepts AED in fils from 200 to 99999999 and never substitutes currency. QOS sends exact AED minor units. A quote below AED 2.00 gets 422 `unsupported` before Payments stores anything; QOS marks the attempt failed and tells the customer "No payment was taken."
 
@@ -68,9 +71,9 @@ Lead with the QOS flag. The rollback for each store is that store's QOS per-merc
 Quotes:
 
 1. Set `PAYMENTS_PILOT_QUOTES_ENABLED=false`, or remove it, on `ca-qos-dev-api`, then restart the revision. New Quotes checkouts go back to `legacy_qos` immediately. Azur is unaffected.
-2. Leave the `PAYMENTS_QUOTES_*` settings, the event destination, the Key Vault reference and the Payments route in place. Existing Quotes service attempts still need them for events, status reads, refunds and refund corrections.
+2. Leave the `PAYMENTS_QUOTES_*` settings (especially `PAYMENTS_QUOTES_EVENT_MERCHANT_ID`), the shared event destination, its Key Vault reference and the Payments route in place. Existing Quotes service attempts still need them for events, status reads, refunds and refund corrections.
 3. List unresolved service attempts with the inventory query below. Each one keeps its quote blocked until it is reconciled; a read of the attempt reconciles it. A Checkout Session expires 24 hours after it opens, so the store has drained when no service attempt is unresolved.
-4. After every Quotes service attempt is terminal and refunded or settled, you may remove the Quotes route and destination on the Payments side.
+4. After every Quotes service attempt is terminal and refunded or settled, you may remove the Quotes route on the Payments side. The single event destination stays while Azur uses it.
 
 Azur: use the same steps with `PAYMENTS_PILOT_AZUR_ENABLED` and the `PAYMENTS_AZUR_*` settings. Quotes is unaffected.
 
