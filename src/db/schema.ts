@@ -4658,6 +4658,8 @@ export const inventoryWarehouses = qos.table(
   (table) => [
     unique("inventory_warehouses_tenant_id_id_unique").on(table.tenantId, table.id),
     unique("inventory_warehouses_tenant_public_id_unique").on(table.tenantId, table.publicId),
+    /** QOS-201 (0066): target of the stock ledger's warehouse + branch FKs. */
+    unique("inventory_warehouses_tenant_id_location_unique").on(table.tenantId, table.id, table.locationId),
     foreignKey({
       name: "inventory_warehouses_location_fk",
       columns: [table.tenantId, table.locationId],
@@ -5036,6 +5038,219 @@ export const recipeVersionModifierEffects = qos.table(
   ],
 );
 
+export type StockOperationKind =
+  | "opening_stock"
+  | "receipt"
+  | "waste"
+  | "count_adjustment"
+  | "sale_consumption"
+  | "reversal";
+export type StockValueStatus = "known" | "missing_cost" | "policy_pending";
+
+/** How an entered quantity became storage-unit quantity, frozen at posting. */
+export type StockConversionSnapshot = {
+  /** Exact factor text: 1 entered unit = factor storage units. */
+  factor: string;
+  /** Unit codes from the entered unit to the storage unit. */
+  path: string[];
+  /** Public ids of the item conversion rules used (standard edges have none). */
+  rulePublicIds: string[];
+  /** Business date in the branch time zone whose rules were used. */
+  rulesOn: string;
+};
+
+/** The policy decisions applied at posting, so later policy changes never reinterpret a row. */
+export type StockPolicySnapshot = {
+  version: string;
+  valuation: string;
+  backdating: string;
+  negativeStock: string;
+  precision: string;
+};
+
+/* QOS-201 stock ledger (0066). One stock_operations row per logical stock
+   operation (unique idempotency key and unique source document) and its
+   signed stock_movements lines in the item's storage unit. Both are
+   append-only: qos_app may only SELECT and INSERT, and a trigger refuses
+   UPDATE and DELETE for every role. Balances are sums of movements. */
+export const stockOperations = qos.table(
+  "stock_operations",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id")
+      .notNull()
+      .references(() => tenants.id, { onDelete: "restrict" }),
+    publicId: text("public_id").notNull(),
+    kind: text("kind").notNull().$type<StockOperationKind>(),
+    locationId: uuid("location_id").notNull(),
+    warehouseId: uuid("warehouse_id").notNull(),
+    idempotencyKey: text("idempotency_key").notNull(),
+    requestHash: text("request_hash").notNull(),
+    sourceType: text("source_type").notNull(),
+    sourcePublicId: text("source_public_id").notNull(),
+    sourceReference: text("source_reference"),
+    reversesOperationId: uuid("reverses_operation_id"),
+    reason: text("reason"),
+    effectiveAt: timestamp("effective_at", { withTimezone: true }).notNull(),
+    recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull(),
+    actorSubject: text("actor_subject").notNull(),
+    actorRole: text("actor_role").notNull().$type<"administrator" | "user">(),
+    lineCount: integer("line_count").notNull(),
+    policy: jsonb("policy").$type<StockPolicySnapshot>().notNull(),
+  },
+  (table) => [
+    unique("stock_operations_tenant_id_id_unique").on(table.tenantId, table.id),
+    unique("stock_operations_tenant_public_id_unique").on(table.tenantId, table.publicId),
+    unique("stock_operations_tenant_idempotency_unique").on(table.tenantId, table.idempotencyKey),
+    unique("stock_operations_source_unique").on(table.tenantId, table.sourceType, table.sourcePublicId),
+    foreignKey({
+      name: "stock_operations_warehouse_location_fk",
+      columns: [table.tenantId, table.warehouseId, table.locationId],
+      foreignColumns: [inventoryWarehouses.tenantId, inventoryWarehouses.id, inventoryWarehouses.locationId],
+    }).onDelete("restrict"),
+    foreignKey({
+      name: "stock_operations_location_fk",
+      columns: [table.tenantId, table.locationId],
+      foreignColumns: [locations.tenantId, locations.id],
+    }).onDelete("restrict"),
+    foreignKey({
+      name: "stock_operations_reverses_fk",
+      columns: [table.tenantId, table.reversesOperationId],
+      foreignColumns: [table.tenantId, table.id],
+    }).onDelete("restrict"),
+    uniqueIndex("stock_operations_one_reversal_unique")
+      .on(table.tenantId, table.reversesOperationId)
+      .where(sql`reverses_operation_id IS NOT NULL`),
+    index("stock_operations_tenant_warehouse_effective_idx").on(table.tenantId, table.warehouseId, table.effectiveAt),
+    check("stock_operations_public_id_check", sql`${table.publicId} ~ '^stkop_[a-z0-9_-]+$'`),
+    check(
+      "stock_operations_kind_check",
+      sql`${table.kind} IN ('opening_stock', 'receipt', 'waste', 'count_adjustment', 'sale_consumption', 'reversal')`,
+    ),
+    check("stock_operations_idempotency_key_check", sql`${table.idempotencyKey} ~ '^[A-Za-z0-9._:-]{8,200}$'`),
+    check("stock_operations_request_hash_check", sql`${table.requestHash} ~ '^[0-9a-f]{64}$'`),
+    check("stock_operations_source_type_check", sql`${table.sourceType} ~ '^[a-z][a-z0-9_]{1,47}$'`),
+    check("stock_operations_source_public_id_check", sql`char_length(${table.sourcePublicId}) BETWEEN 1 AND 120`),
+    check(
+      "stock_operations_source_reference_check",
+      sql`${table.sourceReference} IS NULL OR char_length(${table.sourceReference}) <= 200`,
+    ),
+    check("stock_operations_reason_check", sql`${table.reason} IS NULL OR char_length(${table.reason}) <= 400`),
+    check(
+      "stock_operations_reversal_check",
+      sql`(${table.kind} = 'reversal') = (${table.reversesOperationId} IS NOT NULL)`,
+    ),
+    check("stock_operations_reversal_reason_check", sql`${table.kind} <> 'reversal' OR ${table.reason} IS NOT NULL`),
+    check("stock_operations_not_future_check", sql`${table.effectiveAt} <= ${table.recordedAt} + interval '2 minutes'`),
+    check("stock_operations_actor_role_check", sql`${table.actorRole} IN ('administrator', 'user')`),
+    check("stock_operations_line_count_check", sql`${table.lineCount} BETWEEN 1 AND 200`),
+  ],
+);
+
+export const stockMovements = qos.table(
+  "stock_movements",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    publicId: text("public_id").notNull(),
+    operationId: uuid("operation_id").notNull(),
+    lineNumber: integer("line_number").notNull(),
+    locationId: uuid("location_id").notNull(),
+    warehouseId: uuid("warehouse_id").notNull(),
+    /** Warehouse code at posting (codes never change, so this quotes it for exports). */
+    warehouseCode: text("warehouse_code").notNull(),
+    itemId: uuid("item_id").notNull(),
+    /** Signed quantity in micros of the item's storage unit: positive in, negative out. */
+    quantityMicros: bigint("quantity_micros", { mode: "bigint" }).notNull(),
+    storageUnitId: uuid("storage_unit_id").notNull(),
+    /** Signed quantity as entered, in micros of the entered unit. */
+    enteredQuantityMicros: bigint("entered_quantity_micros", { mode: "bigint" }).notNull(),
+    enteredUnitId: uuid("entered_unit_id").notNull(),
+    conversion: jsonb("conversion").$type<StockConversionSnapshot>().notNull(),
+    valueStatus: text("value_status").notNull().$type<StockValueStatus>(),
+    /** Signed value in micros of the tenant base currency; only when value_status is known. */
+    valueMicros: bigint("value_micros", { mode: "bigint" }),
+    /** Cost per 1 entered unit as given by the source document. */
+    unitCostMicros: bigint("unit_cost_micros", { mode: "bigint" }),
+    currency: char("currency", { length: 3 }),
+    costSource: text("cost_source").$type<"source_document" | "reversal">(),
+    reversesMovementId: uuid("reverses_movement_id"),
+    effectiveAt: timestamp("effective_at", { withTimezone: true }).notNull(),
+    recordedAt: timestamp("recorded_at", { withTimezone: true }).notNull(),
+    actorSubject: text("actor_subject").notNull(),
+    /** Insertion order; breaks ties between movements with the same effective time. */
+    ledgerSequence: bigint("ledger_sequence", { mode: "bigint" }).generatedAlwaysAsIdentity().notNull(),
+  },
+  (table) => [
+    unique("stock_movements_tenant_id_id_unique").on(table.tenantId, table.id),
+    unique("stock_movements_tenant_public_id_unique").on(table.tenantId, table.publicId),
+    unique("stock_movements_operation_line_unique").on(table.tenantId, table.operationId, table.lineNumber),
+    foreignKey({
+      name: "stock_movements_operation_fk",
+      columns: [table.tenantId, table.operationId],
+      foreignColumns: [stockOperations.tenantId, stockOperations.id],
+    }).onDelete("restrict"),
+    foreignKey({
+      name: "stock_movements_warehouse_location_fk",
+      columns: [table.tenantId, table.warehouseId, table.locationId],
+      foreignColumns: [inventoryWarehouses.tenantId, inventoryWarehouses.id, inventoryWarehouses.locationId],
+    }).onDelete("restrict"),
+    foreignKey({
+      name: "stock_movements_item_fk",
+      columns: [table.tenantId, table.itemId],
+      foreignColumns: [inventoryItems.tenantId, inventoryItems.id],
+    }).onDelete("restrict"),
+    foreignKey({
+      name: "stock_movements_storage_unit_fk",
+      columns: [table.tenantId, table.storageUnitId],
+      foreignColumns: [inventoryUnits.tenantId, inventoryUnits.id],
+    }).onDelete("restrict"),
+    foreignKey({
+      name: "stock_movements_entered_unit_fk",
+      columns: [table.tenantId, table.enteredUnitId],
+      foreignColumns: [inventoryUnits.tenantId, inventoryUnits.id],
+    }).onDelete("restrict"),
+    foreignKey({
+      name: "stock_movements_reverses_fk",
+      columns: [table.tenantId, table.reversesMovementId],
+      foreignColumns: [table.tenantId, table.id],
+    }).onDelete("restrict"),
+    uniqueIndex("stock_movements_one_reversal_unique")
+      .on(table.tenantId, table.reversesMovementId)
+      .where(sql`reverses_movement_id IS NOT NULL`),
+    index("stock_movements_position_idx").on(
+      table.tenantId,
+      table.warehouseId,
+      table.itemId,
+      table.effectiveAt,
+      table.ledgerSequence,
+    ),
+    index("stock_movements_tenant_effective_idx").on(table.tenantId, table.effectiveAt, table.ledgerSequence),
+    index("stock_movements_tenant_item_idx").on(table.tenantId, table.itemId),
+    check("stock_movements_public_id_check", sql`${table.publicId} ~ '^stkmv_[a-z0-9_-]+$'`),
+    check("stock_movements_line_number_check", sql`${table.lineNumber} BETWEEN 1 AND 200`),
+    check("stock_movements_quantity_check", sql`${table.quantityMicros} <> 0`),
+    check(
+      "stock_movements_entered_quantity_check",
+      sql`${table.enteredQuantityMicros} <> 0 AND sign(${table.enteredQuantityMicros}) = sign(${table.quantityMicros})`,
+    ),
+    check("stock_movements_value_status_check", sql`${table.valueStatus} IN ('known', 'missing_cost', 'policy_pending')`),
+    check(
+      "stock_movements_value_check",
+      sql`(${table.valueStatus} = 'known' AND ${table.valueMicros} IS NOT NULL AND ${table.currency} IS NOT NULL AND ${table.costSource} IS NOT NULL) OR (${table.valueStatus} <> 'known' AND ${table.valueMicros} IS NULL AND ${table.currency} IS NULL AND ${table.costSource} IS NULL)`,
+    ),
+    check(
+      "stock_movements_unit_cost_check",
+      sql`${table.unitCostMicros} IS NULL OR (${table.unitCostMicros} >= 0 AND ${table.valueStatus} = 'known')`,
+    ),
+    check("stock_movements_currency_check", sql`${table.currency} IS NULL OR ${table.currency} ~ '^[A-Z]{3}$'`),
+    check(
+      "stock_movements_cost_source_check",
+      sql`${table.costSource} IS NULL OR ${table.costSource} IN ('source_document', 'reversal')`,
+    ),
+  ],
+);
+
 export type InventoryUnitRecord = typeof inventoryUnits.$inferSelect;
 export type InventoryItemRecord = typeof inventoryItems.$inferSelect;
 export type InventoryItemConversionRecord = typeof inventoryItemConversions.$inferSelect;
@@ -5050,6 +5265,8 @@ export type RecipeVersionStepRecord = typeof recipeVersionSteps.$inferSelect;
 export type RecipeVersionSnapshotRecord = typeof recipeVersionSnapshots.$inferSelect;
 export type RecipeSellableLinkRecord = typeof recipeSellableLinks.$inferSelect;
 export type RecipeVersionModifierEffectRecord = typeof recipeVersionModifierEffects.$inferSelect;
+export type StockOperationRecord = typeof stockOperations.$inferSelect;
+export type StockMovementRecord = typeof stockMovements.$inferSelect;
 
 export const schema = {
   tenants,

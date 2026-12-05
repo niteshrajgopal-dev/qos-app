@@ -380,7 +380,7 @@ export function ItemEditorScreen({ tenantId, itemPublicId }: { tenantId: string;
                   canEdit={canEdit && detail.item.status === "active"}
                   onChange={applyDetail}
                 />
-                <ItemRelatedPanel tenantId={tenantId} usage={detail.usage} />
+                <ItemRelatedPanel tenantId={tenantId} itemPublicId={detail.item.publicId} usage={detail.usage} />
               </>
             ) : null}
           </>

@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, isNull } from "drizzle-orm";
+import { and, asc, desc, eq, isNull, sql } from "drizzle-orm";
 
 import type { DbClient } from "@/db/client";
 import {
@@ -17,6 +17,7 @@ import {
   recipeVersionLines,
   recipeVersionModifierEffects,
   recipeVersions,
+  stockMovements,
 } from "@/db/schema";
 import { auditActorClassFromStaffRole, recordTenantAuditEventInTx } from "@/lib/audit/tenant-audit";
 import type { GraphRule } from "@/lib/inventory/conversion-graph";
@@ -635,8 +636,9 @@ async function countItemEffectUsagesInTx(tx: DbClient, tenantId: string, itemId:
  * costs are the item's own history, and the default supplier and category
  * are references from the item. QOS-198 adds recipe lines (open drafts and
  * current or scheduled approved versions), live direct-stock links and the
- * active prepared recipe that makes the item; QOS-201 adds stock balances and
- * movements.
+ * active prepared recipe that makes the item; QOS-201 adds the warehouses
+ * where the item's stock balance is not zero. Movement history alone does not
+ * block archive: an archived item keeps its ledger.
  */
 export async function itemDependencies(tx: DbClient, tenantId: string, itemId: string): Promise<Dependency[]> {
   const today = await tenantToday(tx, tenantId);
@@ -646,7 +648,28 @@ export async function itemDependencies(tx: DbClient, tenantId: string, itemId: s
     { kind: "recipe_effects", count: await countItemEffectUsagesInTx(tx, tenantId, itemId, today) },
     { kind: "sellable_links", count: usage.directStockLinks },
     { kind: "recipe_outputs", count: usage.outputOf.length },
+    { kind: "stock_balances", count: await countNonZeroStockPositionsInTx(tx, tenantId, itemId) },
   ].filter((dependency) => dependency.count > 0);
+}
+
+/** QOS-201: warehouses where the item's current stock balance is not zero. */
+async function countNonZeroStockPositionsInTx(tx: DbClient, tenantId: string, itemId: string): Promise<number> {
+  const positions = await tx
+    .select({ warehouseId: stockMovements.warehouseId })
+    .from(stockMovements)
+    .where(and(eq(stockMovements.tenantId, tenantId), eq(stockMovements.itemId, itemId)))
+    .groupBy(stockMovements.warehouseId)
+    .having(sql`sum(${stockMovements.quantityMicros}) <> 0`);
+  return positions.length;
+}
+
+/** QOS-201: posted movements of the item (any warehouse, any sign). */
+async function countStockMovementsInTx(tx: DbClient, tenantId: string, itemId: string): Promise<number> {
+  const [row] = await tx
+    .select({ count: sql<number>`count(*)::int` })
+    .from(stockMovements)
+    .where(and(eq(stockMovements.tenantId, tenantId), eq(stockMovements.itemId, itemId)));
+  return row?.count ?? 0;
 }
 
 function generateItemPublicId(nameEn: string) {
@@ -772,6 +795,18 @@ export async function updateItem(
       }
     }
     const designations = await resolveDesignations(tx, tenantId, body, item);
+    if (designations.storageUnitId !== undefined && designations.storageUnitId !== item.storageUnitId) {
+      // QOS-201: posted quantities are in the storage unit, so changing it would reinterpret the ledger.
+      const movements = await countStockMovementsInTx(tx, tenantId, item.id);
+      if (movements > 0) {
+        throw new InventoryDependencyError(
+          "This item has stock movements in its storage unit, so the storage unit cannot change.",
+          "storage_unit_has_stock",
+          "storageUnitPublicId",
+          [{ kind: "stock_movements", count: movements }],
+        );
+      }
+    }
     const defaultSupplier = await resolveDefaultSupplier(tx, tenantId, body, item);
     const category = await resolveCategory(tx, tenantId, body, item);
     const [updated] = await tx

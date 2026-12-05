@@ -1,6 +1,6 @@
 import type { StaffLocale } from "@/lib/staff/locale";
 
-/* QOS-195 to QOS-199 staff copy for inventory and recipe API error codes. The API message stays
+/* QOS-195 to QOS-201 staff copy for inventory and recipe API error codes. The API message stays
    English for logs and API clients; the staff UI shows this copy instead. */
 
 type Bilingual = Record<StaffLocale, string>;
@@ -50,8 +50,12 @@ export const INVENTORY_ERROR_COPY = {
     ar: "هذا الصنف مؤرشف. استعده قبل استخدامه أو تغيير تحويلاته أو تكلفته.",
   },
   item_in_use: {
-    en: "This item is still used by a recipe or a sellable link and cannot be archived or change kind.",
-    ar: "هذا الصنف لا يزال مستخدمًا في وصفة أو ربط بيع ولا يمكن أرشفته أو تغيير نوعه.",
+    en: "This item is still used by a recipe or a sellable link, or is held in stock, and cannot be archived or change kind.",
+    ar: "هذا الصنف لا يزال مستخدمًا في وصفة أو ربط بيع أو موجودًا في المخزون، ولا يمكن أرشفته أو تغيير نوعه.",
+  },
+  storage_unit_has_stock: {
+    en: "This item has stock movements in its storage unit, so the storage unit cannot change.",
+    ar: "لهذا الصنف حركات مخزون بوحدة تخزينه، لذا لا يمكن تغيير وحدة التخزين.",
   },
   kind_invalid: { en: "Choose purchased or prepared.", ar: "اختر مشترى أو محضّر." },
   status_invalid: { en: "Choose active or archived.", ar: "اختر نشط أو مؤرشف." },
@@ -343,6 +347,64 @@ export const INVENTORY_ERROR_COPY = {
   channel_not_found: { en: "This sales channel was not found.", ar: "لم يتم العثور على قناة البيع هذه." },
   option_param_invalid: { en: "Choose each option at most 99 times.", ar: "اختر كل خيار 99 مرة على الأكثر." },
   defaults_invalid: { en: "Choose whether to apply default selections.", ar: "اختر ما إذا كانت الاختيارات الافتراضية ستُطبَّق." },
+  as_of_invalid: { en: "Enter a valid date and time for the cutoff.", ar: "أدخل تاريخًا ووقتًا صحيحين للحد الزمني." },
+  filter_invalid: { en: "One of the filters could not be read. Clear it and try again.", ar: "تعذّرت قراءة أحد عوامل التصفية. امسحه وحاول مرة أخرى." },
+  cursor_invalid: {
+    en: "This page of results is no longer valid. Start the search again.",
+    ar: "لم تعد صفحة النتائج هذه صالحة. ابدأ البحث من جديد.",
+  },
+  limit_invalid: { en: "Choose a page size from 1 to 200.", ar: "اختر حجم صفحة من 1 إلى 200." },
+  operation_not_found: { en: "This stock operation was not found.", ar: "لم يتم العثور على عملية المخزون هذه." },
+  branch_required: {
+    en: "All branches is a read view. Choose one branch for stock changes.",
+    ar: "عرض كل الفروع للاطلاع فقط. اختر فرعًا واحدًا لتغييرات المخزون.",
+  },
+  warehouse_other_branch: { en: "This warehouse belongs to another branch.", ar: "هذا المستودع تابع لفرع آخر." },
+  storage_unit_required: {
+    en: "Set the item's storage unit before posting stock.",
+    ar: "حدّد وحدة تخزين الصنف قبل ترحيل المخزون.",
+  },
+  unit_not_convertible: {
+    en: "This unit does not convert to the item's storage unit. Add a conversion for the item first.",
+    ar: "لا تتحول هذه الوحدة إلى وحدة تخزين الصنف. أضف تحويلًا للصنف أولًا.",
+  },
+  quantity_conversion_inexact: {
+    en: "This quantity does not convert to the storage unit exactly. A rounding rule has not been decided yet.",
+    ar: "لا تتحول هذه الكمية إلى وحدة التخزين بدقة. لم تُحدَّد قاعدة التقريب بعد.",
+  },
+  posting_not_permitted: { en: "Your role cannot post this kind of stock operation.", ar: "لا يسمح دورك بترحيل هذا النوع من عمليات المخزون." },
+  membership_inactive: { en: "Your membership is not active in this business.", ar: "عضويتك غير نشطة في هذا النشاط." },
+  idempotency_key_reused: {
+    en: "This request key was already used for a different stock operation.",
+    ar: "استُخدم مفتاح الطلب هذا بالفعل لعملية مخزون مختلفة.",
+  },
+  source_already_posted: { en: "This source document has already been posted.", ar: "رُحِّل هذا المستند المصدر بالفعل." },
+  source_branch_mismatch: { en: "The source document belongs to another branch.", ar: "المستند المصدر تابع لفرع آخر." },
+  effective_time_in_future: {
+    en: "The effective time cannot be in the future.",
+    ar: "لا يمكن أن يكون وقت السريان في المستقبل.",
+  },
+  backdate_policy_unresolved: {
+    en: "Stock can be dated earlier today only. Backdating to an earlier day has not been decided yet.",
+    ar: "يمكن تأريخ المخزون بوقت سابق من اليوم فقط. لم يُحسم بعد التأريخ بيوم سابق.",
+  },
+  negative_stock_policy_unresolved: {
+    en: "This would take stock below zero. Negative stock has not been decided yet, so it is refused.",
+    ar: "سيؤدي هذا إلى مخزون أقل من الصفر. لم يُحسم بعد المخزون السالب، لذا يُرفض.",
+  },
+  valuation_policy_unresolved: {
+    en: "Stock leaving a warehouse cannot carry a cost until a valuation method is decided.",
+    ar: "لا يمكن أن يحمل المخزون الخارج من المستودع تكلفة حتى تُحدَّد طريقة التقييم.",
+  },
+  value_rounding_policy_unresolved: {
+    en: "This value would need rounding, and a rounding rule has not been decided yet.",
+    ar: "تحتاج هذه القيمة إلى تقريب، ولم تُحدَّد قاعدة التقريب بعد.",
+  },
+  operation_already_reversed: { en: "This operation has already been reversed.", ar: "عُكست هذه العملية بالفعل." },
+  reversal_not_reversible: {
+    en: "A reversal cannot itself be reversed. Post a new operation instead.",
+    ar: "لا يمكن عكس عملية عكس. رحّل عملية جديدة بدلًا من ذلك.",
+  },
 } as const satisfies Record<string, Bilingual>;
 
 export type InventoryErrorCode = keyof typeof INVENTORY_ERROR_COPY;

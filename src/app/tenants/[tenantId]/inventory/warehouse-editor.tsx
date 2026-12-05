@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useState } from "react";
 
@@ -148,7 +149,16 @@ export function WarehouseEditorScreen({ tenantId, warehousePublicId }: { tenantI
         back={{ href: `${inventoryPath(tenantId)}?tab=warehouses`, label: t("inventoryBack") }}
         title={heading ? <span dir={heading.dir}>{heading.text}</span> : t(warehousePublicId ? "inventoryLoading" : "newWarehouseTitle")}
         description={t("warehouseBranchHelp")}
-        meta={detail && detail.dependencies.length === 0 ? <span className="qosp-meta-line">{t("warehouseNoHistory")}</span> : null}
+        meta={
+          detail ? (
+            <span className="qosp-meta-line">
+              {detail.dependencies.length === 0 ? `${t("warehouseNoHistory")} ` : null}
+              <Link href={`${inventoryPath(tenantId)}?tab=stock&warehouse=${encodeURIComponent(detail.warehouse.publicId)}`}>
+                {t("stockOpenForWarehouse")}
+              </Link>
+            </span>
+          ) : null
+        }
       />
       <div className="qosp-stack">
         {branch.status === "ready" && readOnly ? <PortalNotice tone="info">{t("inventoryReadOnlyNote")}</PortalNotice> : null}

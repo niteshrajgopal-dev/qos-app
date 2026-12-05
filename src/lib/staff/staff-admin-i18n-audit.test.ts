@@ -115,6 +115,8 @@ const AUDITED_SURFACES = [
   "app/tenants/[tenantId]/catalogue/recipes/new/page.tsx",
   "app/tenants/[tenantId]/catalogue/recipes/[recipePublicId]/page.tsx",
   "app/tenants/[tenantId]/catalogue/recipes/[recipePublicId]/versions/[versionPublicId]/page.tsx",
+  // QOS-201 stock balances, item and warehouse detail and movement ledger
+  "app/tenants/[tenantId]/inventory/stock-panel.tsx",
 ];
 
 const PORTAL_RESTYLED_SURFACES = [
@@ -666,7 +668,7 @@ describe("QOS-195 inventory copy", () => {
   it("keeps the inventory notice free of ticket IDs and English in Arabic", () => {
     const en = STAFF_UI_COPY.en.inventoryEmptyBody;
     const ar = STAFF_UI_COPY.ar.inventoryEmptyBody;
-    expect(en).toBe("Stock levels are not available yet.");
+    expect(en).toBe("Stock changes only through posted stock operations. The stock tab shows which sources post so far.");
     for (const text of [en, ar]) expect(text).not.toMatch(/QOS|\d/);
     expect(ar).toMatch(/[\u0600-\u06FF]/);
     expect(ar).not.toMatch(/[A-Za-z]/);
@@ -876,7 +878,6 @@ const QOS_197_COPY_KEYS = [
   "costEvidenceNone",
   "relatedTitle",
   "relatedRecipesNone",
-  "relatedStockNone",
   "inventoryEmptyBody",
   "inventoryMasterDataNote",
 ] as const satisfies readonly StaffUiCopyKey[];
@@ -912,9 +913,9 @@ describe("QOS-197 category, filter and reference cost copy", () => {
     });
   });
 
-  it("pins the inventory notice to stock levels only, in both languages", () => {
-    expect(STAFF_UI_COPY.en.inventoryEmptyBody).toBe("Stock levels are not available yet.");
-    expect(STAFF_UI_COPY.ar.inventoryEmptyBody).toBe("مستويات المخزون غير متاحة بعد.");
+  it("pins the inventory notice to posted stock only, in both languages", () => {
+    expect(STAFF_UI_COPY.en.inventoryEmptyBody).toBe("Stock changes only through posted stock operations. The stock tab shows which sources post so far.");
+    expect(STAFF_UI_COPY.ar.inventoryEmptyBody).toBe("لا يتغير المخزون إلا عبر عمليات المخزون المرحَّلة. يعرض تبويب المخزون المصادر التي تُرحِّل حتى الآن.");
     expect(STAFF_UI_COPY.en.inventoryMasterDataNote).toBe(
       "Units, items, categories, costs, conversions and suppliers apply to every branch. A warehouse belongs to one branch.",
     );
@@ -1064,6 +1065,90 @@ describe("QOS-198 recipe and sellable link copy", () => {
     const page = readFileSync(path.join(ROOT, "app/tenants/[tenantId]/catalogue/recipes/page.tsx"), "utf8");
     expect(page).toContain("RecipesScreen");
     expect(page).not.toContain("Phase2EntryScreen");
+  });
+});
+
+/* QOS-201: stock copy follows the QOS-197 rules: English and Arabic
+   present, no English left in the Arabic (item and warehouse names, codes,
+   quantities, amounts and people are data, not copy), nothing shouted, no
+   ticket ids, sentence case, Arabic plural forms for every count, and every
+   key rendered by the stock surfaces. Missing values are named as missing. */
+describe("QOS-201 stock ledger copy", () => {
+  const keys = (Object.keys(STAFF_UI_COPY.en) as StaffUiCopyKey[]).filter((key) => key.startsWith("stock"));
+  const sources = [
+    "app/tenants/[tenantId]/inventory/stock-panel.tsx",
+    "app/tenants/[tenantId]/inventory/inventory-screen.tsx",
+    "app/tenants/[tenantId]/inventory/item-cost-panel.tsx",
+    "app/tenants/[tenantId]/inventory/warehouse-editor.tsx",
+    "app/tenants/[tenantId]/inventory/dependency-notice.tsx",
+  ]
+    .map((relative) => readFileSync(path.join(ROOT, relative), "utf8"))
+    .join("\n");
+
+  it("covers the stock copy", () => {
+    expect(keys.length).toBeGreaterThan(50);
+  });
+
+  it.each(keys)("%s has English and Arabic text with no English, ticket ids or shouting", (key) => {
+    const en = STAFF_UI_COPY.en[key];
+    const ar = STAFF_UI_COPY.ar[key];
+    expect(en.trim().length).toBeGreaterThan(0);
+    expect(ar).toMatch(/[\u0600-\u06FF]/);
+    expect(ar).not.toBe(en);
+    expect(ar.replace(/\{\w+\}/g, "")).not.toMatch(/[A-Za-z]/);
+    for (const text of [en, ar]) expect(text).not.toMatch(/QOS|[A-Z]{2,}-\d/);
+    const letters = en.replace(/\{\w+\}/g, "").replace(/[^A-Za-z]/g, "");
+    expect(letters !== letters.toUpperCase()).toBe(true);
+    const words = en.replace(/\{\w+\}/g, "").split(/\s+/).filter(Boolean);
+    words.forEach((word, index) => {
+      const sentenceStart = index === 0 || /[.?:]$/.test(words[index - 1]!);
+      if (!sentenceStart && !PROPER_NOUNS.has(word)) expect(word, `${key}: ${en}`).not.toMatch(/^[A-Z]/);
+    });
+  });
+
+  it("references every stock key from the stock surfaces", () => {
+    const unused = keys.filter((key) => !sources.includes(`"${key}"`));
+    expect(unused).toEqual([]);
+  });
+
+  it("names missing cost and undecided valuation instead of showing zero", () => {
+    expect(STAFF_UI_COPY.en.stockValueNotZero).toContain("Not shown as zero");
+    expect(STAFF_UI_COPY.ar.stockValueNotZero).toContain("لا تُعرض كصفر");
+    expect(STAFF_UI_COPY.en.stockCoverageNote).toContain("never as zero");
+    expect(STAFF_UI_COPY.en.stockReadOnlyNote).toBe(
+      "Nothing on this page changes stock. Stock changes only when a source document is posted.",
+    );
+    expect(Object.keys(STAFF_UI_COPY.en)).not.toContain("relatedStockNone");
+  });
+
+  it("has Arabic plural forms for the stock counts", () => {
+    const countKeys = [
+      "stockMovementsCount",
+      "stockMissingCostMovements",
+      "stockPolicyPendingMovements",
+      "stockReversalMovements",
+      "stockRecordedAfterCutoff",
+      "stockMovementsDependency",
+      "stockBalancesDependency",
+    ] as const;
+    for (const key of countKeys) {
+      const forms = STAFF_COUNT_COPY.ar[key];
+      expect(Object.keys(forms).sort(), key).toEqual(["few", "many", "one", "other", "two", "zero"]);
+      for (const text of Object.values(forms)) {
+        expect(text, key).toMatch(/[\u0600-\u06FF]/);
+        expect(text.replace("{count}", ""), key).not.toMatch(/[A-Za-z]/);
+      }
+      expect(sources, key).toContain(`"${key}"`);
+    }
+    expect(staffCount("ar", "stockMovementsCount", 2)).toBe("حركتان");
+    expect(staffCount("ar", "stockMovementsCount", 3)).toBe("3 حركات");
+    expect(staffCount("ar", "stockBalancesDependency", 11)).toBe("موجود في المخزون في 11 مستودعًا");
+    expect(staffCount("en", "stockMovementsCount", 1)).toBe("1 movement");
+    expect(staffCount("en", "stockMovementsDependency", 2)).toBe("Has 2 stock movements");
+  });
+
+  it("keeps the stock surfaces free of all-caps styling", () => {
+    expect(sources).not.toMatch(/uppercase/i);
   });
 });
 

@@ -1,4 +1,4 @@
-import { and, asc, eq } from "drizzle-orm";
+import { and, asc, eq, sql } from "drizzle-orm";
 
 import type { DbClient } from "@/db/client";
 import {
@@ -7,6 +7,7 @@ import {
   type LocationRecord,
   locations,
   staffLocationScopes,
+  stockMovements,
 } from "@/db/schema";
 import { auditActorClassFromStaffRole, recordTenantAuditEventInTx } from "@/lib/audit/tenant-audit";
 import { type Dependency, InventoryConflictError, InventoryDependencyError, InventoryError } from "@/lib/inventory/errors";
@@ -85,15 +86,16 @@ function toWarehouseView({ warehouse, location }: WarehouseRow): WarehouseView {
 }
 
 /**
- * Records that depend on the warehouse. Nothing does yet: QOS-201 adds stock
- * movement and stock operation counts here and QOS-208 adds prep targets.
+ * Records that depend on the warehouse: its QOS-201 stock movements (history
+ * that must stay at this warehouse and branch). QOS-208 adds prep targets.
  * Archive and reassignment both report this list.
  */
 export async function warehouseDependencies(tx: DbClient, tenantId: string, warehouseId: string): Promise<Dependency[]> {
-  void tx;
-  void tenantId;
-  void warehouseId;
-  return [];
+  const [row] = await tx
+    .select({ count: sql<number>`count(*)::int` })
+    .from(stockMovements)
+    .where(and(eq(stockMovements.tenantId, tenantId), eq(stockMovements.warehouseId, warehouseId)));
+  return [{ kind: "stock_movements", count: row?.count ?? 0 }].filter((dependency) => dependency.count > 0);
 }
 
 function warehouseQuery(tx: DbClient, tenantId: string) {

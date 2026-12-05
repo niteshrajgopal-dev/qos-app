@@ -134,8 +134,11 @@ integrationDescribe("prepared recipes", () => {
   it("accepts a prepared item as a line of a sellable recipe and writes nothing but recipe and audit rows", async () => {
     const tables = await sql<{ table_name: string }[]>`
       SELECT table_name FROM information_schema.tables WHERE table_schema = 'qos' AND table_type = 'BASE TABLE' ORDER BY table_name`;
-    // There is no stock, ledger or production table to write to.
-    expect(tables.map((row) => row.table_name).filter((name) => /stock|ledger|production|movement/.test(name))).toEqual([]);
+    // The stock ledger exists (QOS-201) but recipe work never posts to it, and there is no production table.
+    expect(tables.map((row) => row.table_name).filter((name) => /stock|ledger|production|movement/.test(name))).toEqual([
+      "stock_movements",
+      "stock_operations",
+    ]);
     const counts = async () =>
       Object.fromEntries(
         await Promise.all(
@@ -164,6 +167,7 @@ integrationDescribe("prepared recipes", () => {
     await createSellableLink(db, tenantId, ADMIN, ACTOR, { variantPublicId: fx.latte.regular, kind: "recipe", recipePublicId: latte.recipe.publicId }, NOW);
 
     const after = await counts();
+    expect([after.stock_operations, after.stock_movements]).toEqual([0, 0]);
     const changed = Object.keys(after).filter((name) => after[name] !== before[name]).sort();
     expect(changed).toEqual([
       "recipe_sellable_links",
