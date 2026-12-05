@@ -98,6 +98,27 @@ describe("Payments service client", () => {
     expect(fake.intents.size).toBe(0);
   });
 
+  it("treats 503 new_checkouts_disabled on create as not created, without affecting reads", async () => {
+    const fake = createFakePaymentsService();
+    const { client } = clientFor(fake);
+    const created = await client.createPaymentIntent(CREATE_INPUT);
+    if (created.kind !== "ok") throw new Error("expected ok");
+
+    fake.setNewCheckouts("disabled");
+    await expect(
+      client.createPaymentIntent({
+        ...CREATE_INPUT,
+        clientReference: "qos:ten_quotes_dev:pa_02",
+        idempotencyKey: "qos.ten_quotes_dev.pa_02.create",
+      }),
+    ).resolves.toEqual({ kind: "rejected", reason: "new_checkouts_disabled", httpStatus: 503 });
+    await expect(client.getPaymentIntent(created.value.id)).resolves.toMatchObject({
+      kind: "ok",
+      value: { id: created.value.id },
+    });
+    expect(fake.intents.size).toBe(1);
+  });
+
   it("treats timeouts, server errors and mismatched responses as unknown", async () => {
     const fake = createFakePaymentsService();
     const { client } = clientFor(fake);

@@ -287,15 +287,24 @@ async function readJson(response: Response): Promise<unknown> {
   }
 }
 
-function isDisabledGate(body: unknown) {
+/**
+ * 503 bodies that mean Payments refused before storing anything or calling the
+ * provider. For a create this proves nothing about an earlier request with the
+ * same idempotency key, so callers only release an obligation on a first send.
+ */
+function disabledGateReason(body: unknown) {
   if (typeof body !== "object" || body === null) {
-    return false;
+    return null;
   }
 
   const data = body as Record<string, unknown>;
-  return (
-    data.code === "PAYMENTS_NOT_ENABLED" || data.error === "authorization_unavailable"
-  );
+  if (data.code === "PAYMENTS_NOT_ENABLED") {
+    return "payments_not_enabled";
+  }
+  if (data.error === "authorization_unavailable" || data.error === "new_checkouts_disabled") {
+    return data.error;
+  }
+  return null;
 }
 
 export function createPaymentsServiceClient(
@@ -390,16 +399,9 @@ export function createPaymentsServiceClient(
           : { kind: "unknown", reason: "response_mismatch", httpStatus: response.status };
       }
 
-      if (response.status === 503 && isDisabledGate(body)) {
-        const data = body as Record<string, unknown>;
-        return {
-          kind: "rejected",
-          reason:
-            data.code === "PAYMENTS_NOT_ENABLED"
-              ? "payments_not_enabled"
-              : "authorization_unavailable",
-          httpStatus: 503,
-        };
+      const gate = response.status === 503 ? disabledGateReason(body) : null;
+      if (gate) {
+        return { kind: "rejected", reason: gate, httpStatus: 503 };
       }
 
       if ([400, 401, 403, 422, 429].includes(response.status)) {
@@ -491,8 +493,9 @@ export function createPaymentsServiceClient(
           : { kind: "unknown", reason: "response_mismatch", httpStatus: response.status };
       }
 
-      if (response.status === 503 && isDisabledGate(body)) {
-        return { kind: "rejected", reason: "payments_not_enabled", httpStatus: 503 };
+      const gate = response.status === 503 ? disabledGateReason(body) : null;
+      if (gate && gate !== "new_checkouts_disabled") {
+        return { kind: "rejected", reason: gate, httpStatus: 503 };
       }
 
       if ([400, 401, 403, 404, 422, 429].includes(response.status)) {

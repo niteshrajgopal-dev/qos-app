@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
-import { eq } from "drizzle-orm";
+import { desc, eq } from "drizzle-orm";
 import type Stripe from "stripe";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -975,6 +975,104 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
     delete process.env.PAYMENTS_PILOT_QUOTES_ENABLED;
     const legacy = await pay(checkout, "pay_after_rollback", paymentsClient(fake));
     expect(legacy.processingOwner).toBe("legacy_qos");
+  });
+
+  it("tells the customer no payment was taken when Payments has stopped new checkouts, and releases the quote", async () => {
+    const fake = newFake();
+    fake.setNewCheckouts("disabled");
+    process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "true";
+    const checkout = await startCheckout(quotes);
+
+    await expect(pay(checkout, "pay_backstop_on", paymentsClient(fake))).rejects.toMatchObject({
+      statusCode: 503,
+      message: expect.stringMatching(/No payment was taken/),
+    });
+    expect(fake.intents.size).toBe(0);
+    const [refused] = await db
+      .select()
+      .from(storefrontCheckoutPaymentAttempts)
+      .where(eq(storefrontCheckoutPaymentAttempts.tenantId, quotes.tenantId))
+      .orderBy(desc(storefrontCheckoutPaymentAttempts.createdAt))
+      .limit(1);
+    expect(refused).toMatchObject({
+      processingOwner: "payments_service",
+      status: "failed",
+      handoffSnapshot: { kind: "not_created", reason: "new_checkouts_disabled" },
+    });
+
+    fake.setNewCheckouts("enabled");
+    const resumed = await pay(checkout, "pay_backstop_off", paymentsClient(fake));
+    expect(resumed).toMatchObject({ processingOwner: "payments_service", status: "provider_handoff" });
+    expect(fake.intents.size).toBe(1);
+  });
+
+  it("keeps a lost-create attempt pending while Payments has stopped new checkouts, then settles it once checkouts resume", async () => {
+    const fake = newFake();
+    fake.queueCreate("timeout_after_accept");
+    const { checkout, response } = await startServicePayment(quotes, fake);
+    const [intent] = fake.intents.values();
+    fake.setNewCheckouts("disabled");
+
+    const retry = await pay(checkout, "pay_retry_backstop", paymentsClient(fake));
+    expect(retry).toMatchObject({
+      paymentAttemptPublicId: response.paymentAttemptPublicId,
+      status: "pending",
+    });
+    const outcome = await getAuthenticatedPaymentOutcome(
+      db,
+      checkout.request,
+      checkout.context,
+      response.paymentAttemptPublicId,
+      { paymentsClient: paymentsClient(fake) },
+    );
+    expect(outcome.status).toBe("unknown");
+    expect(await loadAttempt(response.paymentAttemptPublicId)).toMatchObject({
+      status: "unknown",
+      paymentsPaymentId: null,
+    });
+    const early = await paymentsStatusEvent("quotes", intent.id, "succeeded");
+    expect(early).toMatchObject({ status: 202, body: { outcome: "queued" } });
+    expect(fake.intents.size).toBe(1);
+
+    fake.setNewCheckouts("enabled");
+    await getAuthenticatedPaymentOutcome(
+      db,
+      checkout.request,
+      checkout.context,
+      response.paymentAttemptPublicId,
+      { paymentsClient: paymentsClient(fake) },
+    );
+    expect(await loadAttempt(response.paymentAttemptPublicId)).toMatchObject({
+      status: "succeeded",
+      paymentsPaymentId: intent.id,
+    });
+    expect(await eventRecord(early.eventId)).toMatchObject({ processingStatus: "processed" });
+    expect(fake.intents.size).toBe(1);
+  });
+
+  it("keeps events, reads, refunds and refund corrections working for open payments while new checkouts are stopped", async () => {
+    const fake = newFake();
+    const { response, row } = await startServicePayment(quotes, fake);
+    const paymentId = row.paymentsPaymentId!;
+    fake.setNewCheckouts("disabled");
+
+    expect(await paymentsStatusEvent("quotes", paymentId, "succeeded")).toMatchObject({
+      status: 200,
+      body: { outcome: "applied" },
+    });
+    const refund = await refundAs(response.paymentAttemptPublicId, "refund-backstop-001", fake);
+    expect(refund).toMatchObject({ status: "submitted", currency: "AED" });
+    const providerRefundId = (await loadRefund(refund.refundPublicId)).providerRefundReference!;
+    fake.setRefundStatus(providerRefundId, "succeeded");
+    await paymentsStatusEvent("quotes", paymentId, "refunded");
+    fake.setRefundStatus(providerRefundId, "failed");
+    await paymentsStatusEvent("quotes", paymentId, "succeeded");
+
+    expect(await loadRefund(refund.refundPublicId)).toMatchObject({ status: "failed" });
+    expect(await loadAttempt(response.paymentAttemptPublicId)).toMatchObject({
+      status: "succeeded",
+      paymentsStatus: "succeeded",
+    });
   });
 
   it("returns a 503 without contacting Payments when the pilot is on but not configured", async () => {

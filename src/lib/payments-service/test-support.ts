@@ -70,6 +70,7 @@ export function createFakePaymentsService(
   const createBehaviours: CreateBehaviour[] = [];
   let readBehaviour: "ok" | "server_error" = "ok";
   let refundReadBehaviour: "ok" | "server_error" = "ok";
+  let newCheckouts: "enabled" | "disabled" = "enabled";
   const readOverrides = new Map<string, Partial<Pick<FakeIntent, "amountMinor" | "currency">>>();
 
   function intentBody(
@@ -123,6 +124,9 @@ export function createFakePaymentsService(
     requests.push({ method, path: url.pathname, headers, body });
 
     if (method === "POST" && url.pathname === "/v1/payment-intents") {
+      if (newCheckouts === "disabled") {
+        return json(503, { error: "new_checkouts_disabled" });
+      }
       const behaviour = createBehaviours.shift() ?? "accept";
       if (behaviour === "payments_not_enabled") {
         return json(503, { code: "PAYMENTS_NOT_ENABLED", message: "Payment processing is not enabled." });
@@ -226,6 +230,10 @@ export function createFakePaymentsService(
     },
     setReadBehaviour(behaviour: "ok" | "server_error") {
       readBehaviour = behaviour;
+    },
+    /** PAYMENTS_SANDBOX_NEW_CHECKOUTS: disabled refuses every create, replays included, before storing anything. */
+    setNewCheckouts(value: "enabled" | "disabled") {
+      newCheckouts = value;
     },
     setRefundReadBehaviour(behaviour: "ok" | "server_error") {
       refundReadBehaviour = behaviour;
