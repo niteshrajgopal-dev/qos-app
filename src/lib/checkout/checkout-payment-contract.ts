@@ -18,6 +18,7 @@ export type CheckoutPaymentAttemptResponse = {
   isTest: true;
   provider: "stripe";
   providerMode: "sandbox" | "fixture";
+  processingOwner?: "legacy_qos" | "payments_service";
   handoff: CheckoutPaymentHandoffResponse;
 };
 

@@ -2741,6 +2741,18 @@ export const storefrontCheckoutPaymentAttempts = qos.table(
     outcomeSnapshot: jsonb("outcome_snapshot"),
     reconciledAt: timestamp("reconciled_at", { withTimezone: true }),
     lastProviderEventId: text("last_provider_event_id"),
+    processingOwner: text("processing_owner")
+      .$type<"legacy_qos" | "payments_service">()
+      .notNull()
+      .default("legacy_qos"),
+    businessPaymentKey: text("business_payment_key"),
+    paymentsMerchantKey: text("payments_merchant_key"),
+    paymentsMerchantReference: text("payments_merchant_reference"),
+    paymentsIdempotencyKey: text("payments_idempotency_key"),
+    paymentsPaymentId: uuid("payments_payment_id"),
+    paymentsStatus: text("payments_status"),
+    paymentsCorrelatedAt: timestamp("payments_correlated_at", { withTimezone: true }),
+    needsReconciliation: boolean("needs_reconciliation").notNull().default(false),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
       .defaultNow(),
@@ -2760,6 +2772,30 @@ export const storefrontCheckoutPaymentAttempts = qos.table(
     unique("storefront_checkout_payment_attempts_tenant_public_id_unique").on(
       table.tenantId,
       table.publicId,
+    ),
+    unique("storefront_checkout_payment_attempts_business_key_unique").on(
+      table.tenantId,
+      table.businessPaymentKey,
+    ),
+    uniqueIndex("storefront_checkout_payment_attempts_payments_payment_id_unique")
+      .on(table.paymentsPaymentId)
+      .where(sql`payments_payment_id IS NOT NULL`),
+    uniqueIndex("storefront_checkout_payment_attempts_service_open_quote_unique")
+      .on(table.tenantId, table.quoteId)
+      .where(
+        sql`processing_owner = 'payments_service' AND status IN ('pending', 'provider_handoff', 'unknown')`,
+      ),
+    check(
+      "storefront_checkout_payment_attempts_processing_owner_check",
+      sql`processing_owner IN ('legacy_qos', 'payments_service')`,
+    ),
+    check(
+      "storefront_checkout_payment_attempts_service_fields_check",
+      sql`processing_owner <> 'payments_service' OR (business_payment_key IS NOT NULL AND payments_merchant_key IS NOT NULL AND payments_merchant_reference IS NOT NULL AND payments_idempotency_key IS NOT NULL AND provider_reference IS NULL)`,
+    ),
+    check(
+      "storefront_checkout_payment_attempts_payments_id_owner_check",
+      sql`payments_payment_id IS NULL OR processing_owner = 'payments_service'`,
     ),
     index("storefront_checkout_payment_attempts_customer_public_id_idx").on(
       table.tenantId,
@@ -2797,6 +2833,10 @@ export const storefrontCheckoutProviderEvents = qos.table(
       .notNull()
       .defaultNow(),
     processedAt: timestamp("processed_at", { withTimezone: true }),
+    paymentsPaymentId: uuid("payments_payment_id"),
+    paymentsMerchantKey: text("payments_merchant_key"),
+    bodySha256: text("body_sha256"),
+    occurredAt: timestamp("occurred_at", { withTimezone: true }),
   },
   (table) => [
     foreignKey({
@@ -2814,6 +2854,10 @@ export const storefrontCheckoutProviderEvents = qos.table(
     index("storefront_checkout_provider_events_payment_attempt_idx").on(
       table.tenantId,
       table.paymentAttemptId,
+    ),
+    index("storefront_checkout_provider_events_payments_payment_idx").on(
+      table.tenantId,
+      table.paymentsPaymentId,
     ),
   ],
 );
@@ -2848,6 +2892,74 @@ export const storefrontCheckoutPaymentOperations = qos.table(
       table.operationId,
     ),
     index("storefront_checkout_payment_operations_tenant_id_idx").on(table.tenantId),
+  ],
+);
+
+export const storefrontCheckoutPaymentRefunds = qos.table(
+  "storefront_checkout_payment_refunds",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    paymentAttemptId: uuid("payment_attempt_id").notNull(),
+    publicId: text("public_id").notNull(),
+    processingOwner: text("processing_owner")
+      .$type<"legacy_qos" | "payments_service">()
+      .notNull(),
+    operationId: text("operation_id").notNull(),
+    requestHash: text("request_hash").notNull(),
+    amountMinor: integer("amount_minor").notNull(),
+    currency: char("currency", { length: 3 }).notNull(),
+    status: text("status")
+      .$type<
+        "pending" | "submitted" | "succeeded" | "failed" | "unknown" | "not_submitted"
+      >()
+      .notNull()
+      .default("pending"),
+    providerRefundReference: text("provider_refund_reference"),
+    failureReason: text("failure_reason"),
+    reversedAt: timestamp("reversed_at", { withTimezone: true }),
+    requestedBySubject: text("requested_by_subject").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.tenantId, table.paymentAttemptId],
+      foreignColumns: [
+        storefrontCheckoutPaymentAttempts.tenantId,
+        storefrontCheckoutPaymentAttempts.id,
+      ],
+    }).onDelete("restrict"),
+    unique("storefront_checkout_payment_refunds_tenant_public_id_unique").on(
+      table.tenantId,
+      table.publicId,
+    ),
+    unique("storefront_checkout_payment_refunds_tenant_operation_unique").on(
+      table.tenantId,
+      table.operationId,
+    ),
+    index("storefront_checkout_payment_refunds_attempt_idx").on(
+      table.tenantId,
+      table.paymentAttemptId,
+    ),
+    check(
+      "storefront_checkout_payment_refunds_processing_owner_check",
+      sql`processing_owner IN ('legacy_qos', 'payments_service')`,
+    ),
+    check(
+      "storefront_checkout_payment_refunds_status_check",
+      sql`status IN ('pending', 'submitted', 'succeeded', 'failed', 'unknown', 'not_submitted')`,
+    ),
+    check("storefront_checkout_payment_refunds_amount_check", sql`amount_minor > 0`),
+    check("storefront_checkout_payment_refunds_currency_check", sql`currency = 'AED'`),
+    check(
+      "storefront_checkout_payment_refunds_reversed_check",
+      sql`reversed_at IS NULL OR status = 'failed'`,
+    ),
   ],
 );
 
@@ -5334,6 +5446,7 @@ export const schema = {
   storefrontCheckoutPaymentAttempts,
   storefrontCheckoutPaymentOperations,
   storefrontCheckoutProviderEvents,
+  storefrontCheckoutPaymentRefunds,
   staffIdentities,
   staffMemberships,
   staffInvitations,

@@ -31,6 +31,7 @@ export type CheckoutPaymentOutcomeResponse = {
   isTest: true;
   provider: "stripe";
   providerMode: "sandbox" | "fixture";
+  processingOwner?: "legacy_qos" | "payments_service";
   quotePublicId: string;
   currency: "AED";
   totalMinor: number;
