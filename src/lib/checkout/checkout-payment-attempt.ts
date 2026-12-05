@@ -602,11 +602,11 @@ export async function createAuthenticatedPaymentAttempt(
     const serviceAttempt = pendingAttempt.serviceAttempt;
     const redirectUrl = submission.kind === "handoff" ? submission.redirectUrl : null;
     const responseStatus: CheckoutPaymentAttemptResponse["status"] =
-      submission.kind === "handoff" && redirectUrl && submission.status === "provider_handoff"
-        ? "provider_handoff"
-        : submission.kind === "handoff" && submission.status === "provider_handoff"
-          ? "pending"
-          : "unknown";
+      submission.kind !== "handoff" || submission.status === "unknown"
+        ? "unknown"
+        : redirectUrl && submission.status === "provider_handoff"
+          ? "provider_handoff"
+          : "pending";
 
     const response = buildPaymentAttemptResponse({
       paymentAttemptPublicId: serviceAttempt.publicId,
