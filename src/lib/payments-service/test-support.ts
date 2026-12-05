@@ -56,7 +56,7 @@ type CreateBehaviour =
 
 /**
  * In-memory stand-in for the Payments sandbox API that speaks the contract on
- * payments-platform cursor/payments-sandbox-api (2934a9fffd00b17ce325d92c6693d75a3007fc35)
+ * payments-platform cursor/payments-sandbox-api (e5361b7e8f0de360a9e8d4940a1df925773c6f4b)
  * over `fetch`. Only the create response that opens the checkout carries
  * `next_action`; a replay with the same idempotency key returns the same
  * payment with `next_action: null`, and reads never carry it.
