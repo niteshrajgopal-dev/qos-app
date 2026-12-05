@@ -42,7 +42,7 @@ export class PaymentsEventError extends Error {
 }
 
 export type PaymentsEventResult =
-  | { outcome: "applied"; status: string; ignored: boolean }
+  | { outcome: "applied"; status: string; ignored: boolean; refundsReversed: number }
   | { outcome: "mismatch"; reason: string }
   | { outcome: "duplicate" }
   | { outcome: "queued" }
@@ -299,5 +299,10 @@ export async function processPaymentsServiceEvent(
     return { outcome: "mismatch", reason: settled.reason };
   }
 
-  return { outcome: "applied", status: settled.status, ignored: settled.ignored };
+  return {
+    outcome: "applied",
+    status: settled.status,
+    ignored: settled.ignored,
+    refundsReversed: settled.refundsReversed,
+  };
 }

@@ -91,6 +91,7 @@ export interface PaymentsServiceClient {
   ): Promise<PaymentsCallResult<PaymentsIntent>>;
   getPaymentIntent(paymentId: string): Promise<PaymentsCallResult<PaymentsIntent>>;
   createRefund(input: CreateRefundInput): Promise<PaymentsCallResult<PaymentsRefund>>;
+  getRefund(refundId: string): Promise<PaymentsCallResult<PaymentsRefund>>;
 }
 
 const UUID_PATTERN =
@@ -237,7 +238,7 @@ function readIntent(body: unknown, allowedHosts: readonly string[]): PaymentsInt
   };
 }
 
-function readRefund(body: unknown, input: CreateRefundInput): PaymentsRefund | null {
+function readRefund(body: unknown): PaymentsRefund | null {
   if (typeof body !== "object" || body === null) {
     return null;
   }
@@ -246,9 +247,11 @@ function readRefund(body: unknown, input: CreateRefundInput): PaymentsRefund | n
   const status = data.status;
   if (
     !isPaymentsUuid(data.id) ||
-    data.payment_id !== input.paymentId ||
-    data.amount_minor !== input.amountMinor ||
-    data.currency !== input.currency ||
+    !isPaymentsUuid(data.payment_id) ||
+    typeof data.amount_minor !== "string" ||
+    !AMOUNT_PATTERN.test(data.amount_minor) ||
+    typeof data.currency !== "string" ||
+    !CURRENCY_PATTERN.test(data.currency) ||
     typeof status !== "string" ||
     !(PAYMENTS_REFUND_STATUSES as readonly string[]).includes(status)
   ) {
@@ -257,11 +260,23 @@ function readRefund(body: unknown, input: CreateRefundInput): PaymentsRefund | n
 
   return {
     id: data.id,
-    paymentId: input.paymentId,
-    amountMinor: input.amountMinor,
-    currency: input.currency,
+    paymentId: data.payment_id,
+    amountMinor: data.amount_minor,
+    currency: data.currency,
     status: status as PaymentsRefundStatus,
   };
+}
+
+/** Refunds are compared by exact strings, like payments; AED is the only QOS currency. */
+export function refundMatches(
+  refund: PaymentsRefund,
+  expected: { paymentId: string; amountMinor: string; currency: "AED" },
+) {
+  return (
+    refund.paymentId === expected.paymentId &&
+    refund.amountMinor === expected.amountMinor &&
+    refund.currency === expected.currency
+  );
 }
 
 async function readJson(response: Response): Promise<unknown> {
@@ -470,8 +485,8 @@ export function createPaymentsServiceClient(
 
       const body = await readJson(response);
       if (response.status === 200 || response.status === 201 || response.status === 202) {
-        const refund = readRefund(body, input);
-        return refund
+        const refund = readRefund(body);
+        return refund && refundMatches(refund, input)
           ? { kind: "ok", value: refund }
           : { kind: "unknown", reason: "response_mismatch", httpStatus: response.status };
       }
@@ -489,6 +504,38 @@ export function createPaymentsServiceClient(
       }
 
       return { kind: "unknown", reason: `http_${response.status}`, httpStatus: response.status };
+    },
+
+    async getRefund(refundId) {
+      if (!isPaymentsUuid(refundId)) {
+        return { kind: "rejected", reason: "invalid_request" };
+      }
+
+      const auth = await authorize("Payments.Read");
+      if (auth.kind !== "ok") {
+        return auth;
+      }
+
+      let response: Response;
+      try {
+        response = await send("GET", `/v1/refunds/${encodeURIComponent(refundId)}`, auth.token);
+      } catch {
+        return { kind: "unknown", reason: "transport" };
+      }
+
+      const body = await readJson(response);
+      if (response.status === 200) {
+        const refund = readRefund(body);
+        return refund && refund.id === refundId
+          ? { kind: "ok", value: refund }
+          : { kind: "unknown", reason: "response_mismatch", httpStatus: 200 };
+      }
+
+      return {
+        kind: response.status >= 500 ? "unknown" : "rejected",
+        reason: `http_${response.status}`,
+        httpStatus: response.status,
+      };
     },
   };
 }

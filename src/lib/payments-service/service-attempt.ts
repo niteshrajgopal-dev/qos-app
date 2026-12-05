@@ -16,6 +16,11 @@ import {
   type PaymentsStatus,
 } from "@/lib/payments-service/client";
 import {
+  applyRefundReads,
+  readServiceRefunds,
+  type RefundRead,
+} from "@/lib/payments-service/refund-sync";
+import {
   readPaymentsServiceApiConfig,
   type PaymentsMerchantKey,
 } from "@/lib/payments-service/config";
@@ -189,7 +194,12 @@ async function linkUnmatchedEvents(
 }
 
 export type VerifiedReadResult =
-  | { outcome: "applied"; status: CheckoutPaymentOutcomeStatus; ignored: boolean }
+  | {
+      outcome: "applied";
+      status: CheckoutPaymentOutcomeStatus;
+      ignored: boolean;
+      refundsReversed: number;
+    }
   | { outcome: "mismatch"; reason: string }
   | { outcome: "unverified"; reason: string };
 
@@ -201,6 +211,9 @@ export type VerifiedReadResult =
  * linked to the attempt and still `received` is closed exactly once here. On a
  * mismatch nothing is fulfilled: the events are rejected with the reason and
  * the attempt is left flagged for reconciliation.
+ *
+ * The same read refreshes the attempt's Payments refunds, so a refund that
+ * Payments later reports as failed releases its amount exactly once.
  */
 export async function applyVerifiedPaymentRead(
   db: DbClient,
@@ -245,7 +258,23 @@ export async function applyVerifiedPaymentRead(
   }
 
   const intent = read.value;
-  const mismatch = findPaymentsIntentMismatch(intent, expectedIntent(attempt));
+  let mismatch: string | null = findPaymentsIntentMismatch(intent, expectedIntent(attempt));
+  let refundReads: RefundRead[] = [];
+  if (!mismatch) {
+    const refunds = await readServiceRefunds(
+      db,
+      { tenantId, id: attempt.id, paymentsPaymentId: attempt.paymentsPaymentId },
+      client,
+    );
+    if (refunds.kind === "unverified") {
+      return { outcome: "unverified", reason: refunds.reason };
+    }
+    if (refunds.kind === "mismatch") {
+      mismatch = refunds.reason;
+    } else {
+      refundReads = refunds.reads;
+    }
+  }
 
   return withTenantContext(db, tenantId, async (tx) => {
     const locked = await lockServiceAttempt(tx, tenantId, attemptId);
@@ -281,7 +310,10 @@ export async function applyVerifiedPaymentRead(
           .update(storefrontCheckoutProviderEvents)
           .set({
             processingStatus: "rejected",
-            rejectionReason: `Payments read ${mismatch}: expected ${locked.amountMinor} ${locked.currency}, got ${intent.amountMinor} ${intent.currency}.`,
+            rejectionReason:
+              mismatch === "refund_mismatch"
+                ? "Payments refund read refund_mismatch: a refund does not match the QOS refund."
+                : `Payments read ${mismatch}: expected ${locked.amountMinor} ${locked.currency}, got ${intent.amountMinor} ${intent.currency}.`,
             processedAt: now,
           })
           .where(inArray(storefrontCheckoutProviderEvents.id, eventIds));
@@ -301,18 +333,34 @@ export async function applyVerifiedPaymentRead(
       lastEvent ? { kind: "event", eventId: lastEvent.providerEventId } : { kind: "status_lookup" },
     );
 
+    const { reversed } = await applyRefundReads(tx, tenantId, refundReads);
+    const ignored = transition.ignored && reversed === 0;
+    if (reversed > 0 && CAPTURED_RANK[intent.status] !== undefined) {
+      // A reversed refund legitimately moves the captured status back, e.g.
+      // refunded to partially_refunded; otherwise laterPaymentsStatus holds.
+      await tx
+        .update(storefrontCheckoutPaymentAttempts)
+        .set({ paymentsStatus: intent.status, updatedAt: now })
+        .where(eq(storefrontCheckoutPaymentAttempts.id, locked.id));
+    }
+
     if (eventIds.length) {
       await tx
         .update(storefrontCheckoutProviderEvents)
         .set({
-          processingStatus: transition.ignored ? "ignored" : "processed",
-          rejectionReason: transition.ignored ? "Stale or regressive Payments status." : null,
+          processingStatus: ignored ? "ignored" : "processed",
+          rejectionReason: ignored ? "Stale or regressive Payments status." : null,
           processedAt: now,
         })
         .where(inArray(storefrontCheckoutProviderEvents.id, eventIds));
     }
 
-    return { outcome: "applied" as const, status: transition.status, ignored: transition.ignored };
+    return {
+      outcome: "applied" as const,
+      status: transition.status,
+      ignored,
+      refundsReversed: reversed,
+    };
   });
 }
 

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import type { PaymentsServiceApiConfig } from "@/lib/payments-service/config";
-import type { PaymentsStatus } from "@/lib/payments-service/client";
+import type { PaymentsRefundStatus, PaymentsStatus } from "@/lib/payments-service/client";
 
 export const TEST_PAYMENTS_API_CONFIG: PaymentsServiceApiConfig = {
   mode: "sandbox",
@@ -33,7 +33,9 @@ export type FakeRefund = {
   paymentId: string;
   idempotencyKey: string;
   amountMinor: string;
+  currency: string;
   clientReference: string;
+  status: PaymentsRefundStatus;
 };
 
 export type RecordedPaymentsRequest = {
@@ -67,6 +69,7 @@ export function createFakePaymentsService(
   const requests: RecordedPaymentsRequest[] = [];
   const createBehaviours: CreateBehaviour[] = [];
   let readBehaviour: "ok" | "server_error" = "ok";
+  let refundReadBehaviour: "ok" | "server_error" = "ok";
   const readOverrides = new Map<string, Partial<Pick<FakeIntent, "amountMinor" | "currency">>>();
 
   function intentBody(
@@ -91,6 +94,17 @@ export function createFakePaymentsService(
         : null,
       created_at: "2026-12-05T18:00:00Z",
       updated_at: "2026-12-05T18:00:00Z",
+    };
+  }
+
+  function refundBody(refund: FakeRefund) {
+    return {
+      id: refund.id,
+      payment_id: refund.paymentId,
+      amount_minor: refund.amountMinor,
+      currency: refund.currency,
+      status: refund.status,
+      created_at: "2026-12-05T18:30:00Z",
     };
   }
 
@@ -181,17 +195,22 @@ export function createFakePaymentsService(
           paymentId: intent.id,
           idempotencyKey: key,
           amountMinor: payload.amount_minor,
+          currency: intent.currency,
           clientReference: payload.client_reference,
+          status: "pending",
         };
         refunds.set(key, stored);
       }
-      return json(202, {
-        id: stored.id,
-        payment_id: stored.paymentId,
-        amount_minor: stored.amountMinor,
-        currency: intent.currency,
-        status: "pending",
-      });
+      return json(202, refundBody(stored));
+    }
+
+    const refundLookup = /^\/v1\/refunds\/([^/]+)$/.exec(url.pathname);
+    if (method === "GET" && refundLookup) {
+      if (readBehaviour === "server_error" || refundReadBehaviour === "server_error") {
+        return json(503, { error: "sandbox_unavailable" });
+      }
+      const stored = [...refunds.values()].find((candidate) => candidate.id === refundLookup[1]);
+      return stored ? json(200, refundBody(stored)) : json(404, { error: "not_found" });
     }
 
     return json(404, { code: "NOT_FOUND" });
@@ -208,6 +227,9 @@ export function createFakePaymentsService(
     setReadBehaviour(behaviour: "ok" | "server_error") {
       readBehaviour = behaviour;
     },
+    setRefundReadBehaviour(behaviour: "ok" | "server_error") {
+      refundReadBehaviour = behaviour;
+    },
     /** Changes what reads report without changing the create response. */
     setReadFields(paymentId: string, fields: Partial<Pick<FakeIntent, "amountMinor" | "currency">>) {
       readOverrides.set(paymentId, fields);
@@ -218,6 +240,14 @@ export function createFakePaymentsService(
         throw new Error(`Unknown fake payment ${paymentId}`);
       }
       Object.assign(intent, fields);
+    },
+    /** Sets what Payments reports for a refund, including a later succeeded-to-failed correction. */
+    setRefundStatus(refundId: string, status: PaymentsRefundStatus) {
+      const refund = [...refunds.values()].find((candidate) => candidate.id === refundId);
+      if (!refund) {
+        throw new Error(`Unknown fake refund ${refundId}`);
+      }
+      refund.status = status;
     },
     setStatus(paymentId: string, status: PaymentsStatus) {
       const intent = [...intents.values()].find((candidate) => candidate.id === paymentId);

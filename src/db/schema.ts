@@ -2917,6 +2917,7 @@ export const storefrontCheckoutPaymentRefunds = qos.table(
       .default("pending"),
     providerRefundReference: text("provider_refund_reference"),
     failureReason: text("failure_reason"),
+    reversedAt: timestamp("reversed_at", { withTimezone: true }),
     requestedBySubject: text("requested_by_subject").notNull(),
     createdAt: timestamp("created_at", { withTimezone: true })
       .notNull()
@@ -2955,6 +2956,10 @@ export const storefrontCheckoutPaymentRefunds = qos.table(
     ),
     check("storefront_checkout_payment_refunds_amount_check", sql`amount_minor > 0`),
     check("storefront_checkout_payment_refunds_currency_check", sql`currency = 'AED'`),
+    check(
+      "storefront_checkout_payment_refunds_reversed_check",
+      sql`reversed_at IS NULL OR status = 'failed'`,
+    ),
   ],
 );
 

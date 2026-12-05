@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS "qos"."storefront_checkout_payment_refunds" (
   "status" text DEFAULT 'pending' NOT NULL,
   "provider_refund_reference" text,
   "failure_reason" text,
+  "reversed_at" timestamp with time zone,
   "requested_by_subject" text NOT NULL,
   "created_at" timestamp with time zone DEFAULT now() NOT NULL,
   "updated_at" timestamp with time zone DEFAULT now() NOT NULL,
@@ -57,6 +58,7 @@ CREATE TABLE IF NOT EXISTS "qos"."storefront_checkout_payment_refunds" (
   CONSTRAINT "storefront_checkout_payment_refunds_status_check" CHECK ("status" IN ('pending', 'submitted', 'succeeded', 'failed', 'unknown', 'not_submitted')),
   CONSTRAINT "storefront_checkout_payment_refunds_amount_check" CHECK ("amount_minor" > 0),
   CONSTRAINT "storefront_checkout_payment_refunds_currency_check" CHECK ("currency" = 'AED'),
+  CONSTRAINT "storefront_checkout_payment_refunds_reversed_check" CHECK ("reversed_at" IS NULL OR "status" = 'failed'),
   CONSTRAINT "storefront_checkout_payment_refunds_tenant_public_id_unique" UNIQUE ("tenant_id", "public_id"),
   CONSTRAINT "storefront_checkout_payment_refunds_tenant_operation_unique" UNIQUE ("tenant_id", "operation_id"),
   CONSTRAINT "storefront_checkout_payment_refunds_attempt_fk" FOREIGN KEY ("tenant_id", "payment_attempt_id") REFERENCES "qos"."storefront_checkout_payment_attempts"("tenant_id", "id") ON DELETE restrict ON UPDATE no action

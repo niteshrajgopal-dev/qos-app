@@ -13,6 +13,7 @@ import {
   staffLocationScopes,
   staffMemberships,
   storefrontCheckoutPaymentAttempts,
+  storefrontCheckoutPaymentRefunds,
   storefrontCheckoutProviderEvents,
   storefronts,
 } from "@/db/schema";
@@ -36,6 +37,7 @@ import { requestCheckoutPaymentRefund } from "@/lib/checkout/payment-refunds";
 import { getCustomerAuth } from "@/lib/customer/auth-server";
 import { createPaymentsServiceClient, type PaymentsStatus } from "@/lib/payments-service/client";
 import type { PaymentsMerchantKey } from "@/lib/payments-service/config";
+import { REFUND_REVERSAL_REASON } from "@/lib/payments-service/refund-sync";
 import { signPaymentsEvent } from "@/lib/payments-service/event-signature";
 import {
   createFakePaymentsService,
@@ -1059,6 +1061,154 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
     });
     expect(refunded).toMatchObject({ status: 200, body: { outcome: "applied" } });
     expect((await loadAttempt(response.paymentAttemptPublicId)).paymentsStatus).toBe("partially_refunded");
+  });
+
+  async function paidServicePayment(fake: ReturnType<typeof createFakePaymentsService>) {
+    const started = await startServicePayment(quotes, fake);
+    await paymentsStatusEvent("quotes", started.row.paymentsPaymentId!, "succeeded");
+    return started;
+  }
+
+  function refundAs(attemptPublicId: string, operationId: string, fake: ReturnType<typeof createFakePaymentsService>, amountMinor?: number) {
+    return requestCheckoutPaymentRefund(
+      db,
+      {
+        tenantId: quotes.tenantId,
+        actorSubject: quotes.adminSubject,
+        paymentAttemptPublicId: attemptPublicId,
+        body: { operationId, ...(amountMinor === undefined ? {} : { amountMinor }) },
+      },
+      { paymentsClient: paymentsClient(fake), legacyStripeRefunder: vi.fn() },
+    );
+  }
+
+  async function loadRefund(refundPublicId: string) {
+    const [refund] = await db
+      .select()
+      .from(storefrontCheckoutPaymentRefunds)
+      .where(eq(storefrontCheckoutPaymentRefunds.publicId, refundPublicId));
+    return refund;
+  }
+
+  it("refunds an AED payment through Payments with the exact AED minor-unit amount", async () => {
+    const fake = newFake();
+    const { response, row } = await paidServicePayment(fake);
+
+    const refund = await refundAs(response.paymentAttemptPublicId, "refund-aed-full-001", fake);
+
+    expect(refund).toMatchObject({
+      processingOwner: "payments_service",
+      amountMinor: row.amountMinor,
+      currency: "AED",
+      status: "submitted",
+    });
+    const [call] = fake.requests.filter((request) => request.path.endsWith("/refunds"));
+    expect(call.body).toEqual({
+      amount_minor: String(row.amountMinor),
+      client_reference: `qos:ten_quotes_dev:${refund.refundPublicId}`,
+    });
+    const stored = await loadRefund(refund.refundPublicId);
+    expect(fake.refunds.get(call.headers["idempotency-key"])).toMatchObject({
+      id: stored.providerRefundReference,
+      currency: "AED",
+    });
+  });
+
+  it("applies a Payments refund correction from succeeded to failed exactly once and restores the refundable balance once", async () => {
+    const fake = newFake();
+    const { response, row } = await paidServicePayment(fake);
+    const paymentId = row.paymentsPaymentId!;
+    const refund = await refundAs(response.paymentAttemptPublicId, "refund-reversal-001", fake);
+    const providerRefundId = (await loadRefund(refund.refundPublicId)).providerRefundReference!;
+
+    await expect(refundAs(response.paymentAttemptPublicId, "refund-reversal-002", fake, 1)).rejects.toMatchObject({
+      statusCode: 409,
+      field: "amountMinor",
+    });
+
+    fake.setRefundStatus(providerRefundId, "succeeded");
+    expect(await paymentsStatusEvent("quotes", paymentId, "refunded")).toMatchObject({
+      status: 200,
+      body: { outcome: "applied" },
+    });
+    expect(await loadRefund(refund.refundPublicId)).toMatchObject({ status: "succeeded", reversedAt: null });
+    expect((await loadAttempt(response.paymentAttemptPublicId)).paymentsStatus).toBe("refunded");
+
+    fake.setRefundStatus(providerRefundId, "failed");
+    const correction = await paymentsStatusEvent("quotes", paymentId, "succeeded");
+    expect(correction).toMatchObject({ status: 200, body: { outcome: "applied" } });
+    const reversed = await loadRefund(refund.refundPublicId);
+    expect(reversed).toMatchObject({ status: "failed", failureReason: REFUND_REVERSAL_REASON });
+    expect(reversed.reversedAt).toBeInstanceOf(Date);
+    expect(await loadAttempt(response.paymentAttemptPublicId)).toMatchObject({
+      status: "succeeded",
+      paymentsStatus: "succeeded",
+      needsReconciliation: false,
+    });
+    expect(await eventRecord(correction.eventId)).toMatchObject({ processingStatus: "processed" });
+
+    const redelivered = await deliverEvent("quotes", {
+      paymentId,
+      status: "succeeded",
+      eventId: correction.eventId,
+      occurredAt: correction.occurredAt,
+    });
+    expect(redelivered).toMatchObject({ status: 200, body: { outcome: "duplicate" } });
+    const another = await paymentsStatusEvent("quotes", paymentId, "succeeded");
+    expect(another).toMatchObject({ status: 200, body: { outcome: "applied" } });
+    expect((await loadRefund(refund.refundPublicId)).reversedAt).toEqual(reversed.reversedAt);
+
+    const replacement = await refundAs(response.paymentAttemptPublicId, "refund-reversal-003", fake);
+    expect(replacement).toMatchObject({ amountMinor: row.amountMinor, status: "submitted" });
+    await expect(refundAs(response.paymentAttemptPublicId, "refund-reversal-004", fake, 1)).rejects.toMatchObject({
+      statusCode: 409,
+      field: "amountMinor",
+    });
+  });
+
+  it("asks Payments to redeliver a refund correction when the refund cannot be read", async () => {
+    const fake = newFake();
+    const { response, row } = await paidServicePayment(fake);
+    const paymentId = row.paymentsPaymentId!;
+    const refund = await refundAs(response.paymentAttemptPublicId, "refund-outage-001", fake);
+    const providerRefundId = (await loadRefund(refund.refundPublicId)).providerRefundReference!;
+    fake.setRefundStatus(providerRefundId, "succeeded");
+    await paymentsStatusEvent("quotes", paymentId, "refunded");
+
+    fake.setRefundStatus(providerRefundId, "failed");
+    fake.setRefundReadBehaviour("server_error");
+    const first = await paymentsStatusEvent("quotes", paymentId, "succeeded");
+
+    expect(first.status).toBe(503);
+    expect(await eventRecord(first.eventId)).toMatchObject({ processingStatus: "received" });
+    expect(await loadRefund(refund.refundPublicId)).toMatchObject({ status: "succeeded", reversedAt: null });
+
+    fake.setRefundReadBehaviour("ok");
+    const retry = await deliverEvent("quotes", {
+      paymentId,
+      status: "succeeded",
+      eventId: first.eventId,
+      occurredAt: first.occurredAt,
+    });
+    expect(retry).toMatchObject({ status: 200, body: { outcome: "applied" } });
+    expect(await loadRefund(refund.refundPublicId)).toMatchObject({ status: "failed" });
+  });
+
+  it("does not apply a refund status when the Payments refund read does not match the QOS refund", async () => {
+    const fake = newFake();
+    const { response, row } = await paidServicePayment(fake);
+    const refund = await refundAs(response.paymentAttemptPublicId, "refund-mismatch-001", fake);
+    const providerRefundId = (await loadRefund(refund.refundPublicId)).providerRefundReference!;
+    const stored = [...fake.refunds.values()].find((candidate) => candidate.id === providerRefundId)!;
+    stored.status = "failed";
+    stored.amountMinor = "1";
+
+    const event = await paymentsStatusEvent("quotes", row.paymentsPaymentId!, "succeeded");
+
+    expect(event).toMatchObject({ status: 200, body: { outcome: "mismatch" } });
+    expect(await loadRefund(refund.refundPublicId)).toMatchObject({ status: "submitted", reversedAt: null });
+    expect(await loadAttempt(response.paymentAttemptPublicId)).toMatchObject({ needsReconciliation: true });
+    expect((await eventRecord(event.eventId)).rejectionReason).toContain("refund_mismatch");
   });
 
   it("refunds a legacy QOS Stripe payment through QOS even while the pilot is on", async () => {

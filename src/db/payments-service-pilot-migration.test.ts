@@ -256,6 +256,10 @@ integrationDescribe("payments service pilot migration upgrade (0067)", () => {
       await expect(
         sql`DELETE FROM qos.storefront_checkout_payment_refunds WHERE public_id = 'prf_0067'`,
       ).rejects.toThrow(/permission denied/);
+      await expect(
+        sql`UPDATE qos.storefront_checkout_payment_refunds SET status = 'succeeded', reversed_at = now() WHERE public_id = 'prf_0067'`,
+      ).rejects.toThrow(/storefront_checkout_payment_refunds_reversed_check/);
+      await sql`UPDATE qos.storefront_checkout_payment_refunds SET status = 'failed', reversed_at = now() WHERE public_id = 'prf_0067'`;
 
       await sql`SELECT set_config('qos.current_tenant_id', ${flowerTenantId}, false)`;
       const visible = await sql`SELECT id FROM qos.storefront_checkout_payment_refunds`;

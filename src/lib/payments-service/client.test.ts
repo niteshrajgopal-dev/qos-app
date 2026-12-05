@@ -226,4 +226,78 @@ describe("Payments service client", () => {
       reason: "missing_role:Payments.Refund",
     });
   });
+
+  it("reads a refund with the read role, including a later succeeded-to-failed correction", async () => {
+    const fake = createFakePaymentsService();
+    const { client } = clientFor(fake);
+    const created = await client.createPaymentIntent(CREATE_INPUT);
+    if (created.kind !== "ok") throw new Error("expected ok");
+    const refund = await client.createRefund({
+      paymentId: created.value.id,
+      amountMinor: "3600",
+      currency: "AED",
+      clientReference: "qos:ten_quotes_dev:prf_02",
+      idempotencyKey: "qos.ten_quotes_dev.prf_02.refund",
+    });
+    if (refund.kind !== "ok") throw new Error("expected ok");
+
+    fake.setRefundStatus(refund.value.id, "succeeded");
+    await expect(client.getRefund(refund.value.id)).resolves.toEqual({
+      kind: "ok",
+      value: {
+        id: refund.value.id,
+        paymentId: created.value.id,
+        amountMinor: "3600",
+        currency: "AED",
+        status: "succeeded",
+      },
+    });
+    const [read] = fake.requests.filter((request) => request.path === `/v1/refunds/${refund.value.id}`);
+    expect(read.method).toBe("GET");
+    expect(read.headers.authorization).toMatch(/^Bearer /);
+
+    fake.setRefundStatus(refund.value.id, "failed");
+    await expect(client.getRefund(refund.value.id)).resolves.toMatchObject({
+      kind: "ok",
+      value: { status: "failed" },
+    });
+
+    const noRead = clientFor(fake, ["Payments.Create", "Payments.Refund"]).client;
+    await expect(noRead.getRefund(refund.value.id)).resolves.toEqual({
+      kind: "rejected",
+      reason: "missing_role:Payments.Read",
+    });
+    await expect(client.getRefund("not-a-uuid")).resolves.toEqual({
+      kind: "rejected",
+      reason: "invalid_request",
+    });
+
+    fake.setRefundReadBehaviour("server_error");
+    await expect(client.getRefund(refund.value.id)).resolves.toMatchObject({ kind: "unknown" });
+  });
+
+  it("treats a malformed refund read as unknown", async () => {
+    const refundId = "7d1f4c4e-1d0c-4f7a-9d55-2a8f3c1b9e01";
+    const fetchImpl = (async () =>
+      new Response(
+        JSON.stringify({
+          id: refundId,
+          payment_id: "8c2f4c4e-1d0c-4f7a-9d55-2a8f3c1b9e02",
+          amount_minor: "36.00",
+          currency: "AED",
+          status: "failed",
+        }),
+        { status: 200 },
+      )) as typeof fetch;
+    const client = createPaymentsServiceClient(TEST_PAYMENTS_API_CONFIG, {
+      getToken: async () => makeTestAccessToken(ALL_ROLES),
+      fetch: fetchImpl,
+    });
+
+    await expect(client.getRefund(refundId)).resolves.toEqual({
+      kind: "unknown",
+      reason: "response_mismatch",
+      httpStatus: 200,
+    });
+  });
 });
