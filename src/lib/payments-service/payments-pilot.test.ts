@@ -6,7 +6,7 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 
 import { GET as staffAttemptGET } from "@/app/api/tenants/[tenantId]/checkout/payment-attempts/[paymentAttemptPublicId]/route";
 import { POST as staffRefundPOST } from "@/app/api/tenants/[tenantId]/checkout/payment-attempts/[paymentAttemptPublicId]/refunds/route";
-import { POST as paymentsWebhookPOST } from "@/app/api/webhooks/payments/[merchantKey]/route";
+import { POST as paymentsWebhookPOST } from "@/app/api/webhooks/payments/route";
 import {
   customerAuthUsers,
   staffIdentities,
@@ -92,10 +92,7 @@ vi.mock("@/lib/payments-service/client", async (importOriginal) => {
 
 const integrationDescribe = hasIntegrationDatabase() ? describe : describe.skip;
 
-const EVENT_KEYS: Record<PaymentsMerchantKey, Buffer> = {
-  quotes: randomBytes(32),
-  azur: randomBytes(32),
-};
+const EVENT_KEY = randomBytes(32);
 const EVENT_MERCHANT_IDS: Record<PaymentsMerchantKey, string> = {
   quotes: randomUUID(),
   azur: randomUUID(),
@@ -110,14 +107,13 @@ const PILOT_ENV: Record<string, string> = {
   PAYMENTS_SERVICE_BASE_URL: TEST_PAYMENTS_API_CONFIG.baseUrl,
   PAYMENTS_SERVICE_TOKEN_SCOPE: TEST_PAYMENTS_API_CONFIG.tokenScope,
   PAYMENTS_SERVICE_APPLICATION_ID: TEST_PAYMENTS_API_CONFIG.applicationId,
+  PAYMENTS_SERVICE_EVENT_SIGNING_SECRET: `whsec_${EVENT_KEY.toString("base64")}`,
   PAYMENTS_QUOTES_MERCHANT_REFERENCE: "quotes-sandbox",
   PAYMENTS_QUOTES_EVENT_MERCHANT_ID: EVENT_MERCHANT_IDS.quotes,
-  PAYMENTS_QUOTES_EVENT_SIGNING_SECRET: `whsec_${EVENT_KEYS.quotes.toString("base64")}`,
   PAYMENTS_QUOTES_RETURN_URL: RETURN_URLS.quotes,
   PAYMENTS_QUOTES_CANCEL_URL: "https://quotes.dev.qosapp.com/checkout/cancel",
   PAYMENTS_AZUR_MERCHANT_REFERENCE: "azur-sandbox",
   PAYMENTS_AZUR_EVENT_MERCHANT_ID: EVENT_MERCHANT_IDS.azur,
-  PAYMENTS_AZUR_EVENT_SIGNING_SECRET: `whsec_${EVENT_KEYS.azur.toString("base64")}`,
   PAYMENTS_AZUR_RETURN_URL: RETURN_URLS.azur,
   PAYMENTS_AZUR_CANCEL_URL: "https://azur-storefront.test/checkout/cancel",
 };
@@ -368,14 +364,16 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
     return row;
   }
 
+  /** Payments signs every QOS event with the one destination key and posts it to the single inbox. */
   async function deliverEvent(
-    destination: PaymentsMerchantKey,
+    merchant: PaymentsMerchantKey,
     fields: {
       paymentId: string;
       status: string;
       eventId?: string;
       occurredAt?: string;
       merchantId?: string;
+      applicationId?: string;
     },
     options: { key?: Buffer; timestamp?: number } = {},
   ) {
@@ -384,21 +382,21 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
       event_id: eventId,
       event_type: "payment.status_changed",
       event_version: "1",
-      application_id: TEST_PAYMENTS_API_CONFIG.applicationId,
-      merchant_id: fields.merchantId ?? EVENT_MERCHANT_IDS[destination],
+      application_id: fields.applicationId ?? TEST_PAYMENTS_API_CONFIG.applicationId,
+      merchant_id: fields.merchantId ?? EVENT_MERCHANT_IDS[merchant],
       payment_id: fields.paymentId,
       status: fields.status,
       occurred_at: fields.occurredAt ?? new Date().toISOString(),
     });
     const timestamp = options.timestamp ?? Math.floor(Date.now() / 1000);
     const signature = signPaymentsEvent(
-      options.key ?? EVENT_KEYS[destination],
+      options.key ?? EVENT_KEY,
       eventId,
       timestamp,
       Buffer.from(body),
     );
     const response = await paymentsWebhookPOST(
-      new Request(`http://localhost/api/webhooks/payments/${destination}`, {
+      new Request("http://localhost/api/webhooks/payments", {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -408,7 +406,6 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
         },
         body,
       }),
-      { params: Promise.resolve({ merchantKey: destination }) },
     );
     return {
       status: response.status,
@@ -531,7 +528,7 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
     expect(succeeded).toMatchObject({ status: 200, body: { outcome: "applied" } });
 
     const replay = await paymentsWebhookPOST(
-      new Request("http://localhost/api/webhooks/payments/quotes", {
+      new Request("http://localhost/api/webhooks/payments", {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -541,9 +538,8 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
         },
         body: "{}",
       }),
-      { params: Promise.resolve({ merchantKey: "quotes" }) },
     );
-    expect(replay.status).toBe(400);
+    expect(replay.status).toBe(401);
 
     const conflicting = await deliverEvent("quotes", {
       paymentId,
@@ -633,7 +629,7 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
     });
 
     const redelivery = await paymentsWebhookPOST(
-      new Request("http://localhost/api/webhooks/payments/quotes", {
+      new Request("http://localhost/api/webhooks/payments", {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -643,7 +639,6 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
         },
         body: event.rawBody,
       }),
-      { params: Promise.resolve({ merchantKey: "quotes" }) },
     );
     expect(redelivery.status).toBe(200);
     expect(await redelivery.json()).toMatchObject({ outcome: "duplicate" });
@@ -1437,40 +1432,150 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
     expect(fake.requests.filter((request) => request.path.endsWith("/refunds"))).toHaveLength(0);
   });
 
-  it("keeps each café's signed events inside its own destination", async () => {
+  async function eventsWithId(eventId: string) {
+    return db
+      .select()
+      .from(storefrontCheckoutProviderEvents)
+      .where(eq(storefrontCheckoutProviderEvents.providerEventId, eventId));
+  }
+
+  function postSigned(rawBody: string, eventId: string, key: Buffer = EVENT_KEY) {
+    const timestamp = Math.floor(Date.now() / 1000);
+    return paymentsWebhookPOST(
+      new Request("http://localhost/api/webhooks/payments", {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "webhook-id": eventId,
+          "webhook-timestamp": String(timestamp),
+          "webhook-signature": signPaymentsEvent(key, eventId, timestamp, Buffer.from(rawBody)),
+        },
+        body: rawBody,
+      }),
+    );
+  }
+
+  for (const storeKey of ["quotes", "azur"] as const) {
+    it(`fulfils a ${storeKey === "quotes" ? "Quotes" : "Azur"} event received at the single Payments inbox`, async () => {
+      const store = storeKey === "quotes" ? quotes : azur;
+      const fake = newFake();
+      const { response, row } = await startServicePayment(store, fake);
+      const paymentId = row.paymentsPaymentId!;
+
+      const event = await paymentsStatusEvent(storeKey, paymentId, "succeeded");
+
+      expect(event).toMatchObject({ status: 200, body: { outcome: "applied" } });
+      const [recorded] = await eventsWithId(event.eventId);
+      expect(recorded).toMatchObject({
+        tenantId: store.tenantId,
+        paymentsMerchantKey: storeKey,
+        paymentAttemptId: row.id,
+        processingStatus: "processed",
+      });
+      expect(paymentReads(fake, paymentId)).toHaveLength(1);
+      expect(await loadAttempt(response.paymentAttemptPublicId)).toMatchObject({
+        status: "succeeded",
+        paymentsMerchantKey: storeKey,
+      });
+    });
+  }
+
+  it("refuses an event for a merchant no QOS store is mapped to and fulfils nothing", async () => {
     const fake = newFake();
     const { response, row } = await startServicePayment(azur, fake);
     const paymentId = row.paymentsPaymentId!;
+    fake.setStatus(paymentId, "succeeded");
 
-    const wrongKey = await deliverEvent("azur", { paymentId, status: "succeeded" }, { key: EVENT_KEYS.quotes });
-    expect(wrongKey.status).toBe(400);
+    const unknown = await deliverEvent("azur", { paymentId, status: "succeeded", merchantId: randomUUID() });
 
-    const viaQuotes = await deliverEvent("quotes", { paymentId, status: "succeeded" });
-    expect(viaQuotes).toMatchObject({ status: 202, body: { outcome: "queued" } });
+    expect(unknown.status).toBe(403);
+    expect(await eventsWithId(unknown.eventId)).toHaveLength(0);
+    expect(paymentReads(fake, paymentId)).toHaveLength(0);
+    expect((await loadAttempt(response.paymentAttemptPublicId)).status).toBe("provider_handoff");
 
-    const wrongMerchant = await deliverEvent("quotes", {
-      paymentId,
+    // Signed for Quotes, so it is looked up only among Quotes attempts and cannot touch Azur's.
+    const crossStore = await deliverEvent("quotes", { paymentId, status: "succeeded" });
+    expect(crossStore).toMatchObject({ status: 202, body: { outcome: "queued" } });
+    const [held] = await eventsWithId(crossStore.eventId);
+    expect(held).toMatchObject({ tenantId: quotes.tenantId, paymentAttemptId: null, processingStatus: "received" });
+    expect((await loadAttempt(response.paymentAttemptPublicId)).status).toBe("provider_handoff");
+    expect(paymentReads(fake, paymentId)).toHaveLength(0);
+  });
+
+  it("applies a duplicate delivery only once, including concurrent deliveries of the same event", async () => {
+    const fake = newFake();
+    const { response, row } = await startServicePayment(azur, fake);
+    const paymentId = row.paymentsPaymentId!;
+    fake.setStatus(paymentId, "succeeded");
+    const eventId = randomUUID();
+    const occurredAt = new Date().toISOString();
+    const delivery = () => deliverEvent("azur", { paymentId, status: "succeeded", eventId, occurredAt });
+
+    const concurrent = await Promise.all([delivery(), delivery()]);
+    const later = await delivery();
+
+    expect(concurrent.map((result) => result.status)).toEqual([200, 200]);
+    expect(later).toMatchObject({ status: 200, body: { outcome: "duplicate" } });
+    const recorded = await eventsWithId(eventId);
+    expect(recorded).toHaveLength(1);
+    expect(recorded[0]).toMatchObject({ processingStatus: "processed", paymentAttemptId: row.id });
+    expect(await loadAttempt(response.paymentAttemptPublicId)).toMatchObject({
       status: "succeeded",
-      merchantId: EVENT_MERCHANT_IDS.azur,
+      lastProviderEventId: eventId,
     });
-    expect(wrongMerchant.status).toBe(403);
+    expect(paymentReads(fake, paymentId).length).toBeLessThanOrEqual(2);
+  });
+
+  it("rejects a bad signature before parsing anything, and a wrong application before reading business fields", async () => {
+    const fake = newFake();
+    const { response, row } = await startServicePayment(quotes, fake);
+    const paymentId = row.paymentsPaymentId!;
+    fake.setStatus(paymentId, "succeeded");
+
+    const wrongKey = await deliverEvent("quotes", { paymentId, status: "succeeded" }, { key: randomBytes(32) });
+    expect(wrongKey.status).toBe(401);
+    expect(await eventsWithId(wrongKey.eventId)).toHaveLength(0);
+
+    const garbageId = randomUUID();
+    const unsignedGarbage = await postSigned("not json", garbageId, randomBytes(32));
+    expect(unsignedGarbage.status).toBe(401);
 
     const stale = await deliverEvent(
-      "azur",
+      "quotes",
       { paymentId, status: "succeeded" },
       { timestamp: Math.floor(Date.now() / 1000) - 301 },
     );
-    expect(stale.status).toBe(400);
+    expect(stale.status).toBe(401);
 
+    const otherApplication = await deliverEvent("quotes", {
+      paymentId,
+      status: "succeeded",
+      applicationId: randomUUID(),
+    });
+    expect(otherApplication.status).toBe(403);
+    expect(await eventsWithId(otherApplication.eventId)).toHaveLength(0);
+
+    // Correctly signed, wrong application and an invalid business body: the application check wins.
+    const badBodyId = randomUUID();
+    const wrongAppBadBody = await postSigned(
+      JSON.stringify({
+        event_id: badBodyId,
+        event_type: "payment.status_changed",
+        event_version: "1",
+        application_id: randomUUID(),
+        merchant_id: "not-a-merchant",
+        payment_id: "not-a-payment",
+        status: "bogus",
+        occurred_at: "never",
+      }),
+      badBodyId,
+    );
+    expect(wrongAppBadBody.status).toBe(403);
+
+    expect(paymentReads(fake, paymentId)).toHaveLength(0);
     expect((await loadAttempt(response.paymentAttemptPublicId)).status).toBe("provider_handoff");
 
-    const unknownDestination = await paymentsWebhookPOST(
-      new Request("http://localhost/api/webhooks/payments/flowers", { method: "POST", body: "{}" }),
-      { params: Promise.resolve({ merchantKey: "flowers" }) },
-    );
-    expect(unknownDestination.status).toBe(404);
-
-    const own = await deliverEvent("azur", { paymentId, status: "succeeded" });
+    const own = await deliverEvent("quotes", { paymentId, status: "succeeded" });
     expect(own).toMatchObject({ status: 200, body: { outcome: "applied" } });
   });
 

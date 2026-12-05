@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 
 import { db } from "@/db";
-import { isPaymentsMerchantKey } from "@/lib/payments-service/config";
 import { readPaymentsEventHeaders } from "@/lib/payments-service/event-signature";
 import { PaymentsEventError, processPaymentsServiceEvent } from "@/lib/payments-service/events";
 
@@ -9,16 +8,8 @@ export const dynamic = "force-dynamic";
 
 const MAX_EVENT_BYTES = 32 * 1024;
 
-type RouteContext = {
-  params: Promise<{ merchantKey: string }>;
-};
-
-export async function POST(request: Request, context: RouteContext) {
-  const { merchantKey } = await context.params;
-  if (!isPaymentsMerchantKey(merchantKey)) {
-    return NextResponse.json({ error: "Unknown Payments destination." }, { status: 404 });
-  }
-
+/** The single signed inbox for every QOS store's Payments events. */
+export async function POST(request: Request) {
   if (!request.headers.get("content-type")?.toLowerCase().startsWith("application/json")) {
     return NextResponse.json({ error: "Unsupported media type." }, { status: 415 });
   }
@@ -30,7 +21,6 @@ export async function POST(request: Request, context: RouteContext) {
 
   try {
     const result = await processPaymentsServiceEvent(db, {
-      merchantKey,
       rawBody,
       headers: readPaymentsEventHeaders(request.headers),
     });

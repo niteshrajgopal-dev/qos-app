@@ -18,7 +18,6 @@ export type PaymentsMerchantMapping = {
     pilotFlag: string;
     merchantReference: string;
     eventMerchantId: string;
-    eventSigningSecret: string;
     returnUrl: string;
     cancelUrl: string;
   };
@@ -29,7 +28,6 @@ function envNames(prefix: "QUOTES" | "AZUR") {
     pilotFlag: `PAYMENTS_PILOT_${prefix}_ENABLED`,
     merchantReference: `PAYMENTS_${prefix}_MERCHANT_REFERENCE`,
     eventMerchantId: `PAYMENTS_${prefix}_EVENT_MERCHANT_ID`,
-    eventSigningSecret: `PAYMENTS_${prefix}_EVENT_SIGNING_SECRET`,
     returnUrl: `PAYMENTS_${prefix}_RETURN_URL`,
     cancelUrl: `PAYMENTS_${prefix}_CANCEL_URL`,
   };
@@ -53,6 +51,13 @@ export const PAYMENTS_MERCHANT_MAPPINGS: Readonly<
     env: envNames("AZUR"),
   }),
 });
+
+/**
+ * One Payments event destination serves the whole QOS application, so one
+ * destination signing key verifies every store's events. The store is chosen
+ * afterwards from the signed merchant_id.
+ */
+export const PAYMENTS_EVENT_SIGNING_SECRET_ENV = "PAYMENTS_SERVICE_EVENT_SIGNING_SECRET";
 
 export class PaymentsServiceConfigError extends Error {
   constructor(message: string) {
@@ -211,6 +216,32 @@ export function readPaymentsMerchantRuntime(
   };
 }
 
+/**
+ * Maps the Payments merchant UUID from a verified event to its QOS store using
+ * each store's PAYMENTS_<STORE>_EVENT_MERCHANT_ID. This does not depend on the
+ * pilot flag, so a store that has been rolled back still receives events for
+ * its existing payments. Returns null for a merchant no store is mapped to.
+ */
+export function findMerchantKeyByEventMerchantId(
+  eventMerchantId: string,
+  source: EnvSource = process.env,
+): PaymentsMerchantKey | null {
+  const configured = PAYMENTS_MERCHANT_KEYS.map((key) => ({
+    key,
+    id: read(source, PAYMENTS_MERCHANT_MAPPINGS[key].env.eventMerchantId)?.toLowerCase(),
+  })).filter((entry): entry is { key: PaymentsMerchantKey; id: string } =>
+    Boolean(entry.id && UUID_PATTERN.test(entry.id)),
+  );
+
+  if (new Set(configured.map((entry) => entry.id)).size !== configured.length) {
+    throw new PaymentsServiceConfigError(
+      "Each store's PAYMENTS_<STORE>_EVENT_MERCHANT_ID must be a different Payments merchant.",
+    );
+  }
+
+  return configured.find((entry) => entry.id === eventMerchantId)?.key ?? null;
+}
+
 export function findMerchantMappingByTenant(
   tenantPublicId: string,
 ): PaymentsMerchantMapping | null {
@@ -252,8 +283,4 @@ export function selectPilotMerchantForCheckout(
   }
 
   return mapping;
-}
-
-export function isPaymentsMerchantKey(value: string): value is PaymentsMerchantKey {
-  return (PAYMENTS_MERCHANT_KEYS as readonly string[]).includes(value);
 }

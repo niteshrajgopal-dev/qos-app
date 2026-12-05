@@ -9,9 +9,10 @@ import {
 } from "@/db/schema";
 import { isPaymentsUuid, PAYMENTS_STATUSES, type PaymentsStatus } from "@/lib/payments-service/client";
 import {
+  findMerchantKeyByEventMerchantId,
+  PAYMENTS_EVENT_SIGNING_SECRET_ENV,
   PAYMENTS_MERCHANT_MAPPINGS,
   PaymentsServiceConfigError,
-  readPaymentsMerchantRuntime,
   readPaymentsServiceApiConfig,
   type PaymentsMerchantKey,
 } from "@/lib/payments-service/config";
@@ -71,6 +72,7 @@ const REQUIRED_FIELDS = [
 function parseEventBody(
   rawBody: Buffer,
   headerEventId: string,
+  expectedApplicationId: string,
 ): PaymentEventBody | { unsupported: string } {
   let data: unknown;
   try {
@@ -88,6 +90,11 @@ function parseEventBody(
     throw new PaymentsEventError("Payments event_id does not match webhook-id.", 400);
   }
 
+  // The application is checked before any business field is read.
+  if (body.application_id !== expectedApplicationId) {
+    throw new PaymentsEventError("Payments event is for a different application.", 403);
+  }
+
   if (body.event_type !== PAYMENTS_EVENT_TYPE || body.event_version !== "1") {
     return { unsupported: `${String(body.event_type)}@${String(body.event_version)}` };
   }
@@ -103,8 +110,7 @@ function parseEventBody(
     typeof body.occurred_at === "string" ? new Date(body.occurred_at) : new Date(Number.NaN);
   if (
     !isPaymentsUuid(body.application_id) ||
-    typeof body.merchant_id !== "string" ||
-    !body.merchant_id ||
+    !isPaymentsUuid(body.merchant_id) ||
     !isPaymentsUuid(body.payment_id) ||
     typeof body.status !== "string" ||
     !(PAYMENTS_STATUSES as readonly string[]).includes(body.status) ||
@@ -131,14 +137,15 @@ async function resolveTenantId(db: DbClient, tenantPublicId: string) {
 }
 
 /**
- * Receives one signed `payment.status_changed` delivery for a merchant's own
- * destination. Each merchant has its own endpoint and verifier, so a key for
- * one café can never authenticate an event for the other.
+ * Receives one signed `payment.status_changed` delivery at the single QOS
+ * Payments inbox. Order matters: the signature over the exact bytes, then the
+ * QOS application ID, then the strict body, and only then the signed
+ * merchant_id selects the store. An unmapped merchant is refused before
+ * anything is recorded, so it can never fulfil an attempt.
  */
 export async function processPaymentsServiceEvent(
   db: DbClient,
   input: {
-    merchantKey: PaymentsMerchantKey;
     rawBody: Buffer;
     headers: PaymentsEventHeaders;
     nowSeconds?: number;
@@ -146,15 +153,11 @@ export async function processPaymentsServiceEvent(
   source: EnvSource = process.env,
   deps: PaymentsServiceDeps = {},
 ): Promise<PaymentsEventResult> {
-  const mapping = PAYMENTS_MERCHANT_MAPPINGS[input.merchantKey];
-
   let keys: Buffer[];
   let applicationId: string;
-  let eventMerchantId: string;
   try {
-    keys = parseEventSigningKeys(source[mapping.env.eventSigningSecret]);
+    keys = parseEventSigningKeys(source[PAYMENTS_EVENT_SIGNING_SECRET_ENV]);
     applicationId = readPaymentsServiceApiConfig(source).applicationId;
-    eventMerchantId = readPaymentsMerchantRuntime(input.merchantKey, source).eventMerchantId;
   } catch (error) {
     if (error instanceof PaymentsEventSignatureError || error instanceof PaymentsServiceConfigError) {
       throw new PaymentsEventError("Payments event receiver is not configured.", 503);
@@ -172,19 +175,29 @@ export async function processPaymentsServiceEvent(
     });
   } catch (error) {
     if (error instanceof PaymentsEventSignatureError) {
-      throw new PaymentsEventError(error.message, 400);
+      throw new PaymentsEventError(error.message, 401);
     }
     throw error;
   }
 
-  const parsed = parseEventBody(input.rawBody, verified.eventId);
+  const parsed = parseEventBody(input.rawBody, verified.eventId, applicationId);
   if ("unsupported" in parsed) {
     return { outcome: "ignored", reason: `unsupported_event:${parsed.unsupported}` };
   }
 
-  if (parsed.applicationId !== applicationId || parsed.merchantId !== eventMerchantId) {
-    throw new PaymentsEventError("Payments event does not belong to this destination.", 403);
+  let merchantKey: PaymentsMerchantKey | null;
+  try {
+    merchantKey = findMerchantKeyByEventMerchantId(parsed.merchantId, source);
+  } catch (error) {
+    if (error instanceof PaymentsServiceConfigError) {
+      throw new PaymentsEventError("Payments event receiver is not configured.", 503);
+    }
+    throw error;
   }
+  if (!merchantKey) {
+    throw new PaymentsEventError("Payments event merchant is not mapped to a QOS store.", 403);
+  }
+  const mapping = PAYMENTS_MERCHANT_MAPPINGS[merchantKey];
 
   const tenantId = await resolveTenantId(db, mapping.tenantPublicId);
   if (!tenantId) {
@@ -210,7 +223,7 @@ export async function processPaymentsServiceEvent(
         },
         processingStatus: "received",
         paymentsPaymentId: parsed.paymentId,
-        paymentsMerchantKey: input.merchantKey,
+        paymentsMerchantKey: merchantKey,
         bodySha256,
         occurredAt: parsed.occurredAt,
       })
@@ -239,7 +252,7 @@ export async function processPaymentsServiceEvent(
       if (
         !existing ||
         existing.bodySha256 !== bodySha256 ||
-        existing.paymentsMerchantKey !== input.merchantKey
+        existing.paymentsMerchantKey !== merchantKey
       ) {
         throw new PaymentsEventError(
           "Payments event id was already received with a different body.",
@@ -259,7 +272,7 @@ export async function processPaymentsServiceEvent(
         and(
           eq(storefrontCheckoutPaymentAttempts.tenantId, tenantId),
           eq(storefrontCheckoutPaymentAttempts.processingOwner, PAYMENTS_SERVICE_OWNER),
-          eq(storefrontCheckoutPaymentAttempts.paymentsMerchantKey, input.merchantKey),
+          eq(storefrontCheckoutPaymentAttempts.paymentsMerchantKey, merchantKey),
           eq(storefrontCheckoutPaymentAttempts.paymentsPaymentId, parsed.paymentId),
         ),
       )

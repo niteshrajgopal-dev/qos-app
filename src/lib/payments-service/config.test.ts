@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  findMerchantKeyByEventMerchantId,
   isPaymentsPilotEnabled,
   PAYMENTS_MERCHANT_MAPPINGS,
   PaymentsServiceConfigError,
@@ -143,5 +144,39 @@ describe("Payments service API configuration", () => {
         PAYMENTS_AZUR_CANCEL_URL: "https://quotes.dev.qosapp.com/checkout/cancelled",
       }),
     ).toThrow(/share the storefront origin/);
+  });
+});
+
+describe("Payments event merchant routing", () => {
+  const QUOTES_MERCHANT = "5c0e7c1e-0d2a-4f3b-9b8e-2f1d9a7c6b5a";
+  const AZUR_MERCHANT = "ae398875-a612-4a96-9e9b-47695da58dc0";
+  const env = {
+    PAYMENTS_QUOTES_EVENT_MERCHANT_ID: QUOTES_MERCHANT,
+    PAYMENTS_AZUR_EVENT_MERCHANT_ID: AZUR_MERCHANT.toUpperCase(),
+  };
+
+  it("selects the store whose configured Payments merchant signed the event, pilot flag or not", () => {
+    expect(findMerchantKeyByEventMerchantId(QUOTES_MERCHANT, env)).toBe("quotes");
+    expect(findMerchantKeyByEventMerchantId(AZUR_MERCHANT, env)).toBe("azur");
+    expect(
+      findMerchantKeyByEventMerchantId(AZUR_MERCHANT, { ...env, PAYMENTS_PILOT_AZUR_ENABLED: "true" }),
+    ).toBe("azur");
+  });
+
+  it("returns no store for an unmapped, missing or malformed merchant", () => {
+    expect(findMerchantKeyByEventMerchantId("0b9c2f4e-8a61-4d2e-9f3a-1c5b7d9e0f12", env)).toBeNull();
+    expect(findMerchantKeyByEventMerchantId(QUOTES_MERCHANT, {})).toBeNull();
+    expect(
+      findMerchantKeyByEventMerchantId(QUOTES_MERCHANT, { PAYMENTS_QUOTES_EVENT_MERCHANT_ID: "quotes-sandbox" }),
+    ).toBeNull();
+  });
+
+  it("refuses to route when two stores share one Payments merchant", () => {
+    expect(() =>
+      findMerchantKeyByEventMerchantId(QUOTES_MERCHANT, {
+        PAYMENTS_QUOTES_EVENT_MERCHANT_ID: QUOTES_MERCHANT,
+        PAYMENTS_AZUR_EVENT_MERCHANT_ID: QUOTES_MERCHANT,
+      }),
+    ).toThrow(PaymentsServiceConfigError);
   });
 });
