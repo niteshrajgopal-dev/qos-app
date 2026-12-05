@@ -2,7 +2,7 @@
 
 Development sandbox only. No live processing path exists in QOS: `PAYMENTS_SERVICE_MODE` accepts only `sandbox`, and the legacy `PAYMENT_PROCESSING_ENABLED=false` behaviour of the current image is unchanged.
 
-Contract: payments-platform branch `cursor/payments-sandbox-api` at `740c558a6d5801250667f83c553afafd2f45e7b0` (`openapi/openapi.yaml`, `docs/OPERATIONS.md`, `examples/events`).
+Contract: payments-platform branch `cursor/payments-sandbox-api` at contract commit `2934a9f` (`2934a9fffd00b17ce325d92c6693d75a3007fc35`) (`openapi/openapi.yaml`, `docs/OPERATIONS.md`, `examples/events`).
 
 ## What changes
 
@@ -11,7 +11,7 @@ Contract: payments-platform branch `cursor/payments-sandbox-api` at `740c558a6d5
 - The owner is `payments_service` only when the store's pilot flag is on and the tenant, storefront and branch match the server-side mapping. Otherwise it is `legacy_qos`, which is the existing QOS-43/QOS-44 Stripe Checkout path.
 - The owner never changes after insert. Status, events, browser returns and refunds follow the stored owner, not the flag.
 - Only the first successful create response carries the hosted URL. A replay with the same idempotency key returns the same payment ID with `next_action: null`. Suppose a customer retries while the obligation is unresolved or already paid. QOS then reconciles and returns the original attempt as `pending`, and it never starts a second payment. This is Nitesh Rajgopal's requirement.
-- Signed `payment.status_changed` events arrive at `POST /api/webhooks/payments/quotes` or `POST /api/webhooks/payments/azur`. Each endpoint has its own verifier key. QOS verifies Standard Webhooks v1 signatures within ±300 seconds and records each `event_id` once. An event that arrives before correlation is held and applied once the payment ID is stored. A terminal status is never regressed.
+- Signed `payment.status_changed` events arrive at `POST /api/webhooks/payments/quotes` or `POST /api/webhooks/payments/azur`. Each endpoint has its own verifier key. QOS verifies Standard Webhooks v1 signatures within ±300 seconds and records each `event_id` once. Events carry status only, so QOS then reads the payment with its own token (`GET /v1/payment-intents/{id}`, Payments.Read) and fulfils only when `amount_minor` (exact decimal string), `AED`, the merchant and the business key match the attempt. The read's status is applied, at most once per event. On a mismatch QOS does not fulfil: the event is rejected with the reason and the attempt is flagged for reconciliation. If the read fails, the event stays received and QOS answers 503 so Payments redelivers. An event that arrives before correlation is held and verified the same way once the payment ID is stored. A create response never fulfils on its own: a terminal status in it also waits for a verified read. A terminal status is never regressed.
 - Browser returns use `GET /api/public/checkout/payment-returns/latest` or `GET /api/public/checkout/payment-attempts/{id}`. Each read asks Payments for the status while the event is pending. Legacy returns keep the Stripe `session_id` lookup.
 - Refunds use `POST /api/tenants/{tenantId}/checkout/payment-attempts/{attemptId}/refunds` and are administrator only. A legacy attempt is refunded through QOS's Stripe sandbox key, and a service attempt through Payments.
 
@@ -56,7 +56,7 @@ The verifier secret is the Payments destination key in `whsec_<base64 32 bytes>`
    - Put each destination key in its own `kv-qos-dev-runtime` secret, as listed above.
    - Reference that secret from the container app setting. Don't store the value directly.
 5. **Stripe dashboard:** no change. The shared-sandbox Stripe events that Payments creates carry no QOS metadata, so the legacy QOS Stripe webhook acknowledges them as `not_qos_owned`.
-6. **Currency:** the branch's Stripe adapter supports only USD. QOS sends exact AED minor units and never substitutes USD, so Payments rejects an AED create with 422 `unsupported`. QOS then marks the attempt failed and tells the customer "No payment was taken." An end-to-end AED sandbox payment needs Payments to support AED first.
+6. **Currency:** at `2934a9f` the Stripe sandbox adapter accepts AED in fils from 200 to 99999999 and never substitutes currency. QOS sends exact AED minor units. A quote below AED 2.00 gets 422 `unsupported` before Payments stores anything; QOS marks the attempt failed and tells the customer "No payment was taken."
 
 ## Rollback per store
 
