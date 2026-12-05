@@ -14,6 +14,7 @@ import {
 } from "@/db/schema";
 import { getCustomerAuth } from "@/lib/customer/auth-server";
 import type { EnvSource } from "@/lib/env";
+import { QUOTES_STOREFRONT_PUBLIC_ID } from "@/lib/seed/constants";
 import { assertDevOnlySeedTarget } from "@/lib/seed/dev-only-environment";
 import { withTenantContext } from "@/lib/tenant/context";
 
@@ -29,7 +30,7 @@ export const QUOTES_CHECKOUT_TESTER = {
   status: "ACTIVE" as const,
 };
 
-export const QUOTES_DEV_STOREFRONT_PUBLIC_ID = "stf_quotes_e748d7fc";
+export const QUOTES_DEV_STOREFRONT_PUBLIC_ID = QUOTES_STOREFRONT_PUBLIC_ID;
 export const QUOTES_DEV_STOREFRONT_HOSTNAME = "quotes.dev.qosapp.com";
 
 const CREDENTIAL_PROVIDER = "credential";

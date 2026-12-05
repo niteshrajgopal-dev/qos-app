@@ -1,14 +1,23 @@
 import { randomUUID } from "node:crypto";
 
-import { and, eq } from "drizzle-orm";
+import { and, desc, eq, gt } from "drizzle-orm";
 import type Stripe from "stripe";
 
 import type { DbClient } from "@/db/client";
 import {
+  locations,
   storefrontCheckoutPaymentAttempts,
   storefrontCheckoutProviderEvents,
+  storefrontCustomerBaskets,
   storefronts,
 } from "@/db/schema";
+import {
+  LEGACY_QOS_OWNER,
+  PAYMENTS_EVENT_TYPE,
+  PAYMENTS_SERVICE_OWNER,
+  reconcileServiceAttempt,
+  type PaymentsServiceDeps,
+} from "@/lib/payments-service/service-attempt";
 import type { CheckoutQuoteResponse } from "@/lib/checkout/checkout-quote-contract";
 import type {
   CheckoutPaymentOutcomeDiagnostics,
@@ -131,6 +140,7 @@ export function buildPaymentOutcomeResponse(input: {
   providerReference?: string | null;
   reconciledAt?: Date | null;
   diagnostics?: CheckoutPaymentOutcomeDiagnostics;
+  processingOwner?: "legacy_qos" | "payments_service";
 }): CheckoutPaymentOutcomeResponse {
   return {
     contractVersion: 1,
@@ -139,6 +149,7 @@ export function buildPaymentOutcomeResponse(input: {
     isTest: true,
     provider: "stripe",
     providerMode: input.providerMode,
+    processingOwner: input.processingOwner ?? "legacy_qos",
     quotePublicId: input.quote.quotePublicId,
     currency: "AED",
     totalMinor: input.quote.totalMinor,
@@ -304,11 +315,76 @@ async function loadPaymentAttemptByProviderReference(
         eq(storefrontCheckoutPaymentAttempts.tenantId, tenantId),
         eq(storefrontCheckoutPaymentAttempts.customerUserId, customerUserId),
         eq(storefrontCheckoutPaymentAttempts.providerReference, providerReference),
+        eq(storefrontCheckoutPaymentAttempts.processingOwner, LEGACY_QOS_OWNER),
       ),
     )
     .limit(1);
 
   return attempt ?? null;
+}
+
+async function loadServiceAttemptOutcome(
+  db: DbClient,
+  attempt: typeof storefrontCheckoutPaymentAttempts.$inferSelect,
+  deps: PaymentsServiceDeps,
+) {
+  await reconcileServiceAttempt(db, attempt, deps);
+
+  const current =
+    (await withTenantContext(db, attempt.tenantId, (tx) =>
+      loadPaymentAttemptByPublicId(tx, attempt.tenantId, attempt.publicId),
+    )) ?? attempt;
+
+  return buildPaymentOutcomeResponse({
+    paymentAttemptPublicId: current.publicId,
+    status: current.status as CheckoutPaymentOutcomeStatus,
+    providerMode: "sandbox",
+    quote: current.quoteSnapshot as CheckoutQuoteResponse,
+    reconciledAt: current.reconciledAt,
+    processingOwner: PAYMENTS_SERVICE_OWNER,
+    diagnostics: current.lastProviderEventId
+      ? { lastEventType: PAYMENTS_EVENT_TYPE, lastProviderEventId: current.lastProviderEventId }
+      : undefined,
+  });
+}
+
+async function assertAttemptBelongsToStorefront(
+  tx: TenantDbExecutor,
+  attempt: typeof storefrontCheckoutPaymentAttempts.$inferSelect,
+  contextInput: BasketContextInput,
+) {
+  const [binding] = await tx
+    .select({ storefrontPublicId: storefronts.publicId, locationPublicId: locations.publicId })
+    .from(storefrontCustomerBaskets)
+    .innerJoin(
+      storefronts,
+      and(
+        eq(storefronts.tenantId, storefrontCustomerBaskets.tenantId),
+        eq(storefronts.id, storefrontCustomerBaskets.storefrontId),
+      ),
+    )
+    .innerJoin(
+      locations,
+      and(
+        eq(locations.tenantId, storefrontCustomerBaskets.tenantId),
+        eq(locations.id, storefrontCustomerBaskets.locationId),
+      ),
+    )
+    .where(
+      and(
+        eq(storefrontCustomerBaskets.tenantId, attempt.tenantId),
+        eq(storefrontCustomerBaskets.id, attempt.basketId),
+      ),
+    )
+    .limit(1);
+
+  if (
+    !binding ||
+    binding.storefrontPublicId !== contextInput.storefrontPublicId.trim() ||
+    binding.locationPublicId !== contextInput.locationPublicId.trim()
+  ) {
+    throw new CheckoutPaymentOutcomeError("Payment attempt not found.", 404);
+  }
 }
 
 async function resolvePaymentAttemptOutcome(
@@ -493,6 +569,12 @@ export async function processVerifiedStripeCheckoutEvent(
     throw new CheckoutWebhookError("Live-mode Stripe events are rejected.", 400);
   }
 
+  if (!summary.tenantId && !summary.paymentAttemptPublicId) {
+    // The QOS-QUOTES-DEV sandbox is shared with the Payments service, whose
+    // sessions carry no QOS metadata. Acknowledge them so Stripe does not retry.
+    return { ignored: true as const, eventType: event.type, reason: "not_qos_owned" };
+  }
+
   if (!summary.tenantId || !summary.paymentAttemptPublicId) {
     throw new CheckoutWebhookError("Stripe event metadata is incomplete.", 400);
   }
@@ -511,11 +593,12 @@ export async function processVerifiedStripeCheckoutEvent(
       return { duplicate: true as const };
     }
 
-    const attempt = await loadPaymentAttemptByPublicId(
+    const found = await loadPaymentAttemptByPublicId(
       tx,
       summary.tenantId!,
       summary.paymentAttemptPublicId!,
     );
+    const attempt = found?.processingOwner === LEGACY_QOS_OWNER ? found : null;
 
     if (!attempt) {
       await tx
@@ -717,6 +800,7 @@ export async function getAuthenticatedPaymentOutcome(
   request: Request,
   contextInput: BasketContextInput,
   paymentAttemptPublicId: string,
+  deps: PaymentsServiceDeps = {},
 ) {
   if (!paymentAttemptPublicId.trim()) {
     throw new CheckoutPaymentOutcomeError(
@@ -732,26 +816,98 @@ export async function getAuthenticatedPaymentOutcome(
     contextInput,
   );
 
-  return withTenantContext(db, accountContext.tenantId, async (tx) => {
-    const attempt = await loadPaymentAttemptForCustomer(
+  const attempt = await withTenantContext(db, accountContext.tenantId, async (tx) => {
+    const found = await loadPaymentAttemptForCustomer(
       tx,
       accountContext.tenantId,
       accountContext.customerUserId,
       paymentAttemptPublicId.trim(),
     );
 
-    if (!attempt) {
+    if (!found) {
       throw new CheckoutPaymentOutcomeError("Payment attempt not found.", 404);
     }
 
-    return resolvePaymentAttemptOutcome(
+    await assertAttemptBelongsToStorefront(tx, found, contextInput);
+    return found;
+  });
+
+  return resolveOwnedPaymentOutcome(db, accountContext, attempt, deps);
+}
+
+async function resolveOwnedPaymentOutcome(
+  db: DbClient,
+  accountContext: { tenantId: string; customerUserId: string },
+  attempt: typeof storefrontCheckoutPaymentAttempts.$inferSelect,
+  deps: PaymentsServiceDeps,
+) {
+  if (attempt.processingOwner === PAYMENTS_SERVICE_OWNER) {
+    return loadServiceAttemptOutcome(db, attempt, deps);
+  }
+
+  return withTenantContext(db, accountContext.tenantId, (tx) =>
+    resolvePaymentAttemptOutcome(
       db,
       tx,
       accountContext.tenantId,
       accountContext.customerUserId,
       attempt,
-    );
+    ),
+  );
+}
+
+const LATEST_RETURN_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Resolves a browser return, refresh or deep link that carries no Stripe
+ * session id: the signed-in customer's most recent attempt for this storefront
+ * and branch within the last day.
+ */
+export async function getLatestAuthenticatedPaymentOutcome(
+  db: DbClient,
+  request: Request,
+  contextInput: BasketContextInput,
+  deps: PaymentsServiceDeps = {},
+) {
+  const accountContext = await resolveCustomerAccountBasketContext(
+    db,
+    request,
+    contextInput,
+  );
+
+  const attempt = await withTenantContext(db, accountContext.tenantId, async (tx) => {
+    const [latest] = await tx
+      .select({ attempt: storefrontCheckoutPaymentAttempts })
+      .from(storefrontCheckoutPaymentAttempts)
+      .innerJoin(
+        storefrontCustomerBaskets,
+        and(
+          eq(storefrontCustomerBaskets.tenantId, storefrontCheckoutPaymentAttempts.tenantId),
+          eq(storefrontCustomerBaskets.id, storefrontCheckoutPaymentAttempts.basketId),
+        ),
+      )
+      .where(
+        and(
+          eq(storefrontCheckoutPaymentAttempts.tenantId, accountContext.tenantId),
+          eq(storefrontCheckoutPaymentAttempts.customerUserId, accountContext.customerUserId),
+          eq(storefrontCustomerBaskets.id, accountContext.basketId),
+          gt(
+            storefrontCheckoutPaymentAttempts.createdAt,
+            new Date(Date.now() - LATEST_RETURN_WINDOW_MS),
+          ),
+        ),
+      )
+      .orderBy(desc(storefrontCheckoutPaymentAttempts.createdAt))
+      .limit(1);
+
+    if (!latest) {
+      throw new CheckoutPaymentOutcomeError("Payment attempt not found.", 404);
+    }
+
+    return latest.attempt;
   });
+
+  return resolveOwnedPaymentOutcome(db, accountContext, attempt, deps);
 }
 
 export async function getAuthenticatedPaymentOutcomeByProviderReference(
