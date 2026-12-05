@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
-import { desc, eq } from "drizzle-orm";
+import { and, desc, eq } from "drizzle-orm";
 import type Stripe from "stripe";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -13,6 +13,7 @@ import {
   staffLocationScopes,
   staffMemberships,
   storefrontCheckoutPaymentAttempts,
+  storefrontCheckoutPaymentOperations,
   storefrontCheckoutPaymentRefunds,
   storefrontCheckoutProviderEvents,
   storefronts,
@@ -787,7 +788,7 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
 
     const { response, row } = await startServicePayment(quotes, fake);
 
-    expect(earlyDelivery).toMatchObject({ status: 202, body: { outcome: "queued" } });
+    expect(earlyDelivery?.status).toBe(503);
     expect(response.status).toBe("pending");
     expect(response.handoff.url).toBe(RETURN_URLS.quotes);
     expect(row.status).toBe("succeeded");
@@ -798,6 +799,129 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
       .where(eq(storefrontCheckoutProviderEvents.providerEventId, earlyDelivery!.eventId));
     expect(event.paymentAttemptId).toBe(row.id);
     expect(event.processingStatus).toBe("processed");
+  });
+
+  it("saves an event that arrives before the Payments ID is linked, answers 503, and applies the redelivery once", async () => {
+    const eventId = randomUUID();
+    const occurredAt = new Date().toISOString();
+    let paymentId = "";
+    let early: Awaited<ReturnType<typeof deliverEvent>> | undefined;
+    let earlyReceipt: Awaited<ReturnType<typeof eventRecord>> | undefined;
+    let attemptBeforeLink: typeof storefrontCheckoutPaymentAttempts.$inferSelect | undefined;
+    let readsBeforeLink = -1;
+    const redeliver = () => deliverEvent("quotes", { paymentId, status: "succeeded", eventId, occurredAt });
+
+    // 1. Payments has the payment and emits the signed event before QOS has stored the payment ID.
+    const fake = newFake({
+      onCreate: async (intent) => {
+        paymentId = intent.id;
+        fake.setStatus(intent.id, "succeeded");
+        early = await redeliver();
+        earlyReceipt = await eventRecord(eventId);
+        [attemptBeforeLink] = await db
+          .select()
+          .from(storefrontCheckoutPaymentAttempts)
+          .where(eq(storefrontCheckoutPaymentAttempts.tenantId, quotes.tenantId))
+          .orderBy(desc(storefrontCheckoutPaymentAttempts.createdAt))
+          .limit(1);
+        readsBeforeLink = paymentReads(fake, intent.id).length;
+        fake.setReadBehaviour("timeout");
+      },
+    });
+
+    const { checkout, response, row } = await startServicePayment(quotes, fake);
+
+    expect(early?.status).toBe(503);
+    expect(earlyReceipt).toMatchObject({
+      tenantId: quotes.tenantId,
+      paymentsPaymentId: paymentId,
+      paymentsMerchantKey: "quotes",
+      paymentAttemptId: null,
+      processingStatus: "received",
+      processedAt: null,
+    });
+    expect(attemptBeforeLink).toMatchObject({ id: row.id, paymentsPaymentId: null, status: "pending" });
+    expect(readsBeforeLink).toBe(0);
+
+    // 2. QOS links the payment ID; the verification read it attempts while linking times out.
+    expect(row.paymentsPaymentId).toBe(paymentId);
+    // The create response already reports succeeded, but a create response never fulfils on its own.
+    expect(row).toMatchObject({ status: "pending", reconciledAt: null, lastProviderEventId: null });
+    expect(await eventRecord(eventId)).toMatchObject({ paymentAttemptId: row.id, processingStatus: "received" });
+    expect(paymentReads(fake, paymentId)).toHaveLength(1);
+
+    // 3. The worker redelivers; the verification GET times out, nothing is applied and QOS answers 503.
+    const timedOut = await redeliver();
+    expect(timedOut.status).toBe(503);
+    expect(paymentReads(fake, paymentId)).toHaveLength(2);
+    expect(await eventRecord(eventId)).toMatchObject({ processingStatus: "received", processedAt: null });
+    expect(await loadAttempt(response.paymentAttemptPublicId)).toMatchObject({
+      status: "pending",
+      reconciledAt: null,
+      lastProviderEventId: null,
+    });
+
+    // 4. With no customer refresh, poll or return page, the next redelivery is verified and applied once.
+    fake.setReadBehaviour("ok");
+    const applied = await redeliver();
+    expect(applied).toMatchObject({ status: 200, body: { received: true, outcome: "applied" } });
+    const reads = paymentReads(fake, paymentId);
+    expect(reads).toHaveLength(3);
+    expect(reads[2].headers.authorization).toMatch(/^Bearer /);
+    const settled = await loadAttempt(response.paymentAttemptPublicId);
+    const intent = fake.intents.get(row.paymentsIdempotencyKey!)!;
+    expect(intent).toMatchObject({
+      id: paymentId,
+      merchantId: settled.paymentsMerchantReference,
+      clientReference: settled.businessPaymentKey,
+      amountMinor: String(checkout.quote.totalMinor),
+      currency: "AED",
+    });
+    expect(String(settled.amountMinor)).toBe(String(checkout.quote.totalMinor));
+    expect(settled).toMatchObject({
+      status: "succeeded",
+      paymentsStatus: "succeeded",
+      lastProviderEventId: eventId,
+      needsReconciliation: false,
+    });
+    expect(settled.reconciledAt).not.toBeNull();
+    const processed = await eventRecord(eventId);
+    expect(processed).toMatchObject({ processingStatus: "processed", paymentAttemptId: row.id });
+
+    // 5. One more delivery of the same event succeeds and changes nothing.
+    const snapshot = async () => ({
+      attempts: await db
+        .select()
+        .from(storefrontCheckoutPaymentAttempts)
+        .where(
+          and(
+            eq(storefrontCheckoutPaymentAttempts.tenantId, quotes.tenantId),
+            eq(storefrontCheckoutPaymentAttempts.quoteId, row.quoteId),
+          ),
+        ),
+      events: await db
+        .select()
+        .from(storefrontCheckoutProviderEvents)
+        .where(eq(storefrontCheckoutProviderEvents.paymentsPaymentId, paymentId)),
+      operations: await db
+        .select()
+        .from(storefrontCheckoutPaymentOperations)
+        .where(eq(storefrontCheckoutPaymentOperations.paymentAttemptId, row.id)),
+      refunds: await db
+        .select()
+        .from(storefrontCheckoutPaymentRefunds)
+        .where(eq(storefrontCheckoutPaymentRefunds.paymentAttemptId, row.id)),
+    });
+    const before = await snapshot();
+    expect(before.attempts).toHaveLength(1);
+    expect(before.events).toHaveLength(1);
+
+    const again = await redeliver();
+
+    expect(again).toMatchObject({ status: 200, body: { received: true, outcome: "duplicate" } });
+    expect(await snapshot()).toEqual(before);
+    expect(paymentReads(fake, paymentId)).toHaveLength(3);
+    expect(fake.intents.size).toBe(1);
   });
 
   it("resolves refreshes and deep links through QOS while the signed event is still pending", async () => {
@@ -1026,7 +1150,7 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
       paymentsPaymentId: null,
     });
     const early = await paymentsStatusEvent("quotes", intent.id, "succeeded");
-    expect(early).toMatchObject({ status: 202, body: { outcome: "queued" } });
+    expect(early.status).toBe(503);
     expect(fake.intents.size).toBe(1);
 
     fake.setNewCheckouts("enabled");
@@ -1495,7 +1619,7 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
 
     // Signed for Quotes, so it is looked up only among Quotes attempts and cannot touch Azur's.
     const crossStore = await deliverEvent("quotes", { paymentId, status: "succeeded" });
-    expect(crossStore).toMatchObject({ status: 202, body: { outcome: "queued" } });
+    expect(crossStore.status).toBe(503);
     const [held] = await eventsWithId(crossStore.eventId);
     expect(held).toMatchObject({ tenantId: quotes.tenantId, paymentAttemptId: null, processingStatus: "received" });
     expect((await loadAttempt(response.paymentAttemptPublicId)).status).toBe("provider_handoff");

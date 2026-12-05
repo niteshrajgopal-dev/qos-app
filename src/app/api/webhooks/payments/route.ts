@@ -25,10 +25,7 @@ export async function POST(request: Request) {
       headers: readPaymentsEventHeaders(request.headers),
     });
 
-    return NextResponse.json(
-      { received: true, outcome: result.outcome },
-      { status: result.outcome === "queued" ? 202 : 200 },
-    );
+    return NextResponse.json({ received: true, outcome: result.outcome });
   } catch (error) {
     if (error instanceof PaymentsEventError) {
       return NextResponse.json({ error: error.message }, { status: error.statusCode });

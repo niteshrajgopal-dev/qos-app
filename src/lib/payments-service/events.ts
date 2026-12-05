@@ -46,7 +46,6 @@ export type PaymentsEventResult =
   | { outcome: "applied"; status: string; ignored: boolean; refundsReversed: number }
   | { outcome: "mismatch"; reason: string }
   | { outcome: "duplicate" }
-  | { outcome: "queued" }
   | { outcome: "ignored"; reason: string };
 
 type PaymentEventBody = {
@@ -141,7 +140,8 @@ async function resolveTenantId(db: DbClient, tenantPublicId: string) {
  * Payments inbox. Order matters: the signature over the exact bytes, then the
  * QOS application ID, then the strict body, and only then the signed
  * merchant_id selects the store. An unmapped merchant is refused before
- * anything is recorded, so it can never fulfil an attempt.
+ * anything is recorded, so it can never fulfil an attempt. A valid event for a
+ * payment QOS has not linked yet is saved and answered with 503 for redelivery.
  */
 export async function processPaymentsServiceEvent(
   db: DbClient,
@@ -279,7 +279,7 @@ export async function processPaymentsServiceEvent(
       .limit(1);
 
     if (!match) {
-      return { kind: "queued" as const };
+      return { kind: "awaiting_link" as const };
     }
 
     await tx
@@ -299,8 +299,10 @@ export async function processPaymentsServiceEvent(
   if (receipt.kind === "duplicate") {
     return { outcome: "duplicate" };
   }
-  if (receipt.kind === "queued") {
-    return { outcome: "queued" };
+  if (receipt.kind === "awaiting_link") {
+    // The receipt is committed. Payments acknowledges only 200/202, so a 503
+    // makes its worker redeliver until QOS has linked the payment ID.
+    throw new PaymentsEventError("Payments event is saved; its payment is not linked to a QOS attempt yet.", 503);
   }
 
   const settled = await applyVerifiedPaymentRead(db, tenantId, receipt.attemptId, deps);

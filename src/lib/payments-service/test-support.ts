@@ -68,7 +68,7 @@ export function createFakePaymentsService(
   const refunds = new Map<string, FakeRefund>();
   const requests: RecordedPaymentsRequest[] = [];
   const createBehaviours: CreateBehaviour[] = [];
-  let readBehaviour: "ok" | "server_error" = "ok";
+  let readBehaviour: "ok" | "server_error" | "timeout" = "ok";
   let refundReadBehaviour: "ok" | "server_error" = "ok";
   let newCheckouts: "enabled" | "disabled" = "enabled";
   const readOverrides = new Map<string, Partial<Pick<FakeIntent, "amountMinor" | "currency">>>();
@@ -175,6 +175,9 @@ export function createFakePaymentsService(
 
     const lookup = /^\/v1\/payment-intents\/([^/]+)$/.exec(url.pathname);
     if (method === "GET" && lookup) {
+      if (readBehaviour === "timeout") {
+        throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+      }
       if (readBehaviour === "server_error") {
         return json(503, { code: "UNAVAILABLE" });
       }
@@ -228,7 +231,8 @@ export function createFakePaymentsService(
     queueCreate(...behaviours: CreateBehaviour[]) {
       createBehaviours.push(...behaviours);
     },
-    setReadBehaviour(behaviour: "ok" | "server_error") {
+    /** `timeout` fails payment reads the way `AbortSignal.timeout` fails a fetch. */
+    setReadBehaviour(behaviour: "ok" | "server_error" | "timeout") {
       readBehaviour = behaviour;
     },
     /** PAYMENTS_SANDBOX_NEW_CHECKOUTS: disabled refuses every create, replays included, before storing anything. */
