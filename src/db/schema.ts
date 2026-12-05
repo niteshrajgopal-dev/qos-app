@@ -2780,7 +2780,7 @@ export const storefrontCheckoutPaymentAttempts = qos.table(
     uniqueIndex("storefront_checkout_payment_attempts_payments_payment_id_unique")
       .on(table.paymentsPaymentId)
       .where(sql`payments_payment_id IS NOT NULL`),
-    uniqueIndex("storefront_checkout_payment_attempts_service_unresolved_quote_unique")
+    uniqueIndex("storefront_checkout_payment_attempts_service_open_quote_unique")
       .on(table.tenantId, table.quoteId)
       .where(
         sql`processing_owner = 'payments_service' AND status IN ('pending', 'provider_handoff', 'unknown')`,
