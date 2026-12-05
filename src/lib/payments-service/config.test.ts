@@ -116,21 +116,24 @@ describe("Payments service API configuration", () => {
   it("requires a merchant reference and same-origin return URLs per store", () => {
     const azurEnv = {
       PAYMENTS_AZUR_MERCHANT_REFERENCE: "azur-sandbox",
+      PAYMENTS_AZUR_EVENT_MERCHANT_ID: "AE398875-A612-4A96-9E9B-47695DA58DC0",
       PAYMENTS_AZUR_RETURN_URL: "https://azur.example.test/checkout/success",
       PAYMENTS_AZUR_CANCEL_URL: "https://azur.example.test/checkout/cancelled",
     };
 
     expect(readPaymentsMerchantRuntime("azur", azurEnv)).toMatchObject({
       merchantReference: "azur-sandbox",
-      eventMerchantId: "azur-sandbox",
+      eventMerchantId: "ae398875-a612-4a96-9e9b-47695da58dc0",
       returnUrl: "https://azur.example.test/checkout/success",
     });
-    expect(
-      readPaymentsMerchantRuntime("azur", {
-        ...azurEnv,
-        PAYMENTS_AZUR_EVENT_MERCHANT_ID: "ae398875-a612-4a96-9e9b-47695da58dc0",
-      }).eventMerchantId,
-    ).toBe("ae398875-a612-4a96-9e9b-47695da58dc0");
+    for (const eventMerchantId of [undefined, "azur-sandbox"]) {
+      expect(() =>
+        readPaymentsMerchantRuntime("azur", {
+          ...azurEnv,
+          PAYMENTS_AZUR_EVENT_MERCHANT_ID: eventMerchantId,
+        }),
+      ).toThrow(/PAYMENTS_AZUR_EVENT_MERCHANT_ID/);
+    }
     expect(() => readPaymentsMerchantRuntime("quotes", azurEnv)).toThrow(
       /PAYMENTS_QUOTES_MERCHANT_REFERENCE/,
     );

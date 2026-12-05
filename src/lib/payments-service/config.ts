@@ -194,10 +194,18 @@ export function readPaymentsMerchantRuntime(
     );
   }
 
+  // Events carry the Payments merchant UUID, not the external reference sent at create.
+  const eventMerchantId = read(source, mapping.env.eventMerchantId)?.toLowerCase();
+  if (!eventMerchantId || !UUID_PATTERN.test(eventMerchantId)) {
+    throw new PaymentsServiceConfigError(
+      `${mapping.env.eventMerchantId} must be the Payments merchant UUID for this store.`,
+    );
+  }
+
   return {
     mapping,
     merchantReference,
-    eventMerchantId: read(source, mapping.env.eventMerchantId) ?? merchantReference,
+    eventMerchantId,
     returnUrl,
     cancelUrl,
   };
