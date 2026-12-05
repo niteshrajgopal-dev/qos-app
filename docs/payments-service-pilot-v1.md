@@ -13,7 +13,8 @@ Contract: payments-platform branch `cursor/payments-sandbox-api` at contract com
 - Only the first successful create response carries the hosted URL. A replay with the same idempotency key returns the same payment ID with `next_action: null`. Suppose a customer retries while the obligation is unresolved or already paid. QOS then reconciles and returns the original attempt as `pending`, and it never starts a second payment. This is Nitesh Rajgopal's requirement.
 - Signed `payment.status_changed` events arrive at `POST /api/webhooks/payments/quotes` or `POST /api/webhooks/payments/azur`. Each endpoint has its own verifier key. QOS verifies Standard Webhooks v1 signatures within ±300 seconds and records each `event_id` once. Events carry status only, so QOS then reads the payment with its own token (`GET /v1/payment-intents/{id}`, Payments.Read) and fulfils only when `amount_minor` (exact decimal string), `AED`, the merchant and the business key match the attempt. The read's status is applied, at most once per event. On a mismatch QOS does not fulfil: the event is rejected with the reason and the attempt is flagged for reconciliation. If the read fails, the event stays received and QOS answers 503 so Payments redelivers. An event that arrives before correlation is held and verified the same way once the payment ID is stored. A create response never fulfils on its own: a terminal status in it also waits for a verified read. A terminal status is never regressed.
 - Browser returns use `GET /api/public/checkout/payment-returns/latest` or `GET /api/public/checkout/payment-attempts/{id}`. Each read asks Payments for the status while the event is pending. Legacy returns keep the Stripe `session_id` lookup.
-- Refunds use `POST /api/tenants/{tenantId}/checkout/payment-attempts/{attemptId}/refunds` and are administrator only. A legacy attempt is refunded through QOS's Stripe sandbox key, and a service attempt through Payments.
+- Refunds use `POST /api/tenants/{tenantId}/checkout/payment-attempts/{attemptId}/refunds` and are administrator only. A legacy attempt is refunded through QOS's Stripe sandbox key. A service attempt is refunded through Payments (`POST /v1/payment-intents/{id}/refunds`) in AED, with the exact minor-unit amount as a decimal string. Payments refunds AED and USD payments, although the OpenAPI description at `2934a9f` still says USD only; Nitesh confirmed AED in his review of payments-platform PR #36, and the description is being corrected.
+- Refund status and corrections: after the verified payment read, QOS also reads each open or succeeded Payments refund of the attempt (`GET /v1/refunds/{id}`, Payments.Read) and checks its payment, amount and `AED`. If Payments later reports a succeeded refund as failed, QOS marks it failed and sets `reversed_at` once. That releases the amount back to the refundable balance exactly once, however many events or reads report it. If a refund read fails, the event stays received and QOS answers 503 so Payments redelivers. A refund that does not match the QOS refund is not applied, and the attempt is flagged for reconciliation.
 
 ## Per-store configuration (QOS API container app `ca-qos-dev-api`)
 
@@ -60,16 +61,18 @@ The verifier secret is the Payments destination key in `whsec_<base64 32 bytes>`
 
 ## Rollback per store
 
+The rollback for each store is that store's QOS pilot flag. Turning it off stops new Payments checkouts for that store while existing service payments drain: their events, status reads and refunds keep working. Do not use Payments' `PAYMENTS_SANDBOX_API=disabled` as a store rollback. It shuts down the whole Payments sandbox API for every store and application, so in-flight service payments could no longer be confirmed or refunded.
+
 Quotes:
 
-1. Set `PAYMENTS_PILOT_QUOTES_ENABLED=false`, or remove it, on `ca-qos-dev-api`, then restart the revision. New Quotes checkouts go back to `legacy_qos` immediately.
-2. Leave the `PAYMENTS_QUOTES_*` settings, the event destination and the Key Vault reference in place. Existing Quotes service attempts still need them for events, status reads and refunds.
+1. Set `PAYMENTS_PILOT_QUOTES_ENABLED=false`, or remove it, on `ca-qos-dev-api`, then restart the revision. New Quotes checkouts go back to `legacy_qos` immediately. Azur is unaffected.
+2. Leave the `PAYMENTS_QUOTES_*` settings, the event destination, the Key Vault reference and the Payments route in place, and leave `PAYMENTS_SANDBOX_API=enabled` on Payments. Existing Quotes service attempts still need them for events, status reads, refunds and refund corrections.
 3. List unresolved service attempts with the inventory query below. Each one keeps its quote blocked until it is reconciled; a read of the attempt reconciles it.
 4. After every Quotes service attempt is terminal and refunded or settled, you may remove the Quotes route and destination on the Payments side.
 
-Azur: use the same steps with `PAYMENTS_PILOT_AZUR_ENABLED` and the `PAYMENTS_AZUR_*` settings.
+Azur: use the same steps with `PAYMENTS_PILOT_AZUR_ENABLED` and the `PAYMENTS_AZUR_*` settings. Quotes is unaffected.
 
-Rollback never touches the other store or legacy attempts. To roll back the code, deploy the previous image only after both flags are off and no service attempt is unresolved. Migration 0067 is additive and the old image writes legacy attempts through the column default.
+Rollback never touches the other store or legacy attempts. `PAYMENTS_SANDBOX_API=disabled` is a full Payments shutdown, used only when Payments itself must stop, not as a per-store rollback. To roll back the code, deploy the previous image only after both flags are off and no service attempt is unresolved. Migration 0067 is additive and the old image writes legacy attempts through the column default.
 
 ## QOS-220 inventory (read-only)
 
