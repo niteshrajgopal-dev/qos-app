@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import { and, eq, inArray } from "drizzle-orm";
+import { and, eq, inArray, or } from "drizzle-orm";
 
 import type { DbClient } from "@/db/client";
 import {
@@ -41,6 +41,7 @@ import {
   buildServicePaymentKeys,
   LEGACY_QOS_OWNER,
   PAYMENTS_SERVICE_OWNER,
+  reconcileServiceAttempt,
   submitServiceAttempt,
   type PaymentsServiceDeps,
 } from "@/lib/payments-service/service-attempt";
@@ -226,6 +227,7 @@ async function loadExistingPaymentOperation(
     .select({
       requestHash: storefrontCheckoutPaymentOperations.requestHash,
       responseSnapshot: storefrontCheckoutPaymentOperations.responseSnapshot,
+      paymentAttemptId: storefrontCheckoutPaymentOperations.paymentAttemptId,
     })
     .from(storefrontCheckoutPaymentOperations)
     .where(
@@ -320,7 +322,12 @@ export async function createAuthenticatedPaymentAttempt(
       );
     }
 
-    return replay.responseSnapshot as CheckoutPaymentAttemptResponse;
+    const snapshot = replay.responseSnapshot as CheckoutPaymentAttemptResponse;
+    if (snapshot.processingOwner === PAYMENTS_SERVICE_OWNER && snapshot.status !== "provider_handoff") {
+      return resumeServiceAttempt(db, accountContext.tenantId, replay.paymentAttemptId, deps);
+    }
+
+    return snapshot;
   }
 
   const pendingAttempt = await withTenantContext(
@@ -453,19 +460,36 @@ export async function createAuthenticatedPaymentAttempt(
       );
 
       const [conflictingAttempt] = await tx
-        .select({ publicId: storefrontCheckoutPaymentAttempts.publicId })
+        .select({
+          id: storefrontCheckoutPaymentAttempts.id,
+          processingOwner: storefrontCheckoutPaymentAttempts.processingOwner,
+          customerUserId: storefrontCheckoutPaymentAttempts.customerUserId,
+        })
         .from(storefrontCheckoutPaymentAttempts)
         .where(
           and(
             eq(storefrontCheckoutPaymentAttempts.tenantId, accountContext.tenantId),
             eq(storefrontCheckoutPaymentAttempts.quoteId, quoteRow.id),
-            inArray(
-              storefrontCheckoutPaymentAttempts.status,
-              [...ACTIVE_PAYMENT_STATUSES],
+            or(
+              inArray(
+                storefrontCheckoutPaymentAttempts.status,
+                [...ACTIVE_PAYMENT_STATUSES],
+              ),
+              and(
+                eq(storefrontCheckoutPaymentAttempts.status, "succeeded"),
+                eq(storefrontCheckoutPaymentAttempts.processingOwner, PAYMENTS_SERVICE_OWNER),
+              ),
             ),
           ),
         )
         .limit(1);
+
+      if (
+        conflictingAttempt?.processingOwner === PAYMENTS_SERVICE_OWNER &&
+        conflictingAttempt.customerUserId === accountContext.customerUserId
+      ) {
+        return { owner: "resume" as const, attemptId: conflictingAttempt.id };
+      }
 
       if (conflictingAttempt) {
         throw new CheckoutPaymentError(
@@ -495,6 +519,26 @@ export async function createAuthenticatedPaymentAttempt(
       const paymentAttemptPublicId = generatePaymentAttemptPublicId();
 
       if (pilotMerchant && tenant) {
+        const [paidLegacyAttempt] = await tx
+          .select({ id: storefrontCheckoutPaymentAttempts.id })
+          .from(storefrontCheckoutPaymentAttempts)
+          .where(
+            and(
+              eq(storefrontCheckoutPaymentAttempts.tenantId, accountContext.tenantId),
+              eq(storefrontCheckoutPaymentAttempts.quoteId, quoteRow.id),
+              eq(storefrontCheckoutPaymentAttempts.status, "succeeded"),
+            ),
+          )
+          .limit(1);
+
+        if (paidLegacyAttempt) {
+          throw new CheckoutPaymentError(
+            "This checkout quote has already been paid.",
+            409,
+            "quotePublicId",
+          );
+        }
+
         if (quote.currency !== "AED") {
           throw new CheckoutPaymentError(
             "Payments pilot checkout requires an AED quote.",
@@ -588,6 +632,24 @@ export async function createAuthenticatedPaymentAttempt(
       };
     },
   );
+
+  if (pendingAttempt.owner === "resume") {
+    const response = await resumeServiceAttempt(
+      db,
+      accountContext.tenantId,
+      pendingAttempt.attemptId,
+      deps,
+    );
+    return persistPaymentOperation(
+      db,
+      accountContext.tenantId,
+      accountContext.customerUserId,
+      operationId,
+      requestHash,
+      pendingAttempt.attemptId,
+      response,
+    );
+  }
 
   if (pendingAttempt.owner === PAYMENTS_SERVICE_OWNER) {
     const submission = await submitServiceAttempt(db, pendingAttempt.serviceAttempt, deps);
@@ -726,6 +788,65 @@ export async function createAuthenticatedPaymentAttempt(
     pendingAttempt.attemptId,
     response,
   );
+}
+
+async function loadAttemptById(db: DbClient, tenantId: string, attemptId: string) {
+  const [attempt] = await withTenantContext(db, tenantId, (tx) =>
+    tx
+      .select()
+      .from(storefrontCheckoutPaymentAttempts)
+      .where(
+        and(
+          eq(storefrontCheckoutPaymentAttempts.tenantId, tenantId),
+          eq(storefrontCheckoutPaymentAttempts.id, attemptId),
+        ),
+      )
+      .limit(1),
+  );
+
+  if (!attempt) {
+    throw new CheckoutPaymentError("Payment attempt not found.", 404);
+  }
+
+  return attempt;
+}
+
+/**
+ * A customer retry for a quote whose Payments obligation is unresolved keeps
+ * the original attempt. Payments replays the create with next_action null, so
+ * QOS reconciles and shows the pending state instead of starting a payment.
+ * A hosted URL is offered again only if the first create response stored it.
+ */
+async function resumeServiceAttempt(
+  db: DbClient,
+  tenantId: string,
+  attemptId: string,
+  deps: PaymentsServiceDeps,
+): Promise<CheckoutPaymentAttemptResponse> {
+  await reconcileServiceAttempt(db, await loadAttemptById(db, tenantId, attemptId), deps);
+  const attempt = await loadAttemptById(db, tenantId, attemptId);
+
+  const stored = attempt.handoffSnapshot as { kind?: string; url?: unknown } | null;
+  const hostedUrl =
+    attempt.status === "provider_handoff" &&
+    stored?.kind === "hosted_checkout_url" &&
+    typeof stored.url === "string"
+      ? stored.url
+      : null;
+
+  return buildPaymentAttemptResponse({
+    paymentAttemptPublicId: attempt.publicId,
+    status: hostedUrl ? "provider_handoff" : "pending",
+    quote: attempt.quoteSnapshot as CheckoutQuoteResponse,
+    providerMode: "sandbox",
+    processingOwner: PAYMENTS_SERVICE_OWNER,
+    handoff: {
+      kind: "hosted_checkout_url",
+      url: hostedUrl ?? attempt.returnUrl,
+      sessionId: attempt.publicId,
+      isLabelledFixture: false,
+    },
+  });
 }
 
 async function persistPaymentOperation(

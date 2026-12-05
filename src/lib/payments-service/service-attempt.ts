@@ -239,15 +239,22 @@ async function recordCorrelation(
       return { kind: "unknown" as const, reason: "payment_id_mismatch" };
     }
 
+    // Only the first create response carries the hosted URL; a replay returns
+    // next_action null and must not erase a URL an earlier response stored.
+    const storedHandoff = locked.handoffSnapshot as { kind?: string } | null;
+    const handoffSnapshot = intent.redirectUrl
+      ? { kind: "hosted_checkout_url", url: intent.redirectUrl }
+      : storedHandoff?.kind === "hosted_checkout_url"
+        ? storedHandoff
+        : { kind: "awaiting_provider_status" };
+
     const now = new Date();
     await tx
       .update(storefrontCheckoutPaymentAttempts)
       .set({
         paymentsPaymentId: intent.id,
         paymentsCorrelatedAt: locked.paymentsCorrelatedAt ?? now,
-        handoffSnapshot: intent.redirectUrl
-          ? { kind: "hosted_checkout_url", url: intent.redirectUrl }
-          : { kind: "awaiting_redirect" },
+        handoffSnapshot,
         updatedAt: now,
       })
       .where(eq(storefrontCheckoutPaymentAttempts.id, locked.id));
@@ -394,7 +401,7 @@ export async function reconcileServiceAttempt(
   }
 
   if (!attempt.paymentsPaymentId) {
-    if (status !== "unknown") {
+    if (status !== "unknown" && status !== "pending") {
       return;
     }
 

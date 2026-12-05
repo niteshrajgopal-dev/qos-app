@@ -53,9 +53,11 @@ type CreateBehaviour =
   | "foreign_redirect";
 
 /**
- * In-memory stand-in for the Payments sandbox API that speaks the contract at
- * payments-platform 6f2616563e8556a70563c16fa4dcbc6efeed82fe over `fetch`.
- * Idempotency keys replay the stored resource, as the real service does.
+ * In-memory stand-in for the Payments sandbox API that speaks the contract on
+ * payments-platform cursor/payments-sandbox-api (740c558a6d5801250667f83c553afafd2f45e7b0)
+ * over `fetch`. Only the create response that opens the checkout carries
+ * `next_action`; a replay with the same idempotency key returns the same
+ * payment with `next_action: null`, and reads never carry it.
  */
 export function createFakePaymentsService(
   options: { onCreate?: (intent: FakeIntent) => Promise<void> | void } = {},
@@ -66,16 +68,20 @@ export function createFakePaymentsService(
   const createBehaviours: CreateBehaviour[] = [];
   let readBehaviour: "ok" | "server_error" = "ok";
 
-  function intentBody(intent: FakeIntent, currencyOverride?: string) {
+  function intentBody(
+    intent: FakeIntent,
+    options: { withNextAction?: boolean; currencyOverride?: string } = {},
+  ) {
     return {
       id: intent.id,
       merchant_id: intent.merchantId,
       amount_minor: intent.amountMinor,
-      currency: currencyOverride ?? intent.currency,
+      currency: options.currencyOverride ?? intent.currency,
       provider: "stripe",
       client_reference: intent.clientReference,
       status: intent.status,
-      next_action: intent.redirectUrl
+      next_action:
+        options.withNextAction && intent.redirectUrl
         ? {
             type: "redirect",
             url: intent.redirectUrl,
@@ -116,6 +122,7 @@ export function createFakePaymentsService(
       const key = headers["idempotency-key"];
       const payload = body as Record<string, string>;
       let intent = intents.get(key);
+      const opened = !intent;
       if (!intent) {
         intent = {
           id: randomUUID(),
@@ -124,7 +131,7 @@ export function createFakePaymentsService(
           amountMinor: payload.amount_minor,
           currency: payload.currency,
           clientReference: payload.client_reference,
-          status: "requires_action",
+          status: "pending",
           redirectUrl:
             behaviour === "foreign_redirect"
               ? "https://pay.example.test/session"
@@ -138,7 +145,13 @@ export function createFakePaymentsService(
         throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
       }
 
-      return json(201, intentBody(intent, behaviour === "usd_response" ? "USD" : undefined));
+      return json(
+        201,
+        intentBody(intent, {
+          withNextAction: opened,
+          currencyOverride: behaviour === "usd_response" ? "USD" : undefined,
+        }),
+      );
     }
 
     const lookup = /^\/v1\/payment-intents\/([^/]+)$/.exec(url.pathname);

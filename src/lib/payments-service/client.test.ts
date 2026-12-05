@@ -117,16 +117,18 @@ describe("Payments service client", () => {
     ).resolves.toMatchObject({ kind: "unknown", reason: "response_mismatch" });
   });
 
-  it("replays the same intent for the same idempotency key", async () => {
+  it("accepts a create replay that returns the same payment with next_action null", async () => {
     const fake = createFakePaymentsService();
     const { client } = clientFor(fake);
 
     const first = await client.createPaymentIntent(CREATE_INPUT);
     const second = await client.createPaymentIntent(CREATE_INPUT);
 
-    expect(first.kind === "ok" && second.kind === "ok" && first.value.id === second.value.id).toBe(
-      true,
-    );
+    if (first.kind !== "ok" || second.kind !== "ok") throw new Error("expected ok");
+    expect(second.value.id).toBe(first.value.id);
+    expect(first.value.redirectUrl).toMatch(/^https:\/\/checkout\.stripe\.com\//);
+    expect(second.value.redirectUrl).toBeNull();
+    expect(second.value.status).toBe("pending");
     expect(fake.intents.size).toBe(1);
   });
 

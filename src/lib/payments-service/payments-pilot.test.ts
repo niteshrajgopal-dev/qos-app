@@ -373,9 +373,10 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
   async function startServicePayment(store: SeededStore, fake: ReturnType<typeof createFakePaymentsService>) {
     process.env[store.key === "quotes" ? "PAYMENTS_PILOT_QUOTES_ENABLED" : "PAYMENTS_PILOT_AZUR_ENABLED"] = "true";
     const checkout = await startCheckout(store);
-    const response = await pay(checkout, `pay_${randomUUID()}`, paymentsClient(fake));
+    const operationId = `pay_${randomUUID()}`;
+    const response = await pay(checkout, operationId, paymentsClient(fake));
     const row = await loadAttempt(response.paymentAttemptPublicId);
-    return { checkout, response, row };
+    return { checkout, response, row, operationId };
   }
 
   it("keeps both stores on legacy QOS checkout while their pilot flags are off", async () => {
@@ -600,19 +601,15 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
     expect((await loadAttempt(response.paymentAttemptPublicId)).needsReconciliation).toBe(false);
   });
 
-  it("recovers a lost create response with the same idempotency key, blocking the quote meanwhile and never charging twice", async () => {
+  it("recovers a lost create response on a deep link by replaying the same idempotency key", async () => {
     const fake = createFakePaymentsService();
     fake.queueCreate("timeout_after_accept");
     const { checkout, response, row } = await startServicePayment(quotes, fake);
 
     expect(response.status).toBe("unknown");
+    expect(response.handoff.url).toBe(RETURN_URLS.quotes);
     expect(row.status).toBe("unknown");
     expect(row.paymentsPaymentId).toBeNull();
-    expect(fake.intents.size).toBe(1);
-
-    await expect(pay(checkout, "pay_second_attempt", paymentsClient(fake))).rejects.toMatchObject({
-      statusCode: 409,
-    });
 
     const outcome = await getAuthenticatedPaymentOutcome(
       db,
@@ -627,8 +624,97 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
     expect(creates).toHaveLength(2);
     expect(new Set(creates.map((request) => request.headers["idempotency-key"])).size).toBe(1);
     expect(fake.intents.size).toBe(1);
-    expect((await loadAttempt(response.paymentAttemptPublicId)).paymentsPaymentId).toBe(intent.id);
+    const recovered = await loadAttempt(response.paymentAttemptPublicId);
+    expect(recovered.paymentsPaymentId).toBe(intent.id);
+    expect(recovered.handoffSnapshot).toEqual({ kind: "awaiting_provider_status" });
     expect(outcome.status).toBe("provider_handoff");
+  });
+
+  // Nitesh Rajgopal's requirement: only the first successful create response
+  // carries the hosted URL; a retry after it is lost keeps the original attempt.
+  it("keeps the original attempt when a customer retries after a lost create response, creating neither a second payment nor a second order", async () => {
+    const fake = createFakePaymentsService();
+    fake.queueCreate("timeout_after_accept");
+    const { checkout, response, operationId } = await startServicePayment(quotes, fake);
+    expect(response.status).toBe("unknown");
+
+    const retry = await pay(checkout, "pay_customer_retry", paymentsClient(fake));
+    const retryAgain = await pay(checkout, "pay_customer_retry", paymentsClient(fake));
+    const sameOperation = await pay(checkout, operationId, paymentsClient(fake));
+
+    for (const resumed of [retry, retryAgain, sameOperation]) {
+      expect(resumed).toMatchObject({
+        paymentAttemptPublicId: response.paymentAttemptPublicId,
+        status: "pending",
+        processingOwner: "payments_service",
+        totalMinor: checkout.quote.totalMinor,
+        handoff: { url: RETURN_URLS.quotes, isLabelledFixture: false },
+      });
+    }
+
+    const [intent] = fake.intents.values();
+    expect(fake.intents.size).toBe(1);
+    const creates = fake.requests.filter((request) => request.path === "/v1/payment-intents");
+    expect(new Set(creates.map((request) => request.headers["idempotency-key"]))).toEqual(
+      new Set([`qos.ten_quotes_dev.${response.paymentAttemptPublicId}.create`]),
+    );
+    expect(new Set(creates.map((request) => (request.body as { client_reference: string }).client_reference)).size).toBe(1);
+
+    const attemptsForQuote = await db
+      .select()
+      .from(storefrontCheckoutPaymentAttempts)
+      .where(eq(storefrontCheckoutPaymentAttempts.businessPaymentKey, `qos:ten_quotes_dev:${response.paymentAttemptPublicId}`));
+    const allForQuote = await db
+      .select({ id: storefrontCheckoutPaymentAttempts.id, quoteId: storefrontCheckoutPaymentAttempts.quoteId })
+      .from(storefrontCheckoutPaymentAttempts)
+      .where(eq(storefrontCheckoutPaymentAttempts.quoteId, attemptsForQuote[0]!.quoteId));
+    expect(allForQuote).toHaveLength(1);
+    expect(attemptsForQuote[0]).toMatchObject({ paymentsPaymentId: intent.id, status: "provider_handoff" });
+
+    await deliverEvent("quotes", { paymentId: intent.id, status: "succeeded" });
+    const afterPayment = await pay(checkout, "pay_retry_after_success", paymentsClient(fake));
+    expect(afterPayment).toMatchObject({
+      paymentAttemptPublicId: response.paymentAttemptPublicId,
+      status: "pending",
+      handoff: { url: RETURN_URLS.quotes },
+    });
+    expect(fake.intents.size).toBe(1);
+    expect(
+      await db
+        .select({ id: storefrontCheckoutPaymentAttempts.id })
+        .from(storefrontCheckoutPaymentAttempts)
+        .where(eq(storefrontCheckoutPaymentAttempts.quoteId, attemptsForQuote[0]!.quoteId)),
+    ).toHaveLength(1);
+  });
+
+  it("offers the stored hosted checkout again on a retry when the first response arrived", async () => {
+    const fake = createFakePaymentsService();
+    const { checkout, response } = await startServicePayment(quotes, fake);
+
+    const retry = await pay(checkout, "pay_retry_with_url", paymentsClient(fake));
+
+    expect(retry.paymentAttemptPublicId).toBe(response.paymentAttemptPublicId);
+    expect(retry.status).toBe("provider_handoff");
+    expect(retry.handoff.url).toBe(response.handoff.url);
+    expect(fake.intents.size).toBe(1);
+    expect(fake.requests.filter((request) => request.path === "/v1/payment-intents")).toHaveLength(1);
+  });
+
+  it("refuses a pilot payment for a quote a legacy attempt already paid", async () => {
+    const fake = createFakePaymentsService();
+    const checkout = await startCheckout(quotes);
+    const legacy = await pay(checkout, "pay_legacy_first", paymentsClient(fake));
+    await db
+      .update(storefrontCheckoutPaymentAttempts)
+      .set({ providerMode: "sandbox", providerReference: "cs_test_paid_legacy", status: "succeeded" })
+      .where(eq(storefrontCheckoutPaymentAttempts.publicId, legacy.paymentAttemptPublicId));
+
+    process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "true";
+    await expect(pay(checkout, "pay_pilot_second", paymentsClient(fake))).rejects.toMatchObject({
+      statusCode: 409,
+      field: "quotePublicId",
+    });
+    expect(fake.requests).toHaveLength(0);
   });
 
   it("tells the customer no payment was taken when Payments is disabled or unauthorised, and releases the quote", async () => {
