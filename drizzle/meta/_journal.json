@@ -470,6 +470,13 @@
       "when": 1793900000000,
       "tag": "0066_stock_ledger",
       "breakpoints": true
+    },
+    {
+      "idx": 67,
+      "version": "7",
+      "when": 1794000000000,
+      "tag": "0067_payments_service_pilot",
+      "breakpoints": true
     }
   ]
 }

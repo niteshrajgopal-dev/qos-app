@@ -10,6 +10,7 @@ import {
   locations,
   storefrontCustomerBaskets,
   storefronts,
+  tenants,
 } from "@/db/schema";
 import type { BasketContextInput } from "@/lib/basket/customer-basket";
 import {
@@ -28,6 +29,21 @@ import {
   resolvePublishedProductWithAvailability,
 } from "@/lib/basket/menu-eligibility";
 import { createStripeCheckoutSession } from "@/lib/checkout/stripe-provider";
+import type { EnvSource } from "@/lib/env";
+import {
+  PaymentsServiceConfigError,
+  readPaymentsMerchantRuntime,
+  readPaymentsServiceApiConfig,
+  selectPilotMerchantForCheckout,
+} from "@/lib/payments-service/config";
+import {
+  buildLegacyBusinessPaymentKey,
+  buildServicePaymentKeys,
+  LEGACY_QOS_OWNER,
+  PAYMENTS_SERVICE_OWNER,
+  submitServiceAttempt,
+  type PaymentsServiceDeps,
+} from "@/lib/payments-service/service-attempt";
 import { withTenantContext } from "@/lib/tenant/context";
 
 const FORBIDDEN_CLIENT_FIELDS = [
@@ -137,6 +153,7 @@ function buildPaymentAttemptResponse(input: {
   quote: CheckoutQuoteResponse;
   providerMode: "sandbox" | "fixture";
   handoff: CheckoutPaymentAttemptResponse["handoff"];
+  processingOwner?: CheckoutPaymentAttemptResponse["processingOwner"];
 }): CheckoutPaymentAttemptResponse {
   return {
     contractVersion: 1,
@@ -149,6 +166,7 @@ function buildPaymentAttemptResponse(input: {
     isTest: true,
     provider: "stripe",
     providerMode: input.providerMode,
+    processingOwner: input.processingOwner ?? LEGACY_QOS_OWNER,
     handoff: input.handoff,
   };
 }
@@ -227,8 +245,10 @@ export async function createAuthenticatedPaymentAttempt(
   request: Request,
   contextInput: BasketContextInput,
   body: Record<string, unknown>,
+  deps: PaymentsServiceDeps & { env?: EnvSource } = {},
 ) {
   assertNoForbiddenClientFields(body);
+  const env = deps.env ?? process.env;
 
   if (typeof body.operationId !== "string" || !body.operationId.trim()) {
     throw new CheckoutPaymentError("operationId is required.", 400, "operationId");
@@ -316,7 +336,8 @@ export async function createAuthenticatedPaymentAttempt(
             eq(storefrontCheckoutQuotes.publicId, quotePublicId),
           ),
         )
-        .limit(1);
+        .limit(1)
+        .for("update");
 
       if (!quoteRow) {
         throw new CheckoutPaymentError("Checkout quote not found.", 404, "quotePublicId");
@@ -454,7 +475,83 @@ export async function createAuthenticatedPaymentAttempt(
         );
       }
 
+      const [tenant] = await tx
+        .select({ publicId: tenants.publicId })
+        .from(tenants)
+        .where(eq(tenants.id, accountContext.tenantId))
+        .limit(1);
+
+      const pilotMerchant = tenant
+        ? selectPilotMerchantForCheckout(
+            {
+              tenantPublicId: tenant.publicId,
+              storefrontPublicId: storefront.publicId,
+              locationPublicId: location.publicId,
+            },
+            env,
+          )
+        : null;
+
       const paymentAttemptPublicId = generatePaymentAttemptPublicId();
+
+      if (pilotMerchant && tenant) {
+        if (quote.currency !== "AED") {
+          throw new CheckoutPaymentError(
+            "Payments pilot checkout requires an AED quote.",
+            409,
+            "quotePublicId",
+          );
+        }
+
+        let merchantRuntime;
+        try {
+          readPaymentsServiceApiConfig(env);
+          merchantRuntime = readPaymentsMerchantRuntime(pilotMerchant.key, env);
+        } catch (error) {
+          if (error instanceof PaymentsServiceConfigError) {
+            throw new CheckoutPaymentError(
+              "Payments are temporarily unavailable for this storefront.",
+              503,
+            );
+          }
+          throw error;
+        }
+
+        const keys = buildServicePaymentKeys(tenant.publicId, paymentAttemptPublicId);
+        const [serviceAttempt] = await tx
+          .insert(storefrontCheckoutPaymentAttempts)
+          .values({
+            tenantId: accountContext.tenantId,
+            customerUserId: accountContext.customerUserId,
+            quoteId: quoteRow.id,
+            basketId: basket.id,
+            publicId: paymentAttemptPublicId,
+            status: "pending",
+            provider: "stripe",
+            providerMode: "sandbox",
+            amountMinor: quote.totalMinor,
+            currency: quote.currency,
+            quoteSnapshot: quote,
+            providerIdempotencyKey: keys.idempotencyKey,
+            returnUrl: merchantRuntime.returnUrl,
+            cancelUrl: merchantRuntime.cancelUrl,
+            processingOwner: PAYMENTS_SERVICE_OWNER,
+            businessPaymentKey: keys.businessPaymentKey,
+            paymentsMerchantKey: pilotMerchant.key,
+            paymentsMerchantReference: merchantRuntime.merchantReference,
+            paymentsIdempotencyKey: keys.idempotencyKey,
+          })
+          .returning();
+
+        return {
+          owner: PAYMENTS_SERVICE_OWNER,
+          attemptId: serviceAttempt.id,
+          paymentAttemptPublicId: serviceAttempt.publicId,
+          quote,
+          serviceAttempt,
+        };
+      }
+
       const providerIdempotencyKey = `${accountContext.tenantId}:${operationId}`;
 
       const [attemptRow] = await tx
@@ -474,6 +571,8 @@ export async function createAuthenticatedPaymentAttempt(
           providerIdempotencyKey,
           returnUrl,
           cancelUrl,
+          processingOwner: LEGACY_QOS_OWNER,
+          businessPaymentKey: buildLegacyBusinessPaymentKey(paymentAttemptPublicId),
         })
         .returning({
           id: storefrontCheckoutPaymentAttempts.id,
@@ -481,6 +580,7 @@ export async function createAuthenticatedPaymentAttempt(
         });
 
       return {
+        owner: LEGACY_QOS_OWNER,
         attemptId: attemptRow.id,
         paymentAttemptPublicId: attemptRow.publicId,
         quote,
@@ -488,6 +588,50 @@ export async function createAuthenticatedPaymentAttempt(
       };
     },
   );
+
+  if (pendingAttempt.owner === PAYMENTS_SERVICE_OWNER) {
+    const submission = await submitServiceAttempt(db, pendingAttempt.serviceAttempt, deps);
+
+    if (submission.kind === "rejected") {
+      throw new CheckoutPaymentError(
+        "Payments are temporarily unavailable for this storefront. No payment was taken.",
+        503,
+      );
+    }
+
+    const serviceAttempt = pendingAttempt.serviceAttempt;
+    const redirectUrl = submission.kind === "handoff" ? submission.redirectUrl : null;
+    const responseStatus: CheckoutPaymentAttemptResponse["status"] =
+      submission.kind === "handoff" && redirectUrl && submission.status === "provider_handoff"
+        ? "provider_handoff"
+        : submission.kind === "handoff" && submission.status === "provider_handoff"
+          ? "pending"
+          : "unknown";
+
+    const response = buildPaymentAttemptResponse({
+      paymentAttemptPublicId: serviceAttempt.publicId,
+      status: responseStatus,
+      quote: pendingAttempt.quote,
+      providerMode: "sandbox",
+      processingOwner: PAYMENTS_SERVICE_OWNER,
+      handoff: {
+        kind: "hosted_checkout_url",
+        url: responseStatus === "provider_handoff" && redirectUrl ? redirectUrl : serviceAttempt.returnUrl,
+        sessionId: serviceAttempt.publicId,
+        isLabelledFixture: false,
+      },
+    });
+
+    return persistPaymentOperation(
+      db,
+      accountContext.tenantId,
+      accountContext.customerUserId,
+      operationId,
+      requestHash,
+      pendingAttempt.attemptId,
+      response,
+    );
+  }
 
   let providerResult;
   try {
