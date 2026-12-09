@@ -107,6 +107,8 @@ After migration 0067:
 
 ## Storefront follow-ups (quotes and azur repositories)
 
+These steps use checkout contract version 1. Version 2, the public payment settings endpoint and the polling rules are described in `storefront-checkout-contract-v1.md`; moving to them is optional.
+
 - **Before redirecting:**
   - Store `paymentAttemptPublicId` from the create response, for example in session storage keyed by storefront.
   - Follow `handoff.url` only when `status` is `provider_handoff`. For `pending` or `unknown`, go to the return page.
