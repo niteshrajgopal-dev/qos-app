@@ -11,7 +11,13 @@ import {
 import { buildStoreFixture, FIXTURE_STORES } from "@/lib/payments-settings/fixture-builder";
 
 const context = { storefrontPublicId: "stf_azur_08f83237", locationPublicId: "loc_al-warqaa_a8e66638" };
-const quotesFixture = buildStoreFixture(FIXTURE_STORES[0]);
+const quotesV1 = (() => {
+  const { v1 } = buildStoreFixture(FIXTURE_STORES[0]).checkout;
+  if (!v1) {
+    throw new Error("Quotes must keep checking out.");
+  }
+  return v1;
+})();
 
 const makeError = (message: string, status: number) =>
   new CheckoutPaymentContractError(message, status, "contractVersion");
@@ -29,7 +35,7 @@ describe("storefront checkout contract version 2 (QOS-243)", () => {
   });
 
   it("redirects only from the create response that opened the hosted page", () => {
-    const create = quotesFixture.checkout.v1.create.paymentAttempt;
+    const create = quotesV1.create.paymentAttempt;
     expect(toStorefrontCheckoutAttemptFromCreate(create, context).nextAction).toEqual({
       type: "redirect",
       url: create.handoff.url,
@@ -54,7 +60,7 @@ describe("storefront checkout contract version 2 (QOS-243)", () => {
     ["expired", "show_result"],
   ])("tells the storefront to %s -> %s on a status read", (status, type) => {
     const outcome = {
-      ...quotesFixture.checkout.v1.status.outcome,
+      ...quotesV1.status.outcome,
       status,
       providerReference: "cs_test_internal",
       diagnostics: { lastProviderEventId: "evt_internal" },
@@ -67,7 +73,7 @@ describe("storefront checkout contract version 2 (QOS-243)", () => {
 
   it("links the status and return reads to the same storefront and branch", () => {
     const outcome = {
-      ...quotesFixture.checkout.v1.status.outcome,
+      ...quotesV1.status.outcome,
       paymentAttemptPublicId: "pa_with/odd chars",
     };
     const { links } = toStorefrontCheckoutAttemptFromOutcome(outcome, context);

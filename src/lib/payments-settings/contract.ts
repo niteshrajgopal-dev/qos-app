@@ -1,6 +1,7 @@
 import { z } from "zod";
 
 import { buildOutcomeMessaging } from "@/lib/checkout/checkout-payment-outcome";
+import { UNREGISTERED_STOREFRONT_CHECKOUT_MESSAGE } from "@/lib/checkout/storefront-registration";
 import type { CheckoutPaymentOutcomeStatus } from "@/lib/checkout/checkout-payment-outcome-contract";
 import type { PaymentsMerchantKey } from "@/lib/payments-service/config";
 import {
@@ -83,6 +84,8 @@ export type OperatorPaymentSettings = {
   configurationComplete: boolean;
   /** Names of missing or invalid settings, never their values. */
   missingConfiguration: string[];
+  /** New checkouts are refused: the storefront is unregistered and a configured redirect points at another store. */
+  newCheckoutsBlocked: boolean;
 };
 
 export type TenantPaymentSettings = {
@@ -151,6 +154,7 @@ export const CHECKOUT_COPY_KEYS = [
   "action.continueToPayment",
   "action.retry",
   "error.paymentsUnavailable",
+  "error.storefrontNotRegistered",
 ] as const;
 
 export type CheckoutCopyKey = (typeof CHECKOUT_COPY_KEYS)[number];
@@ -215,6 +219,13 @@ export function defaultCheckoutCopy(): Record<CheckoutCopyKey, CheckoutCopyEntry
   };
   copy["error.paymentsUnavailable"] = {
     en: "Payments are temporarily unavailable for this storefront. No payment was taken.",
+    ar: null,
+    announce: "assertive",
+    maxLength: BODY_MAX,
+    tenantEditable: false,
+  };
+  copy["error.storefrontNotRegistered"] = {
+    en: UNREGISTERED_STOREFRONT_CHECKOUT_MESSAGE,
     ar: null,
     announce: "assertive",
     maxLength: BODY_MAX,
@@ -583,7 +594,9 @@ export function toPublicStorefrontPaymentSettings(
       return {
         locationPublicId,
         processingOwner,
-        checkoutAvailable: processingOwner === "legacy_qos" || operator.configurationComplete,
+        checkoutAvailable:
+          !operator.newCheckoutsBlocked &&
+          (processingOwner === "legacy_qos" || operator.configurationComplete),
       };
     }),
     hostedCheckout: {

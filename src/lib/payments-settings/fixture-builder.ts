@@ -6,6 +6,7 @@ import {
   toStorefrontCheckoutAttemptFromCreate,
   toStorefrontCheckoutAttemptFromOutcome,
 } from "@/lib/checkout/storefront-checkout-contract";
+import { UNREGISTERED_STOREFRONT_CHECKOUT_MESSAGE } from "@/lib/checkout/storefront-registration";
 import type { EnvSource } from "@/lib/env";
 import {
   DEFAULT_CONFIG_VERSION,
@@ -21,8 +22,12 @@ import { resolveOperatorPaymentBinding } from "@/lib/payments-settings/operator-
  * Builds the machine-readable examples in fixtures/storefront-payments/v1.
  * Merchant UUIDs, merchant references and Payments API values are
  * placeholders: the real values live only in the API container's settings.
+ * The server-wide legacy redirect points at the Quotes storefront, as on the
+ * deployed API.
  */
 export const FIXTURE_SHARED_ENV: EnvSource = {
+  STRIPE_CHECKOUT_SUCCESS_URL: "https://quotes.dev.qosapp.com/checkout/success?session_id={CHECKOUT_SESSION_ID}",
+  STRIPE_CHECKOUT_CANCEL_URL: "https://quotes.dev.qosapp.com/checkout/cancelled",
   PAYMENTS_SERVICE_MODE: "sandbox",
   PAYMENTS_SERVICE_BASE_URL: "https://payments.example.test",
   PAYMENTS_SERVICE_TOKEN_SCOPE: "api://payments.example.test/.default",
@@ -77,7 +82,7 @@ export const FIXTURE_STORES: FixtureStore[] = [
   {
     key: "unregistered",
     description:
-      "An independent storefront with no Payments registration. New attempts stay on the legacy QOS path and no Payments merchant can be selected.",
+      "An independent storefront with no Payments registration and no approved return or cancel URLs of its own. New checkouts are refused on every path, because the server-wide redirect would send its customers to another store.",
     tenantPublicId: "ten_example_unregistered",
     storefrontPublicId: "stf_example_unregistered",
     boundLocationPublicIds: ["loc_example_main"],
@@ -217,31 +222,45 @@ export function buildStoreFixture(store: FixtureStore) {
       withPaymentsService: toPublicStorefrontPaymentSettings(pilotOn, context),
       rolledBackToLegacy: toPublicStorefrontPaymentSettings(pilotOff, context),
     },
-    checkout: {
-      createRequest: {
-        method: "POST",
-        path: `/api/public/checkout/payment-attempts?contractVersion={1|2}&storefrontPublicId=${store.storefrontPublicId}&locationPublicId=${checkoutLocation}`,
-        body: {
-          operationId: "op_example",
-          quotePublicId: "qt_example",
-          expectedQuoteVersion: 1,
-          returnPath: "/checkout/success",
-          cancelPath: "/checkout/cancelled",
+    checkout: pilotOn.operator.newCheckoutsBlocked
+      ? {
+          createRequest: createRequest(store, checkoutLocation),
+          blocked: {
+            httpStatus: 403,
+            body: { error: UNREGISTERED_STOREFRONT_CHECKOUT_MESSAGE, field: "storefrontPublicId" },
+            copyKey: "error.storefrontNotRegistered",
+            appliesTo: ["contractVersion 1", "contractVersion 2", "legacy_qos", "payments_service"],
+          },
+        }
+      : {
+          createRequest: createRequest(store, checkoutLocation),
+          v1: {
+            create: { paymentAttempt: exampleCreateResponse(owner) },
+            status: { outcome: exampleOutcome(owner, "pending") },
+          },
+          v2: {
+            create: { checkout: toStorefrontCheckoutAttemptFromCreate(exampleCreateResponse(owner), linkContext) },
+            statusPending: {
+              checkout: toStorefrontCheckoutAttemptFromOutcome(exampleOutcome(owner, "pending"), linkContext),
+            },
+            statusSucceeded: {
+              checkout: toStorefrontCheckoutAttemptFromOutcome(exampleOutcome(owner, "succeeded"), linkContext),
+            },
+          },
         },
-      },
-      v1: {
-        create: { paymentAttempt: exampleCreateResponse(owner) },
-        status: { outcome: exampleOutcome(owner, "pending") },
-      },
-      v2: {
-        create: { checkout: toStorefrontCheckoutAttemptFromCreate(exampleCreateResponse(owner), linkContext) },
-        statusPending: {
-          checkout: toStorefrontCheckoutAttemptFromOutcome(exampleOutcome(owner, "pending"), linkContext),
-        },
-        statusSucceeded: {
-          checkout: toStorefrontCheckoutAttemptFromOutcome(exampleOutcome(owner, "succeeded"), linkContext),
-        },
-      },
+  };
+}
+
+function createRequest(store: FixtureStore, checkoutLocation: string) {
+  return {
+    method: "POST",
+    path: `/api/public/checkout/payment-attempts?contractVersion={1|2}&storefrontPublicId=${store.storefrontPublicId}&locationPublicId=${checkoutLocation}`,
+    body: {
+      operationId: "op_example",
+      quotePublicId: "qt_example",
+      expectedQuoteVersion: 1,
+      returnPath: "/checkout/success",
+      cancelPath: "/checkout/cancelled",
     },
   };
 }
@@ -289,6 +308,15 @@ export function buildPollingSemanticsFixture() {
           httpStatus: 200,
           note: "Each read asks Payments for the status while the event is pending; a failed or slow read leaves the status unchanged.",
           nextAction: "poll",
+        },
+      },
+      {
+        case: "create_rejected_storefront_not_registered",
+        inbox: null,
+        customerRead: {
+          httpStatus: 403,
+          copyKey: "error.storefrontNotRegistered",
+          nextAction: "none; do not retry until the storefront is registered",
         },
       },
       {

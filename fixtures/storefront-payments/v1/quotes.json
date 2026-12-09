@@ -5,6 +5,8 @@
   "description": "Quotes Coffee, HBZ. Registered with Payments; every branch bound to the storefront is authorized.",
   "settingsInputs": {
     "env": {
+      "STRIPE_CHECKOUT_SUCCESS_URL": "https://quotes.dev.qosapp.com/checkout/success?session_id={CHECKOUT_SESSION_ID}",
+      "STRIPE_CHECKOUT_CANCEL_URL": "https://quotes.dev.qosapp.com/checkout/cancelled",
       "PAYMENTS_SERVICE_MODE": "sandbox",
       "PAYMENTS_SERVICE_BASE_URL": "https://payments.example.test",
       "PAYMENTS_SERVICE_TOKEN_SCOPE": "api://payments.example.test/.default",
@@ -60,7 +62,8 @@
             }
           },
           "configurationComplete": true,
-          "missingConfiguration": []
+          "missingConfiguration": [],
+          "newCheckoutsBlocked": false
         },
         "tenant": {
           "schemaVersion": 1,
@@ -249,12 +252,18 @@
             "en": "Payments are temporarily unavailable for this storefront. No payment was taken.",
             "ar": null,
             "announce": "assertive"
+          },
+          "error.storefrontNotRegistered": {
+            "en": "Checkout is not available for this storefront yet. No payment was taken.",
+            "ar": null,
+            "announce": "assertive"
           }
         },
         "arabicPendingApproval": [
           "action.continueToPayment",
           "action.retry",
-          "error.paymentsUnavailable"
+          "error.paymentsUnavailable",
+          "error.storefrontNotRegistered"
         ]
       },
       "branding": {
@@ -422,12 +431,18 @@
             "en": "Payments are temporarily unavailable for this storefront. No payment was taken.",
             "ar": null,
             "announce": "assertive"
+          },
+          "error.storefrontNotRegistered": {
+            "en": "Checkout is not available for this storefront yet. No payment was taken.",
+            "ar": null,
+            "announce": "assertive"
           }
         },
         "arabicPendingApproval": [
           "action.continueToPayment",
           "action.retry",
-          "error.paymentsUnavailable"
+          "error.paymentsUnavailable",
+          "error.storefrontNotRegistered"
         ]
       },
       "branding": {

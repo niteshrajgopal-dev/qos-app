@@ -1,6 +1,11 @@
+import {
+  CheckoutPaymentConfigError,
+  readCheckoutPaymentConfig,
+} from "@/lib/checkout/payment-config";
+import { isUnregisteredStorefrontCheckoutBlocked } from "@/lib/checkout/storefront-registration";
 import type { EnvSource } from "@/lib/env";
 import {
-  findMerchantMappingByTenant,
+  findRegisteredStorefrontMapping,
   isPaymentsPilotEnabled,
   PaymentsServiceConfigError,
   readAllowedRedirectHosts,
@@ -46,6 +51,18 @@ function read(source: EnvSource, name: string) {
   return source[name]?.trim() || undefined;
 }
 
+function redirectSettings(source: EnvSource) {
+  try {
+    return readCheckoutPaymentConfig(source);
+  } catch (error) {
+    if (!(error instanceof CheckoutPaymentConfigError)) {
+      throw error;
+    }
+    // Checkout itself refuses to start with invalid redirect settings.
+    return { usesServerChosenCheckoutUrls: true, usesConfiguredReturnBaseUrl: true };
+  }
+}
+
 /**
  * The operator section is read from the server-side store mapping and the API
  * container's settings, so routing to a Payments merchant can only be changed
@@ -57,9 +74,9 @@ export function resolveOperatorPaymentBinding(
   input: { tenantPublicId: string; storefrontPublicId: string },
   source: EnvSource = process.env,
 ): { scope: PaymentSettingsScope; operator: OperatorPaymentSettings } {
-  const mapping = findMerchantMappingByTenant(input.tenantPublicId);
+  const mapping = findRegisteredStorefrontMapping(input);
 
-  if (!mapping || mapping.storefrontPublicId !== input.storefrontPublicId) {
+  if (!mapping) {
     return {
       scope: {
         tenantPublicId: input.tenantPublicId,
@@ -83,6 +100,7 @@ export function resolveOperatorPaymentBinding(
         capabilities: cloneCapabilities(UNREGISTERED_CAPABILITIES),
         configurationComplete: false,
         missingConfiguration: [],
+        newCheckoutsBlocked: isUnregisteredStorefrontCheckoutBlocked(input, redirectSettings(source)),
       },
     };
   }
@@ -148,6 +166,7 @@ export function resolveOperatorPaymentBinding(
       capabilities: cloneCapabilities(REGISTERED_SANDBOX_CAPABILITIES),
       configurationComplete: missing.length === 0,
       missingConfiguration: missing,
+      newCheckoutsBlocked: false,
     },
   };
 }

@@ -258,6 +258,20 @@ export function findMerchantMappingByTenant(
  * store's pilot flag is on and the tenant, storefront and branch all match the
  * server-side mapping.
  */
+/**
+ * A storefront is registered only when both its tenant and its storefront
+ * match a mapping entry; a storefront ID reused by another tenant is not.
+ * Registered storefronts are the ones with approved return and cancel URLs of
+ * their own.
+ */
+export function findRegisteredStorefrontMapping(input: {
+  tenantPublicId: string;
+  storefrontPublicId: string;
+}): PaymentsMerchantMapping | null {
+  const mapping = findMerchantMappingByTenant(input.tenantPublicId);
+  return mapping && mapping.storefrontPublicId === input.storefrontPublicId ? mapping : null;
+}
+
 export function selectPilotMerchantForCheckout(
   input: {
     tenantPublicId: string;
@@ -266,12 +280,8 @@ export function selectPilotMerchantForCheckout(
   },
   source: EnvSource = process.env,
 ): PaymentsMerchantMapping | null {
-  const mapping = findMerchantMappingByTenant(input.tenantPublicId);
+  const mapping = findRegisteredStorefrontMapping(input);
   if (!mapping || !isPaymentsPilotEnabled(mapping.key, source)) {
-    return null;
-  }
-
-  if (mapping.storefrontPublicId !== input.storefrontPublicId) {
     return null;
   }
 

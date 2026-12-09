@@ -29,6 +29,10 @@ import {
   resolvePublishedProductWithAvailability,
 } from "@/lib/basket/menu-eligibility";
 import { createStripeCheckoutSession } from "@/lib/checkout/stripe-provider";
+import {
+  isUnregisteredStorefrontCheckoutBlocked,
+  UNREGISTERED_STOREFRONT_CHECKOUT_MESSAGE,
+} from "@/lib/checkout/storefront-registration";
 import type { EnvSource } from "@/lib/env";
 import {
   PaymentsServiceConfigError,
@@ -441,6 +445,25 @@ export async function createAuthenticatedPaymentAttempt(
         );
       }
 
+      const [tenant] = await tx
+        .select({ publicId: tenants.publicId })
+        .from(tenants)
+        .where(eq(tenants.id, accountContext.tenantId))
+        .limit(1);
+
+      if (
+        isUnregisteredStorefrontCheckoutBlocked(
+          { tenantPublicId: tenant?.publicId, storefrontPublicId: storefront.publicId },
+          paymentConfig,
+        )
+      ) {
+        throw new CheckoutPaymentError(
+          UNREGISTERED_STOREFRONT_CHECKOUT_MESSAGE,
+          403,
+          "storefrontPublicId",
+        );
+      }
+
       const quote = quoteRow.snapshot as CheckoutQuoteResponse;
 
       if (quote.totalMinor <= 0) {
@@ -498,12 +521,6 @@ export async function createAuthenticatedPaymentAttempt(
           "quotePublicId",
         );
       }
-
-      const [tenant] = await tx
-        .select({ publicId: tenants.publicId })
-        .from(tenants)
-        .where(eq(tenants.id, accountContext.tenantId))
-        .limit(1);
 
       const pilotMerchant = tenant
         ? selectPilotMerchantForCheckout(

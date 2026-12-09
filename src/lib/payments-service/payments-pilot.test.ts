@@ -145,10 +145,28 @@ const STORES = {
     storefrontPublicId: "stf_azur_08f83237",
     hostname: "azur-pilot.dev.qosapp.com",
   },
+  independent: {
+    fixture: {
+      ...quotesTenantFixture(),
+      tenant: { ...quotesTenantFixture().tenant, publicId: "ten_independent_example", name: "Independent Bakery" },
+      organization: { publicId: "org_independent_example", name: "Independent Organization" },
+      brand: { publicId: "brd_independent_example", name: "Independent" },
+      location: {
+        publicId: "loc_independent_main",
+        name: "Main",
+        slug: "independent-main",
+        timezone: "Asia/Dubai",
+      },
+    },
+    storefrontPublicId: "stf_independent_example",
+    hostname: "independent-pilot.dev.qosapp.com",
+  },
 } as const;
 
+type StoreKey = keyof typeof STORES;
+
 type SeededStore = {
-  key: PaymentsMerchantKey;
+  key: StoreKey;
   tenantId: string;
   storefrontPublicId: string;
   locationPublicId: string;
@@ -167,6 +185,7 @@ let sqlClient: Awaited<ReturnType<typeof resetAndMigrate>>["sql"];
 integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
   let quotes: SeededStore;
   let azur: SeededStore;
+  let independent: SeededStore;
   let customerCounter = 0;
 
   beforeAll(async () => {
@@ -182,6 +201,7 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
 
     quotes = await seedStore("quotes");
     azur = await seedStore("azur");
+    independent = await seedStore("independent");
   }, 180_000);
 
   afterAll(async () => {
@@ -201,7 +221,7 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
     }
   });
 
-  async function seedStore(key: PaymentsMerchantKey): Promise<SeededStore> {
+  async function seedStore(key: StoreKey): Promise<SeededStore> {
     const store = STORES[key];
     const hierarchy = await createTenantHierarchy(db, store.fixture);
     const adminSubject = `admin.${key}@test`;
@@ -2010,6 +2030,119 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
       expect(unsupportedStatus).toMatchObject({
         status: 406,
         body: { error: "Unsupported checkout payment outcome contract version 3." },
+      });
+    });
+
+    describe("storefronts without approved return URLs of their own", () => {
+      const SHARED_REDIRECT_ENV = {
+        STRIPE_CHECKOUT_SUCCESS_URL: "https://quotes.dev.qosapp.com/checkout/success?session_id={CHECKOUT_SESSION_ID}",
+        STRIPE_CHECKOUT_CANCEL_URL: "https://quotes.dev.qosapp.com/checkout/cancelled",
+      };
+      const BLOCKED = {
+        status: 403,
+        body: {
+          error: "Checkout is not available for this storefront yet. No payment was taken.",
+          field: "storefrontPublicId",
+        },
+      };
+
+      afterEach(() => {
+        for (const name of [...Object.keys(SHARED_REDIRECT_ENV), "CHECKOUT_PAYMENT_RETURN_BASE_URL"]) {
+          delete process.env[name];
+        }
+      });
+
+      function independentAttempts() {
+        return db
+          .select({ id: storefrontCheckoutPaymentAttempts.id })
+          .from(storefrontCheckoutPaymentAttempts)
+          .where(eq(storefrontCheckoutPaymentAttempts.tenantId, independent.tenantId));
+      }
+
+      it("blocks an unregistered storefront on contract versions 1 and 2, on the legacy path and with every pilot flag on", async () => {
+        const fake = newFake();
+        Object.assign(process.env, SHARED_REDIRECT_ENV);
+
+        for (const flags of [[], PILOT_FLAGS]) {
+          for (const flag of flags) {
+            process.env[flag] = "true";
+          }
+          const checkout = await startCheckout(independent);
+          for (const version of [1, 2]) {
+            expect(await createViaRoute(checkout, version)).toEqual(BLOCKED);
+          }
+          await expect(pay(checkout, `pay_blocked_${randomUUID()}`, paymentsClient(fake))).rejects.toMatchObject({
+            statusCode: 403,
+            field: "storefrontPublicId",
+          });
+        }
+
+        expect(await independentAttempts()).toEqual([]);
+        expect(fake.requests).toHaveLength(0);
+      });
+
+      it("blocks an unregistered storefront when only the return base points at a storefront, and not when redirects come back to QOS", async () => {
+        newFake();
+        process.env.CHECKOUT_PAYMENT_RETURN_BASE_URL = "https://quotes.dev.qosapp.com";
+        expect(await createViaRoute(await startCheckout(independent), 2)).toEqual(BLOCKED);
+        expect(await independentAttempts()).toEqual([]);
+
+        delete process.env.CHECKOUT_PAYMENT_RETURN_BASE_URL;
+        const local = await createViaRoute(await startCheckout(independent), 1);
+        expect(local.status).toBe(200);
+        const row = await loadAttempt(String(local.body.paymentAttempt.paymentAttemptPublicId));
+        expect(row.processingOwner).toBe("legacy_qos");
+        expect(new URL(String(row.returnUrl)).origin).toBe("http://localhost:3000");
+      });
+
+      it.each(["quotes", "azur"] as const)(
+        "keeps %s on today's legacy checkout and redirect while its pilot flag is off",
+        async (key) => {
+          const fake = newFake();
+          Object.assign(process.env, SHARED_REDIRECT_ENV);
+          const store = key === "quotes" ? quotes : azur;
+
+          for (const version of [1, 2]) {
+            const created = await createViaRoute(await startCheckout(store), version);
+            expect(created.status).toBe(200);
+            const attempt = version === 1 ? created.body.paymentAttempt : created.body.checkout;
+            expect(attempt.processingOwner).toBe("legacy_qos");
+            expect(await loadAttempt(String(attempt.paymentAttemptPublicId))).toMatchObject({
+              processingOwner: "legacy_qos",
+              returnUrl: SHARED_REDIRECT_ENV.STRIPE_CHECKOUT_SUCCESS_URL,
+              cancelUrl: SHARED_REDIRECT_ENV.STRIPE_CHECKOUT_CANCEL_URL,
+            });
+          }
+          expect(fake.requests).toHaveLength(0);
+        },
+      );
+
+      it.each([
+        ["quotes", "PAYMENTS_PILOT_QUOTES_ENABLED", "https://quotes.dev.qosapp.com"],
+        ["azur", "PAYMENTS_PILOT_AZUR_ENABLED", "https://azur-storefront.test"],
+      ] as const)("checks %s out through Payments and back to its own storefront", async (key, flag, origin) => {
+        const fake = newFake();
+        Object.assign(process.env, SHARED_REDIRECT_ENV);
+        process.env[flag] = "true";
+        const store = key === "quotes" ? quotes : azur;
+        expect(store.locationPublicId).toBe(key === "azur" ? "loc_al-warqaa_a8e66638" : "loc_quotes_hbz");
+
+        const created = await createViaRoute(await startCheckout(store), 2);
+        expect(created.status).toBe(200);
+        expect(created.body.checkout).toMatchObject({
+          processingOwner: "payments_service",
+          nextAction: { type: "redirect" },
+        });
+        const row = await loadAttempt(String(created.body.checkout.paymentAttemptPublicId));
+        expect(row).toMatchObject({
+          processingOwner: "payments_service",
+          paymentsMerchantKey: key,
+          returnUrl: RETURN_URLS[key],
+          cancelUrl: PILOT_ENV[key === "quotes" ? "PAYMENTS_QUOTES_CANCEL_URL" : "PAYMENTS_AZUR_CANCEL_URL"],
+        });
+        expect(new URL(String(row.returnUrl)).origin).toBe(origin);
+        expect(new URL(String(row.cancelUrl)).origin).toBe(origin);
+        expect(fake.requests).toHaveLength(1);
       });
     });
   });

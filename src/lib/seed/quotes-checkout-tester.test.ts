@@ -13,6 +13,7 @@ import {
   staffLocationScopes,
   staffMemberships,
   storefrontCheckoutPaymentAttempts,
+  storefronts,
 } from "@/db/schema";
 import {
   hasIntegrationDatabase,
@@ -40,6 +41,7 @@ import { getCustomerAuth } from "@/lib/customer/auth-server";
 import {
   ensureQuotesCheckoutTester,
   QUOTES_CHECKOUT_TESTER,
+  QUOTES_DEV_STOREFRONT_PUBLIC_ID,
 } from "@/lib/seed/quotes-checkout-tester";
 import { defaultStorefrontDraftConfig } from "@/lib/storefront/default-theme";
 import {
@@ -259,7 +261,7 @@ integrationDescribe("Quotes DEV checkout tester", () => {
       { locationIds: [quotes.locationA.id] },
     );
 
-    const storefront = await createStorefront(db, quotes.tenant.id, {
+    const created = await createStorefront(db, quotes.tenant.id, {
       brandPublicId: quotes.brand.publicId,
       internalName: "Quotes Checkout Tester",
       slug: "quotes-checkout-tester",
@@ -268,6 +270,12 @@ integrationDescribe("Quotes DEV checkout tester", () => {
       draftConfig: defaultStorefrontDraftConfig("hospitality"),
       locationPublicIds: [quotes.locationA.publicId],
     });
+    // The real Quotes DEV storefront ID: only registered storefronts may return to quotes.dev.qosapp.com.
+    await db
+      .update(storefronts)
+      .set({ publicId: QUOTES_DEV_STOREFRONT_PUBLIC_ID })
+      .where(eq(storefronts.publicId, created.publicId));
+    const storefront = { ...created, publicId: QUOTES_DEV_STOREFRONT_PUBLIC_ID };
 
     await registerStorefrontDomain(db, quotes.tenant.id, storefront.publicId, {
       hostname: "quotes.dev.qosapp.com",

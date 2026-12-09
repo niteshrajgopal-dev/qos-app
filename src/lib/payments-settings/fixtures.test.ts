@@ -46,10 +46,10 @@ describe("storefront payment fixtures (QOS-243)", () => {
     (key) => {
       const fixture = readFixture(`${key}.json`) as {
         public: Record<string, unknown>;
-        checkout: { v2: Record<string, unknown> };
+        checkout: Record<string, unknown>;
       };
       expect(findPublicPaymentSettingsLeaks(fixture.public)).toEqual([]);
-      expect(JSON.stringify(fixture.checkout.v2)).not.toMatch(
+      expect(JSON.stringify(fixture.checkout)).not.toMatch(
         /merchant|providerReference|diagnostics|idempotency|businessPaymentKey|kv-|whsec_|sk_test_/i,
       );
     },
@@ -83,22 +83,50 @@ describe("storefront payment fixtures (QOS-243)", () => {
     ]);
   });
 
-  it("shows the unregistered store on the legacy path with no hosted return URLs", () => {
+  it("blocks checkout for the unregistered store, which has no return URLs of its own", () => {
     const fixture = readFixture("unregistered.json") as {
-      public: { withPaymentsService: Record<string, unknown> };
+      public: Record<string, Record<string, unknown>>;
       tenantAdmin: { read: { current: { operator: Record<string, unknown> } } };
+      checkout: Record<string, unknown>;
     };
-    expect(fixture.public.withPaymentsService).toMatchObject({
-      registration: "unregistered",
-      locations: [{ locationPublicId: "loc_example_main", processingOwner: "legacy_qos", checkoutAvailable: true }],
-      hostedCheckout: { returnUrl: null, cancelUrl: null },
-    });
+    for (const view of [fixture.public.withPaymentsService, fixture.public.rolledBackToLegacy]) {
+      expect(view).toMatchObject({
+        registration: "unregistered",
+        locations: [{ locationPublicId: "loc_example_main", processingOwner: "legacy_qos", checkoutAvailable: false }],
+        hostedCheckout: { returnUrl: null, cancelUrl: null },
+      });
+    }
     expect(fixture.tenantAdmin.read.current.operator).toMatchObject({
       registration: "unregistered",
       merchantId: null,
       merchantReference: null,
       processingOwner: "legacy_qos",
+      newCheckoutsBlocked: true,
     });
+    expect(Object.keys(fixture.checkout).sort()).toEqual(["blocked", "createRequest"]);
+    expect(fixture.checkout.blocked).toEqual({
+      httpStatus: 403,
+      body: {
+        error: "Checkout is not available for this storefront yet. No payment was taken.",
+        field: "storefrontPublicId",
+      },
+      copyKey: "error.storefrontNotRegistered",
+      appliesTo: ["contractVersion 1", "contractVersion 2", "legacy_qos", "payments_service"],
+    });
+  });
+
+  it.each(["quotes", "azur"])("keeps %s checking out with Payments on and rolled back to legacy", (key) => {
+    const fixture = readFixture(`${key}.json`) as {
+      public: Record<string, { locations: Array<{ processingOwner: string; checkoutAvailable: boolean }> }>;
+      tenantAdmin: { read: { current: { operator: Record<string, unknown> } } };
+      checkout: Record<string, unknown>;
+    };
+    expect(fixture.tenantAdmin.read.current.operator.newCheckoutsBlocked).toBe(false);
+    for (const view of [fixture.public.withPaymentsService, fixture.public.rolledBackToLegacy]) {
+      expect(view.locations.every((location) => location.checkoutAvailable)).toBe(true);
+    }
+    expect(fixture.public.rolledBackToLegacy.locations.every((l) => l.processingOwner === "legacy_qos")).toBe(true);
+    expect(Object.keys(fixture.checkout).sort()).toEqual(["createRequest", "v1", "v2"]);
   });
 
   it("marks every copy entry without approved Arabic instead of inventing it", () => {
@@ -124,6 +152,7 @@ describe("storefront payment fixtures (QOS-243)", () => {
       "action.continueToPayment",
       "action.retry",
       "error.paymentsUnavailable",
+      "error.storefrontNotRegistered",
     ]);
   });
 });

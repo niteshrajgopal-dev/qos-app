@@ -88,6 +88,15 @@
       }
     },
     {
+      "case": "create_rejected_storefront_not_registered",
+      "inbox": null,
+      "customerRead": {
+        "httpStatus": 403,
+        "copyKey": "error.storefrontNotRegistered",
+        "nextAction": "none; do not retry until the storefront is registered"
+      }
+    },
+    {
       "case": "create_rejected_new_checkouts_disabled",
       "inbox": null,
       "customerRead": {

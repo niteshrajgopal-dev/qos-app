@@ -381,6 +381,11 @@ describe("public storefront payment settings (QOS-243)", () => {
     const pending = Object.entries(defaultCheckoutCopy())
       .filter(([, entry]) => entry.ar === null)
       .map(([key]) => key);
-    expect(pending).toEqual(["action.continueToPayment", "action.retry", "error.paymentsUnavailable"]);
+    expect(pending).toEqual([
+      "action.continueToPayment",
+      "action.retry",
+      "error.paymentsUnavailable",
+      "error.storefrontNotRegistered",
+    ]);
   });
 });
