@@ -7,6 +7,9 @@ import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } 
 import { GET as staffAttemptGET } from "@/app/api/tenants/[tenantId]/checkout/payment-attempts/[paymentAttemptPublicId]/route";
 import { POST as staffRefundPOST } from "@/app/api/tenants/[tenantId]/checkout/payment-attempts/[paymentAttemptPublicId]/refunds/route";
 import { POST as paymentsWebhookPOST } from "@/app/api/webhooks/payments/route";
+import { POST as paymentAttemptsPOST } from "@/app/api/public/checkout/payment-attempts/route";
+import { GET as paymentAttemptGET } from "@/app/api/public/checkout/payment-attempts/[paymentAttemptPublicId]/route";
+import { GET as latestReturnGET } from "@/app/api/public/checkout/payment-returns/latest/route";
 import {
   customerAuthUsers,
   staffIdentities,
@@ -1723,5 +1726,291 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
       data: { object: { id: "cs_test_partial", metadata: { tenant_id: quotes.tenantId } } },
     } as unknown as Stripe.Event;
     await expect(processVerifiedStripeCheckoutEvent(db, partial)).rejects.toMatchObject({ statusCode: 400 });
+  });
+
+  describe("public storefront checkout contract (QOS-243)", () => {
+    interface Json {
+      [key: string]: Json;
+    }
+
+    const V1_ATTEMPT_KEYS = [
+      "contractVersion",
+      "currency",
+      "handoff",
+      "isTest",
+      "paymentAttemptPublicId",
+      "processingOwner",
+      "provider",
+      "providerMode",
+      "quotePublicId",
+      "quoteVersion",
+      "status",
+      "totalMinor",
+    ];
+    const V1_HANDOFF_KEYS = ["isLabelledFixture", "kind", "sessionId", "url"];
+    const V1_OUTCOME_REQUIRED_KEYS = [
+      "contractVersion",
+      "currency",
+      "discountMinor",
+      "fees",
+      "isTest",
+      "lines",
+      "messaging",
+      "paymentAttemptPublicId",
+      "processingOwner",
+      "provider",
+      "providerMode",
+      "quotePublicId",
+      "status",
+      "totalMinor",
+      "vatMinor",
+    ];
+    const V1_OUTCOME_OPTIONAL_KEYS = ["diagnostics", "providerReference", "reconciledAt"];
+    const V2_KEYS = [
+      "contractVersion",
+      "currency",
+      "isTerminal",
+      "isTest",
+      "links",
+      "messaging",
+      "nextAction",
+      "paymentAttemptPublicId",
+      "polling",
+      "processingOwner",
+      "quotePublicId",
+      "status",
+      "totalMinor",
+    ];
+
+    function routeRequest(checkout: Checkout, path: string, version: number, init: RequestInit = {}) {
+      const url = new URL(`http://localhost${path}`);
+      url.searchParams.set("contractVersion", String(version));
+      url.searchParams.set("storefrontPublicId", checkout.context.storefrontPublicId);
+      url.searchParams.set("locationPublicId", checkout.context.locationPublicId);
+      return new Request(url, {
+        ...init,
+        headers: { Cookie: checkout.request.headers.get("cookie") ?? "", "content-type": "application/json" },
+      });
+    }
+
+    async function createViaRoute(
+      checkout: Checkout,
+      version: number,
+      options: { operationId?: string; extra?: Record<string, unknown> } = {},
+    ) {
+      const response = await paymentAttemptsPOST(
+        routeRequest(checkout, "/api/public/checkout/payment-attempts", version, {
+          method: "POST",
+          body: JSON.stringify({
+            operationId: options.operationId ?? `pay_route_${randomUUID()}`,
+            quotePublicId: checkout.quote.quotePublicId,
+            expectedQuoteVersion: checkout.quote.version,
+            returnPath: "/checkout/success",
+            cancelPath: "/checkout/cancelled",
+            ...options.extra,
+          }),
+        }),
+      );
+      return { status: response.status, body: (await response.json()) as Json };
+    }
+
+    async function statusViaRoute(checkout: Checkout, paymentAttemptPublicId: string, version: number) {
+      const response = await paymentAttemptGET(
+        routeRequest(checkout, `/api/public/checkout/payment-attempts/${paymentAttemptPublicId}`, version),
+        { params: Promise.resolve({ paymentAttemptPublicId }) },
+      );
+      return { status: response.status, body: (await response.json()) as Json };
+    }
+
+    async function latestViaRoute(checkout: Checkout, version: number) {
+      const response = await latestReturnGET(
+        routeRequest(checkout, "/api/public/checkout/payment-returns/latest", version),
+      );
+      return { status: response.status, body: (await response.json()) as Json };
+    }
+
+    function expectV1Outcome(body: Json) {
+      expect(Object.keys(body)).toEqual(["outcome"]);
+      const keys = Object.keys(body.outcome);
+      expect(keys).toEqual(expect.arrayContaining(V1_OUTCOME_REQUIRED_KEYS));
+      expect(keys.filter((key) => !V1_OUTCOME_REQUIRED_KEYS.includes(key))).toEqual(
+        keys.filter((key) => V1_OUTCOME_OPTIONAL_KEYS.includes(key)),
+      );
+      expect(body.outcome.contractVersion).toBe(1);
+    }
+
+    it.each([
+      ["quotes", "on"],
+      ["azur", "on"],
+      ["quotes", "off"],
+      ["azur", "off"],
+    ] as const)("keeps the %s v1 create, status and return shapes unchanged with Payments %s", async (key, flag) => {
+      newFake();
+      const store = key === "quotes" ? quotes : azur;
+      if (flag === "on") {
+        process.env[key === "quotes" ? "PAYMENTS_PILOT_QUOTES_ENABLED" : "PAYMENTS_PILOT_AZUR_ENABLED"] = "true";
+      }
+      const checkout = await startCheckout(store);
+
+      const created = await createViaRoute(checkout, 1);
+      expect(created.status).toBe(200);
+      expect(Object.keys(created.body)).toEqual(["paymentAttempt"]);
+      expect(Object.keys(created.body.paymentAttempt).sort()).toEqual(V1_ATTEMPT_KEYS);
+      expect(Object.keys(created.body.paymentAttempt.handoff).sort()).toEqual(V1_HANDOFF_KEYS);
+      expect(created.body.paymentAttempt).toMatchObject({
+        contractVersion: 1,
+        status: "provider_handoff",
+        processingOwner: flag === "on" ? "payments_service" : "legacy_qos",
+        providerMode: flag === "on" ? "sandbox" : "fixture",
+        currency: "AED",
+        totalMinor: checkout.quote.totalMinor,
+      });
+
+      const attemptId = String(created.body.paymentAttempt.paymentAttemptPublicId);
+      const status = await statusViaRoute(checkout, attemptId, 1);
+      expect(status.status).toBe(200);
+      expectV1Outcome(status.body);
+
+      const latest = await latestViaRoute(checkout, 1);
+      expect(latest.status).toBe(200);
+      expectV1Outcome(latest.body);
+      expect(latest.body.outcome.paymentAttemptPublicId).toBe(attemptId);
+    });
+
+    it("creates, resumes and reads the same QOS attempt through contract version 2", async () => {
+      const fake = newFake();
+      process.env.PAYMENTS_PILOT_AZUR_ENABLED = "true";
+      const checkout = await startCheckout(azur);
+
+      const created = await createViaRoute(checkout, 2);
+      expect(created.status).toBe(200);
+      expect(Object.keys(created.body)).toEqual(["checkout"]);
+      const attempt = created.body.checkout;
+      expect(Object.keys(attempt).sort()).toEqual(V2_KEYS);
+      expect(attempt).toMatchObject({
+        contractVersion: 2,
+        status: "provider_handoff",
+        isTerminal: false,
+        processingOwner: "payments_service",
+        currency: "AED",
+        totalMinor: checkout.quote.totalMinor,
+        nextAction: { type: "redirect", isLabelledFixture: false },
+      });
+      expect(new URL(String(attempt.nextAction.url)).hostname).toBe("checkout.stripe.com");
+
+      // Pressing pay again resumes the same attempt and offers the open hosted page, without a second payment.
+      const resumed = await createViaRoute(checkout, 2);
+      expect(resumed.body.checkout).toMatchObject({
+        paymentAttemptPublicId: attempt.paymentAttemptPublicId,
+        nextAction: { type: "redirect", url: attempt.nextAction.url },
+      });
+      expect(fake.intents.size).toBe(1);
+
+      const statusPath = new URL(String(attempt.links.status), "http://localhost");
+      expect(statusPath.pathname).toBe(`/api/public/checkout/payment-attempts/${attempt.paymentAttemptPublicId}`);
+      expect(Object.fromEntries(statusPath.searchParams)).toEqual({
+        contractVersion: "2",
+        storefrontPublicId: azur.storefrontPublicId,
+        locationPublicId: azur.locationPublicId,
+      });
+
+      const status = await statusViaRoute(checkout, String(attempt.paymentAttemptPublicId), 2);
+      expect(status.status).toBe(200);
+      expect(status.body.checkout).toMatchObject({
+        paymentAttemptPublicId: attempt.paymentAttemptPublicId,
+        status: "provider_handoff",
+        nextAction: { type: "poll", afterMs: 2000 },
+      });
+      expect(status.body.checkout).not.toHaveProperty("providerReference");
+      expect(status.body.checkout).not.toHaveProperty("diagnostics");
+
+      const row = await loadAttempt(String(attempt.paymentAttemptPublicId));
+      await paymentsStatusEvent("azur", row.paymentsPaymentId!, "succeeded");
+      const latest = await latestViaRoute(checkout, 2);
+      expect(latest.body.checkout).toMatchObject({
+        paymentAttemptPublicId: attempt.paymentAttemptPublicId,
+        status: "succeeded",
+        isTerminal: true,
+        nextAction: { type: "show_result" },
+      });
+    });
+
+    it("keeps customers polling through an early event and a verification timeout, then shows the verified result once", async () => {
+      const eventId = randomUUID();
+      const occurredAt = new Date().toISOString();
+      let paymentId = "";
+      let early: Awaited<ReturnType<typeof deliverEvent>> | undefined;
+      const redeliver = () => deliverEvent("quotes", { paymentId, status: "succeeded", eventId, occurredAt });
+      const fake = newFake({
+        onCreate: async (intent) => {
+          paymentId = intent.id;
+          fake.setStatus(intent.id, "succeeded");
+          early = await redeliver();
+          fake.setReadBehaviour("timeout");
+        },
+      });
+      process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "true";
+      const checkout = await startCheckout(quotes);
+
+      const created = await createViaRoute(checkout, 2);
+      expect(early?.status).toBe(503);
+      const attemptId = String(created.body.checkout.paymentAttemptPublicId);
+      expect(created.body.checkout).toMatchObject({ isTerminal: false });
+      expect(created.body.checkout.nextAction.type).not.toBe("show_result");
+
+      const whileUnverified = await statusViaRoute(checkout, attemptId, 2);
+      expect(whileUnverified.status).toBe(200);
+      expect(whileUnverified.body.checkout).toMatchObject({
+        status: "pending",
+        isTerminal: false,
+        nextAction: { type: "poll" },
+      });
+
+      const timedOut = await redeliver();
+      expect(timedOut.status).toBe(503);
+      expect((await statusViaRoute(checkout, attemptId, 2)).body.checkout).toMatchObject({
+        status: "pending",
+        nextAction: { type: "poll" },
+      });
+
+      fake.setReadBehaviour("ok");
+      expect(await redeliver()).toMatchObject({ status: 200, body: { outcome: "applied" } });
+      const settled = await statusViaRoute(checkout, attemptId, 2);
+      expect(settled.body.checkout).toMatchObject({
+        status: "succeeded",
+        isTerminal: true,
+        nextAction: { type: "show_result" },
+      });
+
+      expect(await redeliver()).toMatchObject({ status: 200, body: { outcome: "duplicate" } });
+      expect((await statusViaRoute(checkout, attemptId, 2)).body.checkout).toEqual(settled.body.checkout);
+    });
+
+    it("refuses server-owned fields on a version 2 create and keeps version errors unchanged", async () => {
+      const fake = newFake();
+      process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "true";
+      const checkout = await startCheckout(quotes);
+
+      for (const field of ["tenantPublicId", "merchantReference", "merchantId", "returnUrl", "processingOwner"]) {
+        const refused = await createViaRoute(checkout, 2, { extra: { [field]: "ten_azur-caf_4a4b1b59" } });
+        expect(refused.status).toBe(400);
+        expect(refused.body).toMatchObject({ field });
+      }
+      for (const field of ["amountMinor", "currency", "providerAccountId"]) {
+        expect((await createViaRoute(checkout, 2, { extra: { [field]: "x" } })).status).toBe(400);
+      }
+      expect(fake.requests).toHaveLength(0);
+
+      const unsupported = await createViaRoute(checkout, 3);
+      expect(unsupported).toMatchObject({
+        status: 406,
+        body: { error: "Unsupported checkout payment contract version 3." },
+      });
+      const unsupportedStatus = await statusViaRoute(checkout, "pa_unknown", 3);
+      expect(unsupportedStatus).toMatchObject({
+        status: 406,
+        body: { error: "Unsupported checkout payment outcome contract version 3." },
+      });
+    });
   });
 });

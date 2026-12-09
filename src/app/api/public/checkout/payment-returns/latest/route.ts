@@ -5,12 +5,16 @@ import { readAccountBasketContextFromRequest } from "@/lib/basket/account-contex
 import { basketErrorResponse } from "@/lib/basket/http";
 import { CustomerBasketError } from "@/lib/basket/customer-basket";
 import { CustomerAuthError } from "@/lib/customer/session";
-import { parseCheckoutPaymentOutcomeContractVersion } from "@/lib/checkout/checkout-payment-outcome-contract";
+import { CheckoutPaymentOutcomeContractError } from "@/lib/checkout/checkout-payment-outcome-contract";
 import {
   checkoutPaymentOutcomePrivateCacheControl,
   getLatestAuthenticatedPaymentOutcome,
 } from "@/lib/checkout/checkout-payment-outcome";
 import { checkoutErrorResponse } from "@/lib/checkout/http";
+import {
+  parseSupportedCheckoutContractVersion,
+  toStorefrontCheckoutAttemptFromOutcome,
+} from "@/lib/checkout/storefront-checkout-contract";
 
 export const dynamic = "force-dynamic";
 
@@ -25,10 +29,21 @@ function mapRouteError(error: unknown) {
 export async function GET(request: Request) {
   try {
     const url = new URL(request.url);
-    parseCheckoutPaymentOutcomeContractVersion(url.searchParams.get("contractVersion"));
+    const contractVersion = parseSupportedCheckoutContractVersion(
+      url.searchParams.get("contractVersion"),
+      "checkout payment outcome",
+      (message, status) => new CheckoutPaymentOutcomeContractError(message, status, "contractVersion"),
+    );
 
     const basketContext = readAccountBasketContextFromRequest(request);
     const outcome = await getLatestAuthenticatedPaymentOutcome(db, request, basketContext);
+
+    if (contractVersion === 2) {
+      return NextResponse.json(
+        { checkout: toStorefrontCheckoutAttemptFromOutcome(outcome, basketContext) },
+        { headers: checkoutPaymentOutcomePrivateCacheControl() },
+      );
+    }
 
     return NextResponse.json(
       { outcome },
