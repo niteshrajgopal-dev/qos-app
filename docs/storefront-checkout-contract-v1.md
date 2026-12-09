@@ -6,7 +6,7 @@ This is the provider-neutral contract between QOS and independent storefronts. I
 | --- | --- |
 | `quotes.json` | Quotes: tenant-admin read/draft/publish, public settings, checkout v1 and v2 |
 | `azur.json` | Azur, including a branch the mapping does not authorize |
-| `unregistered.json` | A store with no server-side mapping (legacy QOS path, no return URLs) |
+| `unregistered.json` | A store with no server-side mapping and no return URLs of its own; checkout is refused |
 | `polling-semantics.json` | Early events, timeouts, redelivery, duplicates and what the storefront sees |
 
 Regenerate after an intentional change with `UPDATE_STOREFRONT_PAYMENT_FIXTURES=1 npx vitest run src/lib/payments-settings/fixtures.test.ts`.
@@ -21,6 +21,14 @@ Settings are keyed by tenant, storefront and authorized branch. They have two se
 `config_version` starts at `0`, meaning built-in defaults. Each publish increases it by one per storefront. Published rows are immutable (a database trigger enforces this), and a storefront has at most one draft. A publish is re-validated against the store's current capabilities.
 
 Capabilities are `enabled`, `disabled` or `unconfirmed`. A tenant can only enable a payment method whose capability is `enabled`. Today only `card` is enabled; wallets stay `unconfirmed` until there is evidence for the Stripe sandbox account.
+
+## Unregistered storefronts
+
+A storefront is registered only when both its tenant and its storefront match the server mapping (Quotes and Azur today). Only registered storefronts have approved return and cancel URLs of their own.
+
+QOS refuses a new checkout for an unregistered storefront whenever a redirect would send its customer to a storefront: that is, when `STRIPE_CHECKOUT_SUCCESS_URL` and `STRIPE_CHECKOUT_CANCEL_URL` are set (they point at Quotes on `ca-qos-dev-api`) or when `CHECKOUT_PAYMENT_RETURN_BASE_URL` is set. The create route answers 403 with `{ "error": "Checkout is not available for this storefront yet. No payment was taken.", "field": "storefrontPublicId" }` on contract versions 1 and 2, before any attempt is saved or any provider is called. The storefront should show the `error.storefrontNotRegistered` copy and not retry. The public settings report `checkoutAvailable: false` for its branches.
+
+The block depends only on registration. A `legacy_qos` owner never triggers it, so Quotes and Azur keep today's checkout on both paths. With no redirect settings (local development), the redirect comes back to the QOS app itself and checkout is allowed.
 
 ## APIs
 
@@ -39,7 +47,7 @@ The public subset never contains merchant identifiers, Payments application or a
 
 ## Checkout copy and branding
 
-The copy catalogue has the seven customer-safe status titles and bodies (approved English and Arabic from the existing outcome messaging) plus three action and error strings. Those three have `ar: null` and are listed in `arabicPendingApproval`; the storefront should fall back to English for them until Arabic is approved. Each entry carries `announce` (`polite`, `assertive` or `none`) for a live region and a `maxLength`.
+The copy catalogue has the seven customer-safe status titles and bodies (approved English and Arabic from the existing outcome messaging) plus four action and error strings. Those four have `ar: null` and are listed in `arabicPendingApproval`; the storefront should fall back to English for them until Arabic is approved. Each entry carries `announce` (`polite`, `assertive` or `none`) for a live region and a `maxLength`.
 
 Tenants may override titles and action labels, not the sandbox disclosure bodies. Overrides must fit the length limit, contain no markup or control characters and not be all capitals. An English override clears that key's Arabic text until an Arabic override is supplied.
 
