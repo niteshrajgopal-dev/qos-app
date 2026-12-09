@@ -154,21 +154,21 @@ export function readPaymentsServiceApiConfig(
     );
   }
 
-  const allowedRedirectHosts = (
-    read(source, "PAYMENTS_SERVICE_ALLOWED_REDIRECT_HOSTS") ?? "checkout.stripe.com"
-  )
-    .split(",")
-    .map((host) => host.trim().toLowerCase())
-    .filter(Boolean);
-
   return {
     mode: "sandbox",
     baseUrl: baseUrl.origin,
     tokenScope,
     applicationId,
-    allowedRedirectHosts,
+    allowedRedirectHosts: readAllowedRedirectHosts(source),
     requestTimeoutMs: 8_000,
   };
+}
+
+export function readAllowedRedirectHosts(source: EnvSource = process.env): string[] {
+  return (read(source, "PAYMENTS_SERVICE_ALLOWED_REDIRECT_HOSTS") ?? "checkout.stripe.com")
+    .split(",")
+    .map((host) => host.trim().toLowerCase())
+    .filter(Boolean);
 }
 
 export function readPaymentsMerchantRuntime(

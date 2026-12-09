@@ -2963,6 +2963,57 @@ export const storefrontCheckoutPaymentRefunds = qos.table(
   ],
 );
 
+/**
+ * Tenant-editable storefront payment settings (QOS-243). One draft at most per
+ * storefront; a published row is immutable and its config_version is the
+ * revision public reads and future attempts are pinned to. Operator routing
+ * (merchant, owner, return URLs) is not stored here.
+ */
+export const storefrontPaymentSettings = qos.table(
+  "storefront_payment_settings",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    storefrontId: uuid("storefront_id").notNull(),
+    configVersion: integer("config_version").notNull(),
+    state: text("state").$type<"draft" | "published">().notNull().default("draft"),
+    schemaVersion: integer("schema_version").notNull().default(1),
+    settings: jsonb("settings").$type<Record<string, unknown>>().notNull(),
+    draftRevision: integer("draft_revision").notNull().default(1),
+    savedBySubject: text("saved_by_subject").notNull(),
+    publishedBySubject: text("published_by_subject"),
+    publishedAt: timestamp("published_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true })
+      .notNull()
+      .defaultNow(),
+  },
+  (table) => [
+    foreignKey({
+      columns: [table.tenantId, table.storefrontId],
+      foreignColumns: [storefronts.tenantId, storefronts.id],
+    }).onDelete("restrict"),
+    unique("storefront_payment_settings_version_unique").on(
+      table.tenantId,
+      table.storefrontId,
+      table.configVersion,
+    ),
+    uniqueIndex("storefront_payment_settings_one_draft_unique")
+      .on(table.tenantId, table.storefrontId)
+      .where(sql`state = 'draft'`),
+    index("storefront_payment_settings_tenant_id_idx").on(table.tenantId),
+    check("storefront_payment_settings_state_check", sql`state IN ('draft', 'published')`),
+    check("storefront_payment_settings_config_version_check", sql`config_version > 0`),
+    check("storefront_payment_settings_draft_revision_check", sql`draft_revision > 0`),
+    check(
+      "storefront_payment_settings_published_check",
+      sql`(state = 'published') = (published_at IS NOT NULL AND published_by_subject IS NOT NULL)`,
+    ),
+  ],
+);
+
 export const mediaAssetStatusEnum = qos.enum("media_asset_status", [
   "pending_upload",
   "uploaded",
