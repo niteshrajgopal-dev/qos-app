@@ -86,6 +86,15 @@ export type OperatorPaymentSettings = {
   missingConfiguration: string[];
   /** New checkouts are refused: the storefront is unregistered and a configured redirect points at another store. */
   newCheckoutsBlocked: boolean;
+  /**
+   * Where a legacy QOS checkout returns. `storefront_urls` stores return to
+   * their own `returnUrl` and `cancelUrl`; `ready` is false when those are
+   * missing or unsafe, and legacy checkouts are then refused.
+   */
+  legacyCheckoutReturn: {
+    source: "server_checkout_urls" | "storefront_urls";
+    ready: boolean;
+  };
 };
 
 export type TenantPaymentSettings = {
@@ -596,7 +605,9 @@ export function toPublicStorefrontPaymentSettings(
         processingOwner,
         checkoutAvailable:
           !operator.newCheckoutsBlocked &&
-          (processingOwner === "legacy_qos" || operator.configurationComplete),
+          (processingOwner === "legacy_qos"
+            ? operator.legacyCheckoutReturn.ready
+            : operator.configurationComplete),
       };
     }),
     hostedCheckout: {

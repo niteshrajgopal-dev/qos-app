@@ -292,6 +292,33 @@ describe("public storefront payment settings (QOS-243)", () => {
     });
   });
 
+  it("reports Azur's legacy branches unavailable until Azur has safe return URLs of its own", () => {
+    const withoutUrls = resolveOperatorPaymentBinding(AZUR, FIXTURE_SHARED_ENV);
+    expect(withoutUrls.operator.legacyCheckoutReturn).toEqual({ source: "storefront_urls", ready: false });
+    expect(toPublicStorefrontPaymentSettings(document(withoutUrls), context).locations).toEqual([
+      { locationPublicId: "loc_al-warqaa_a8e66638", processingOwner: "legacy_qos", checkoutAvailable: false },
+      { locationPublicId: "loc_other", processingOwner: "legacy_qos", checkoutAvailable: false },
+    ]);
+
+    const withUrls = resolveOperatorPaymentBinding(AZUR, {
+      ...FIXTURE_SHARED_ENV,
+      PAYMENTS_AZUR_RETURN_URL: "https://azur.dev.qosapp.com/checkout/success",
+      PAYMENTS_AZUR_CANCEL_URL: "https://azur.dev.qosapp.com/checkout/cancelled",
+    });
+    expect(withUrls.operator.legacyCheckoutReturn).toEqual({ source: "storefront_urls", ready: true });
+    expect(
+      toPublicStorefrontPaymentSettings(document(withUrls), context).locations.every((l) => l.checkoutAvailable),
+    ).toBe(true);
+  });
+
+  it("keeps Quotes legacy checkout on the server-wide redirect without store URLs", () => {
+    const binding = resolveOperatorPaymentBinding(QUOTES, FIXTURE_SHARED_ENV);
+    expect(binding.operator.legacyCheckoutReturn).toEqual({ source: "server_checkout_urls", ready: true });
+    expect(
+      toPublicStorefrontPaymentSettings(document(binding), context).locations.every((l) => l.checkoutAvailable),
+    ).toBe(true);
+  });
+
   it("refuses to publish when an operator value would carry a key or vault reference", () => {
     const binding = resolveOperatorPaymentBinding(QUOTES, {
       ...QUOTES_ENV,

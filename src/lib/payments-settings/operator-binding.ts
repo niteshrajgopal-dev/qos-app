@@ -2,6 +2,7 @@ import {
   CheckoutPaymentConfigError,
   readCheckoutPaymentConfig,
 } from "@/lib/checkout/payment-config";
+import { isLegacyCheckoutRedirectReady } from "@/lib/checkout/legacy-redirect";
 import { isUnregisteredStorefrontCheckoutBlocked } from "@/lib/checkout/storefront-registration";
 import type { EnvSource } from "@/lib/env";
 import {
@@ -101,6 +102,7 @@ export function resolveOperatorPaymentBinding(
         configurationComplete: false,
         missingConfiguration: [],
         newCheckoutsBlocked: isUnregisteredStorefrontCheckoutBlocked(input, redirectSettings(source)),
+        legacyCheckoutReturn: { source: "server_checkout_urls", ready: true },
       },
     };
   }
@@ -167,6 +169,10 @@ export function resolveOperatorPaymentBinding(
       configurationComplete: missing.length === 0,
       missingConfiguration: missing,
       newCheckoutsBlocked: false,
+      legacyCheckoutReturn: {
+        source: mapping.legacyRedirect,
+        ready: isLegacyCheckoutRedirectReady(input, source),
+      },
     },
   };
 }

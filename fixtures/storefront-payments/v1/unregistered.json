@@ -60,7 +60,11 @@
           },
           "configurationComplete": false,
           "missingConfiguration": [],
-          "newCheckoutsBlocked": true
+          "newCheckoutsBlocked": true,
+          "legacyCheckoutReturn": {
+            "source": "server_checkout_urls",
+            "ready": true
+          }
         },
         "tenant": {
           "schemaVersion": 1,

@@ -122,6 +122,10 @@ describe("storefront payment fixtures (QOS-243)", () => {
       checkout: Record<string, unknown>;
     };
     expect(fixture.tenantAdmin.read.current.operator.newCheckoutsBlocked).toBe(false);
+    expect(fixture.tenantAdmin.read.current.operator.legacyCheckoutReturn).toEqual({
+      source: key === "azur" ? "storefront_urls" : "server_checkout_urls",
+      ready: true,
+    });
     for (const view of [fixture.public.withPaymentsService, fixture.public.rolledBackToLegacy]) {
       expect(view.locations.every((location) => location.checkoutAvailable)).toBe(true);
     }

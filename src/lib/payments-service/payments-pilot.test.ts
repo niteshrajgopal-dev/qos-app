@@ -10,6 +10,7 @@ import { POST as paymentsWebhookPOST } from "@/app/api/webhooks/payments/route";
 import { POST as paymentAttemptsPOST } from "@/app/api/public/checkout/payment-attempts/route";
 import { GET as paymentAttemptGET } from "@/app/api/public/checkout/payment-attempts/[paymentAttemptPublicId]/route";
 import { GET as latestReturnGET } from "@/app/api/public/checkout/payment-returns/latest/route";
+import { GET as providerSessionOutcomeGET } from "@/app/api/public/checkout/provider-sessions/[providerReference]/outcome/route";
 import {
   customerAuthUsers,
   staffIdentities,
@@ -35,6 +36,7 @@ import {
   getAuthenticatedPaymentOutcome,
   getLatestAuthenticatedPaymentOutcome,
   processVerifiedStripeCheckoutEvent,
+  reconcileLabelledFixturePaymentOutcome,
 } from "@/lib/checkout/checkout-payment-outcome";
 import { issueAuthenticatedCheckoutQuote } from "@/lib/checkout/checkout-quote";
 import { requestCheckoutPaymentRefund } from "@/lib/checkout/payment-refunds";
@@ -91,6 +93,26 @@ vi.mock("@/lib/payments-service/client", async (importOriginal) => {
               fetch: ((...args: Parameters<typeof fetch>) => paymentsMocks.fake!.fetch(...args)) as typeof fetch,
             },
       ),
+  };
+});
+
+const stripeMocks = vi.hoisted(() => ({
+  sessions: [] as Array<{ paymentAttemptPublicId: string; returnUrl: string; cancelUrl: string }>,
+}));
+
+// Passthrough: records the success and cancel URLs QOS gives Stripe.
+vi.mock("@/lib/checkout/stripe-provider", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/lib/checkout/stripe-provider")>();
+  return {
+    ...actual,
+    createStripeCheckoutSession: async (input: Parameters<typeof actual.createStripeCheckoutSession>[0]) => {
+      stripeMocks.sessions.push({
+        paymentAttemptPublicId: input.paymentAttemptPublicId,
+        returnUrl: input.returnUrl,
+        cancelUrl: input.cancelUrl,
+      });
+      return actual.createStripeCheckoutSession(input);
+    },
   };
 });
 
@@ -2095,27 +2117,28 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
         expect(new URL(String(row.returnUrl)).origin).toBe("http://localhost:3000");
       });
 
-      it.each(["quotes", "azur"] as const)(
-        "keeps %s on today's legacy checkout and redirect while its pilot flag is off",
-        async (key) => {
-          const fake = newFake();
-          Object.assign(process.env, SHARED_REDIRECT_ENV);
-          const store = key === "quotes" ? quotes : azur;
+      it("keeps Quotes on today's legacy checkout and server-wide redirect while its pilot flag is off", async () => {
+        const fake = newFake();
+        Object.assign(process.env, SHARED_REDIRECT_ENV);
 
-          for (const version of [1, 2]) {
-            const created = await createViaRoute(await startCheckout(store), version);
-            expect(created.status).toBe(200);
-            const attempt = version === 1 ? created.body.paymentAttempt : created.body.checkout;
-            expect(attempt.processingOwner).toBe("legacy_qos");
-            expect(await loadAttempt(String(attempt.paymentAttemptPublicId))).toMatchObject({
-              processingOwner: "legacy_qos",
-              returnUrl: SHARED_REDIRECT_ENV.STRIPE_CHECKOUT_SUCCESS_URL,
-              cancelUrl: SHARED_REDIRECT_ENV.STRIPE_CHECKOUT_CANCEL_URL,
-            });
-          }
-          expect(fake.requests).toHaveLength(0);
-        },
-      );
+        for (const version of [1, 2]) {
+          const created = await createViaRoute(await startCheckout(quotes), version);
+          expect(created.status).toBe(200);
+          const attempt = version === 1 ? created.body.paymentAttempt : created.body.checkout;
+          expect(attempt.processingOwner).toBe("legacy_qos");
+          expect(await loadAttempt(String(attempt.paymentAttemptPublicId))).toMatchObject({
+            processingOwner: "legacy_qos",
+            returnUrl: SHARED_REDIRECT_ENV.STRIPE_CHECKOUT_SUCCESS_URL,
+            cancelUrl: SHARED_REDIRECT_ENV.STRIPE_CHECKOUT_CANCEL_URL,
+          });
+          expect(stripeMocks.sessions.at(-1)).toEqual({
+            paymentAttemptPublicId: attempt.paymentAttemptPublicId,
+            returnUrl: SHARED_REDIRECT_ENV.STRIPE_CHECKOUT_SUCCESS_URL,
+            cancelUrl: SHARED_REDIRECT_ENV.STRIPE_CHECKOUT_CANCEL_URL,
+          });
+        }
+        expect(fake.requests).toHaveLength(0);
+      });
 
       it.each([
         ["quotes", "PAYMENTS_PILOT_QUOTES_ENABLED", "https://quotes.dev.qosapp.com"],
@@ -2144,6 +2167,181 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
         expect(new URL(String(row.cancelUrl)).origin).toBe(origin);
         expect(fake.requests).toHaveLength(1);
       });
+    });
+
+    describe("Azur's own return on the legacy QOS path", () => {
+      const SHARED_REDIRECT_ENV = {
+        STRIPE_CHECKOUT_SUCCESS_URL: "https://quotes.dev.qosapp.com/checkout/success?session_id={CHECKOUT_SESSION_ID}",
+        STRIPE_CHECKOUT_CANCEL_URL: "https://quotes.dev.qosapp.com/checkout/cancelled",
+      };
+      const AZUR_LEGACY_SUCCESS_URL = `${RETURN_URLS.azur}?session_id={CHECKOUT_SESSION_ID}`;
+      const AZUR_CANCEL_URL = PILOT_ENV.PAYMENTS_AZUR_CANCEL_URL;
+      // Azur's success page only looks a legacy session up when session_id matches this.
+      const AZUR_SESSION_ID_PATTERN = /^cs_[A-Za-z0-9_-]{1,197}$/;
+      const UNAVAILABLE = {
+        status: 503,
+        body: { error: "Payments are temporarily unavailable for this storefront. No payment was taken." },
+      };
+
+      beforeEach(() => {
+        Object.assign(process.env, SHARED_REDIRECT_ENV);
+        stripeMocks.sessions.length = 0;
+      });
+
+      afterEach(() => {
+        for (const name of Object.keys(SHARED_REDIRECT_ENV)) {
+          delete process.env[name];
+        }
+        process.env.PAYMENTS_AZUR_RETURN_URL = PILOT_ENV.PAYMENTS_AZUR_RETURN_URL;
+        process.env.PAYMENTS_AZUR_CANCEL_URL = PILOT_ENV.PAYMENTS_AZUR_CANCEL_URL;
+      });
+
+      /** What Stripe does with success_url once the customer pays. */
+      function stripeSuccessRedirect(successUrl: string, sessionId: string) {
+        return new URL(successUrl.replace("{CHECKOUT_SESSION_ID}", sessionId));
+      }
+
+      async function outcomeBySessionViaRoute(checkout: Checkout, providerReference: string) {
+        const response = await providerSessionOutcomeGET(
+          routeRequest(checkout, `/api/public/checkout/provider-sessions/${providerReference}/outcome`, 1),
+          { params: Promise.resolve({ providerReference }) },
+        );
+        return { status: response.status, body: (await response.json()) as Json };
+      }
+
+      function azurAttempts() {
+        return db
+          .select({ id: storefrontCheckoutPaymentAttempts.id })
+          .from(storefrontCheckoutPaymentAttempts)
+          .where(eq(storefrontCheckoutPaymentAttempts.tenantId, azur.tenantId));
+      }
+
+      async function legacyAzurCheckout(version: 1 | 2) {
+        const checkout = await startCheckout(azur);
+        const created = await createViaRoute(checkout, version);
+        expect(created.status).toBe(200);
+        const attempt = version === 1 ? created.body.paymentAttempt : created.body.checkout;
+        expect(attempt.processingOwner).toBe("legacy_qos");
+        const attemptId = String(attempt.paymentAttemptPublicId);
+        const row = await loadAttempt(attemptId);
+        const session = stripeMocks.sessions.find((entry) => entry.paymentAttemptPublicId === attemptId);
+        return { checkout, attemptId, row, session };
+      }
+
+      it.each([1, 2] as const)(
+        "returns a paid legacy Azur checkout (contract v%s, pilot off) to Azur's success page, which resolves the Stripe session",
+        async (version) => {
+          const fake = newFake();
+          const { checkout, attemptId, row, session } = await legacyAzurCheckout(version);
+
+          expect(session).toEqual({ paymentAttemptPublicId: attemptId, returnUrl: AZUR_LEGACY_SUCCESS_URL, cancelUrl: AZUR_CANCEL_URL });
+          expect(row).toMatchObject({ returnUrl: AZUR_LEGACY_SUCCESS_URL, cancelUrl: AZUR_CANCEL_URL });
+
+          const sessionId = String(row.providerReference);
+          const landing = stripeSuccessRedirect(session!.returnUrl, sessionId);
+          expect(landing.origin).toBe("https://azur-storefront.test");
+          expect(landing.pathname).toBe("/checkout/success");
+          expect(landing.searchParams.get("session_id")).toBe(sessionId);
+          expect(sessionId).toMatch(AZUR_SESSION_ID_PATTERN);
+
+          await reconcileLabelledFixturePaymentOutcome(db, {
+            tenantId: azur.tenantId,
+            paymentAttemptPublicId: attemptId,
+            outcome: "succeeded",
+          });
+          const resolved = await outcomeBySessionViaRoute(checkout, landing.searchParams.get("session_id")!);
+          expect(resolved.status).toBe(200);
+          expect(resolved.body.outcome).toMatchObject({
+            paymentAttemptPublicId: attemptId,
+            processingOwner: "legacy_qos",
+            status: "succeeded",
+          });
+          expect(fake.requests).toHaveLength(0);
+        },
+      );
+
+      it("returns a cancelled legacy Azur checkout (pilot off) to Azur's cancelled page with the outcome readable", async () => {
+        newFake();
+        const { checkout, attemptId, row, session } = await legacyAzurCheckout(2);
+
+        const landing = new URL(session!.cancelUrl);
+        expect(landing.origin).toBe("https://azur-storefront.test");
+        expect(landing.pathname).toBe("/checkout/cancel");
+
+        await reconcileLabelledFixturePaymentOutcome(db, {
+          tenantId: azur.tenantId,
+          paymentAttemptPublicId: attemptId,
+          outcome: "cancelled",
+        });
+        expect((await statusViaRoute(checkout, attemptId, 2)).body.checkout).toMatchObject({
+          paymentAttemptPublicId: attemptId,
+          status: "cancelled",
+          isTerminal: true,
+        });
+        expect((await outcomeBySessionViaRoute(checkout, String(row.providerReference))).body.outcome).toMatchObject({
+          paymentAttemptPublicId: attemptId,
+          status: "cancelled",
+        });
+      });
+
+      it.each([
+        ["succeeded", "succeeded"],
+        ["canceled", "cancelled"],
+      ] as const)(
+        "returns an Al Warqaa Payments checkout (pilot on) to Azur and shows it %s",
+        async (paymentsStatus, qosStatus) => {
+          const fake = newFake();
+          process.env.PAYMENTS_PILOT_AZUR_ENABLED = "true";
+          const checkout = await startCheckout(azur);
+          expect(checkout.context.locationPublicId).toBe("loc_al-warqaa_a8e66638");
+
+          const created = await createViaRoute(checkout, 2);
+          expect(created.body.checkout).toMatchObject({ processingOwner: "payments_service", nextAction: { type: "redirect" } });
+          const attemptId = String(created.body.checkout.paymentAttemptPublicId);
+          const row = await loadAttempt(attemptId);
+          expect(row).toMatchObject({ returnUrl: RETURN_URLS.azur, cancelUrl: AZUR_CANCEL_URL });
+          expect(stripeMocks.sessions).toEqual([]);
+
+          await paymentsStatusEvent("azur", row.paymentsPaymentId!, paymentsStatus);
+          expect((await statusViaRoute(checkout, attemptId, 2)).body.checkout).toMatchObject({
+            paymentAttemptPublicId: attemptId,
+            processingOwner: "payments_service",
+            status: qosStatus,
+            isTerminal: true,
+          });
+          expect((await statusViaRoute(checkout, attemptId, 1)).body.outcome).toMatchObject({ status: qosStatus });
+          expect(fake.requests.filter((request) => request.method === "POST")).toHaveLength(1);
+        },
+      );
+
+      it.each([
+        ["no return URL", { PAYMENTS_AZUR_RETURN_URL: "" }],
+        ["no cancel URL", { PAYMENTS_AZUR_CANCEL_URL: "" }],
+        ["a plain HTTP return URL", { PAYMENTS_AZUR_RETURN_URL: "http://azur-storefront.test/checkout/success" }],
+        ["a cancel URL on another origin", { PAYMENTS_AZUR_CANCEL_URL: "https://quotes.dev.qosapp.com/checkout/cancelled" }],
+        ["a fragment in the return URL", { PAYMENTS_AZUR_RETURN_URL: `${RETURN_URLS.azur}#paid` }],
+      ])(
+        "refuses a legacy Azur checkout with %s before saving an attempt or calling Stripe, and leaves Quotes working",
+        async (_name, overrides) => {
+          const fake = newFake();
+          Object.assign(process.env, overrides);
+          const before = (await azurAttempts()).length;
+
+          const checkout = await startCheckout(azur);
+          for (const version of [1, 2]) {
+            expect(await createViaRoute(checkout, version)).toEqual(UNAVAILABLE);
+          }
+          expect((await azurAttempts()).length).toBe(before);
+          expect(stripeMocks.sessions).toEqual([]);
+          expect(fake.requests).toHaveLength(0);
+
+          const quotesCreated = await createViaRoute(await startCheckout(quotes), 2);
+          expect(quotesCreated.status).toBe(200);
+          expect(stripeMocks.sessions.map((entry) => entry.returnUrl)).toEqual([
+            SHARED_REDIRECT_ENV.STRIPE_CHECKOUT_SUCCESS_URL,
+          ]);
+        },
+      );
     });
   });
 });
