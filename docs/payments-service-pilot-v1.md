@@ -26,8 +26,8 @@ Contract: payments-platform branch `cursor/payments-sandbox-api` at contract com
 | Branch | any branch bound to the storefront | `loc_al-warqaa_a8e66638` | code |
 | Merchant reference sent at create | `PAYMENTS_QUOTES_MERCHANT_REFERENCE` | `PAYMENTS_AZUR_MERCHANT_REFERENCE` | required when on |
 | Payments merchant UUID that routes events | `PAYMENTS_QUOTES_EVENT_MERCHANT_ID` | `PAYMENTS_AZUR_EVENT_MERCHANT_ID` | required when on; keep it set while the store's service attempts drain |
-| Return URL | `PAYMENTS_QUOTES_RETURN_URL` | `PAYMENTS_AZUR_RETURN_URL` | required when on |
-| Cancel URL | `PAYMENTS_QUOTES_CANCEL_URL` | `PAYMENTS_AZUR_CANCEL_URL` | required when on |
+| Return URL | `PAYMENTS_QUOTES_RETURN_URL` | `PAYMENTS_AZUR_RETURN_URL` | Quotes: required when on. Azur: always required, because legacy Azur checkouts also return there |
+| Cancel URL | `PAYMENTS_QUOTES_CANCEL_URL` | `PAYMENTS_AZUR_CANCEL_URL` | Quotes: required when on. Azur: always required |
 
 These settings are shared by both stores:
 

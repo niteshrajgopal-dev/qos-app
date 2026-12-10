@@ -30,6 +30,19 @@ QOS refuses a new checkout for an unregistered storefront whenever a redirect wo
 
 The block depends only on registration. A `legacy_qos` owner never triggers it, so Quotes and Azur keep today's checkout on both paths. With no redirect settings (local development), the redirect comes back to the QOS app itself and checkout is allowed.
 
+## Legacy return URLs per store
+
+The server-wide `STRIPE_CHECKOUT_SUCCESS_URL` and `STRIPE_CHECKOUT_CANCEL_URL` belong to Quotes. Each store mapping in `src/lib/payments-service/config.ts` says where its legacy QOS Stripe checkouts return:
+
+| Store | Legacy return | Success URL sent to Stripe | Cancel URL sent to Stripe |
+| --- | --- | --- | --- |
+| Quotes | `server_checkout_urls` | the server-wide redirect, unchanged | the server-wide redirect, unchanged |
+| Azur | `storefront_urls` | `PAYMENTS_AZUR_RETURN_URL` with `session_id={CHECKOUT_SESSION_ID}` appended unless it already has the placeholder | `PAYMENTS_AZUR_CANCEL_URL` |
+
+So an Azur checkout returns to Azur whether `PAYMENTS_PILOT_AZUR_ENABLED` is on or off. Stripe substitutes the session ID, and Azur's success page resolves it through `GET /api/public/checkout/provider-sessions/{session_id}/outcome?contractVersion=1&storefrontPublicId=…&locationPublicId=…`. Azur's current success page already reads `session_id` (a `cs_` value) and calls that route, so the Azur repo needs no change.
+
+If either Azur URL is missing, is not HTTPS, has a fragment, or the two are on different origins, QOS refuses a new legacy Azur checkout with 503 `{ "error": "Payments are temporarily unavailable for this storefront. No payment was taken." }` before any attempt is saved or Stripe is called. It never falls back to the Quotes redirect. The public settings report `checkoutAvailable: false` for Azur's legacy branches in that state, and the operator section shows it as `legacyCheckoutReturn: { source, ready }`. The storefront should show `error.paymentsUnavailable`.
+
 ## APIs
 
 | Method and path | Who | Purpose |
@@ -47,7 +60,7 @@ The public subset never contains merchant identifiers, Payments application or a
 
 ## Checkout copy and branding
 
-The copy catalogue has the seven customer-safe status titles and bodies (approved English and Arabic from the existing outcome messaging) plus four action and error strings. Those four have `ar: null` and are listed in `arabicPendingApproval`; the storefront should fall back to English for them until Arabic is approved. Each entry carries `announce` (`polite`, `assertive` or `none`) for a live region and a `maxLength`.
+The copy catalogue has the seven customer-safe status titles and bodies (approved English and Arabic from the existing outcome messaging) plus four action and error strings, whose Arabic was approved on QOS-243. Every default entry has Arabic, so `arabicPendingApproval` is empty. It lists a key again only when a tenant overrides that key's English without supplying Arabic. Each entry carries `announce` (`polite`, `assertive` or `none`) for a live region and a `maxLength`.
 
 Tenants may override titles and action labels, not the sandbox disclosure bodies. Overrides must fit the length limit, contain no markup or control characters and not be all capitals. An English override clears that key's Arabic text until an Arabic override is supplied.
 
