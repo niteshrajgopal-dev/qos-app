@@ -28,7 +28,15 @@ import {
   loadPublishedMenuSnapshot,
   resolvePublishedProductWithAvailability,
 } from "@/lib/basket/menu-eligibility";
+import {
+  LegacyRedirectUnavailableError,
+  resolveLegacyCheckoutRedirect,
+} from "@/lib/checkout/legacy-redirect";
 import { createStripeCheckoutSession } from "@/lib/checkout/stripe-provider";
+import {
+  isUnregisteredStorefrontCheckoutBlocked,
+  UNREGISTERED_STOREFRONT_CHECKOUT_MESSAGE,
+} from "@/lib/checkout/storefront-registration";
 import type { EnvSource } from "@/lib/env";
 import {
   PaymentsServiceConfigError,
@@ -441,6 +449,25 @@ export async function createAuthenticatedPaymentAttempt(
         );
       }
 
+      const [tenant] = await tx
+        .select({ publicId: tenants.publicId })
+        .from(tenants)
+        .where(eq(tenants.id, accountContext.tenantId))
+        .limit(1);
+
+      if (
+        isUnregisteredStorefrontCheckoutBlocked(
+          { tenantPublicId: tenant?.publicId, storefrontPublicId: storefront.publicId },
+          paymentConfig,
+        )
+      ) {
+        throw new CheckoutPaymentError(
+          UNREGISTERED_STOREFRONT_CHECKOUT_MESSAGE,
+          403,
+          "storefrontPublicId",
+        );
+      }
+
       const quote = quoteRow.snapshot as CheckoutQuoteResponse;
 
       if (quote.totalMinor <= 0) {
@@ -498,12 +525,6 @@ export async function createAuthenticatedPaymentAttempt(
           "quotePublicId",
         );
       }
-
-      const [tenant] = await tx
-        .select({ publicId: tenants.publicId })
-        .from(tenants)
-        .where(eq(tenants.id, accountContext.tenantId))
-        .limit(1);
 
       const pilotMerchant = tenant
         ? selectPilotMerchantForCheckout(
@@ -596,6 +617,23 @@ export async function createAuthenticatedPaymentAttempt(
         };
       }
 
+      let legacyRedirect;
+      try {
+        legacyRedirect = resolveLegacyCheckoutRedirect(
+          { tenantPublicId: tenant?.publicId, storefrontPublicId: storefront.publicId },
+          { returnUrl, cancelUrl },
+          env,
+        );
+      } catch (error) {
+        if (error instanceof LegacyRedirectUnavailableError) {
+          throw new CheckoutPaymentError(
+            "Payments are temporarily unavailable for this storefront. No payment was taken.",
+            503,
+          );
+        }
+        throw error;
+      }
+
       const providerIdempotencyKey = `${accountContext.tenantId}:${operationId}`;
 
       const [attemptRow] = await tx
@@ -613,8 +651,8 @@ export async function createAuthenticatedPaymentAttempt(
           currency: quote.currency,
           quoteSnapshot: quote,
           providerIdempotencyKey,
-          returnUrl,
-          cancelUrl,
+          returnUrl: legacyRedirect.returnUrl,
+          cancelUrl: legacyRedirect.cancelUrl,
           processingOwner: LEGACY_QOS_OWNER,
           businessPaymentKey: buildLegacyBusinessPaymentKey(paymentAttemptPublicId),
         })
@@ -629,6 +667,7 @@ export async function createAuthenticatedPaymentAttempt(
         paymentAttemptPublicId: attemptRow.publicId,
         quote,
         providerIdempotencyKey,
+        legacyRedirect,
       };
     },
   );
@@ -703,8 +742,8 @@ export async function createAuthenticatedPaymentAttempt(
       tenantId: accountContext.tenantId,
       customerUserId: accountContext.customerUserId,
       quote: pendingAttempt.quote,
-      returnUrl,
-      cancelUrl,
+      returnUrl: pendingAttempt.legacyRedirect.returnUrl,
+      cancelUrl: pendingAttempt.legacyRedirect.cancelUrl,
       idempotencyKey: pendingAttempt.providerIdempotencyKey,
     });
   } catch {
@@ -733,7 +772,7 @@ export async function createAuthenticatedPaymentAttempt(
       providerMode: paymentConfig.stripeSecretKey ? "sandbox" : "fixture",
       handoff: {
         kind: paymentConfig.stripeSecretKey ? "hosted_checkout_url" : "fixture",
-        url: returnUrl,
+        url: pendingAttempt.legacyRedirect.returnUrl,
         sessionId: `unknown_${pendingAttempt.paymentAttemptPublicId}`,
         isLabelledFixture: !paymentConfig.stripeSecretKey,
       },

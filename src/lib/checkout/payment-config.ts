@@ -15,6 +15,8 @@ export type CheckoutPaymentConfig = {
   stripeApiVersion: string;
   fixtureWebhookSecret?: string;
   usesServerChosenCheckoutUrls: boolean;
+  /** CHECKOUT_PAYMENT_RETURN_BASE_URL is set, so client paths resolve against a configured storefront. */
+  usesConfiguredReturnBaseUrl: boolean;
 };
 
 export class CheckoutPaymentConfigError extends Error {
@@ -93,8 +95,9 @@ export function readCheckoutPaymentConfig(
   const mode = parseMode(source);
   const currency = parseCurrency(source);
 
+  const configuredReturnBaseUrl = source.CHECKOUT_PAYMENT_RETURN_BASE_URL?.trim();
   const returnBaseUrl =
-    source.CHECKOUT_PAYMENT_RETURN_BASE_URL?.trim() ||
+    configuredReturnBaseUrl ||
     source.BETTER_AUTH_URL?.trim() ||
     "http://localhost:3000";
 
@@ -127,7 +130,19 @@ export function readCheckoutPaymentConfig(
     usesServerChosenCheckoutUrls: Boolean(
       stripeCheckoutSuccessUrl && stripeCheckoutCancelUrl,
     ),
+    usesConfiguredReturnBaseUrl: Boolean(configuredReturnBaseUrl),
   };
+}
+
+/**
+ * The server-wide success/cancel URLs and the configured return base each
+ * point at one storefront (Quotes on the deployed API). Without either, the
+ * redirect comes back to the QOS app itself.
+ */
+export function redirectsToConfiguredStorefront(
+  config: Pick<CheckoutPaymentConfig, "usesServerChosenCheckoutUrls" | "usesConfiguredReturnBaseUrl">,
+) {
+  return config.usesServerChosenCheckoutUrls || config.usesConfiguredReturnBaseUrl;
 }
 
 export function resolveCheckoutRedirectUrls(

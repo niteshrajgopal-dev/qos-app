@@ -14,6 +14,12 @@ export type PaymentsMerchantMapping = {
   storefrontPublicId: string;
   /** Null permits any branch already bound to the storefront. */
   locationPublicIds: readonly string[] | null;
+  /**
+   * Where legacy QOS Stripe checkouts return. `server_checkout_urls` keeps the
+   * server-wide STRIPE_CHECKOUT_* URLs (they are the Quotes storefront's);
+   * `storefront_urls` uses this store's own return and cancel URLs.
+   */
+  legacyRedirect: "server_checkout_urls" | "storefront_urls";
   env: {
     pilotFlag: string;
     merchantReference: string;
@@ -41,6 +47,7 @@ export const PAYMENTS_MERCHANT_MAPPINGS: Readonly<
     tenantPublicId: QUOTES_TENANT_PUBLIC_ID,
     storefrontPublicId: QUOTES_STOREFRONT_PUBLIC_ID,
     locationPublicIds: null,
+    legacyRedirect: "server_checkout_urls",
     env: envNames("QUOTES"),
   }),
   azur: Object.freeze({
@@ -48,6 +55,7 @@ export const PAYMENTS_MERCHANT_MAPPINGS: Readonly<
     tenantPublicId: "ten_azur-caf_4a4b1b59",
     storefrontPublicId: "stf_azur_08f83237",
     locationPublicIds: Object.freeze(["loc_al-warqaa_a8e66638"]),
+    legacyRedirect: "storefront_urls",
     env: envNames("AZUR"),
   }),
 });
@@ -154,21 +162,46 @@ export function readPaymentsServiceApiConfig(
     );
   }
 
-  const allowedRedirectHosts = (
-    read(source, "PAYMENTS_SERVICE_ALLOWED_REDIRECT_HOSTS") ?? "checkout.stripe.com"
-  )
-    .split(",")
-    .map((host) => host.trim().toLowerCase())
-    .filter(Boolean);
-
   return {
     mode: "sandbox",
     baseUrl: baseUrl.origin,
     tokenScope,
     applicationId,
-    allowedRedirectHosts,
+    allowedRedirectHosts: readAllowedRedirectHosts(source),
     requestTimeoutMs: 8_000,
   };
+}
+
+export function readAllowedRedirectHosts(source: EnvSource = process.env): string[] {
+  return (read(source, "PAYMENTS_SERVICE_ALLOWED_REDIRECT_HOSTS") ?? "checkout.stripe.com")
+    .split(",")
+    .map((host) => host.trim().toLowerCase())
+    .filter(Boolean);
+}
+
+/** The store's own return and cancel URLs, set by the operator on the API container. */
+export function readStorefrontReturnUrls(
+  key: PaymentsMerchantKey,
+  source: EnvSource = process.env,
+): { returnUrl: string; cancelUrl: string } {
+  const mapping = PAYMENTS_MERCHANT_MAPPINGS[key];
+  const returnUrl = read(source, mapping.env.returnUrl);
+  const cancelUrl = read(source, mapping.env.cancelUrl);
+  if (!returnUrl || !cancelUrl) {
+    throw new PaymentsServiceConfigError(
+      `${mapping.env.returnUrl} and ${mapping.env.cancelUrl} are required.`,
+    );
+  }
+
+  const parsedReturn = parseHttpsOrigin(returnUrl, mapping.env.returnUrl);
+  const parsedCancel = parseHttpsOrigin(cancelUrl, mapping.env.cancelUrl);
+  if (parsedReturn.origin !== parsedCancel.origin) {
+    throw new PaymentsServiceConfigError(
+      `${mapping.env.returnUrl} and ${mapping.env.cancelUrl} must share the storefront origin.`,
+    );
+  }
+
+  return { returnUrl, cancelUrl };
 }
 
 export function readPaymentsMerchantRuntime(
@@ -183,21 +216,7 @@ export function readPaymentsMerchantRuntime(
     );
   }
 
-  const returnUrl = read(source, mapping.env.returnUrl);
-  const cancelUrl = read(source, mapping.env.cancelUrl);
-  if (!returnUrl || !cancelUrl) {
-    throw new PaymentsServiceConfigError(
-      `${mapping.env.returnUrl} and ${mapping.env.cancelUrl} are required.`,
-    );
-  }
-
-  const returnOrigin = parseHttpsOrigin(returnUrl, mapping.env.returnUrl).origin;
-  const cancelOrigin = parseHttpsOrigin(cancelUrl, mapping.env.cancelUrl).origin;
-  if (returnOrigin !== cancelOrigin) {
-    throw new PaymentsServiceConfigError(
-      `${mapping.env.returnUrl} and ${mapping.env.cancelUrl} must share the storefront origin.`,
-    );
-  }
+  const { returnUrl, cancelUrl } = readStorefrontReturnUrls(key, source);
 
   // Events carry the Payments merchant UUID, not the external reference sent at create.
   const eventMerchantId = read(source, mapping.env.eventMerchantId)?.toLowerCase();
@@ -258,6 +277,20 @@ export function findMerchantMappingByTenant(
  * store's pilot flag is on and the tenant, storefront and branch all match the
  * server-side mapping.
  */
+/**
+ * A storefront is registered only when both its tenant and its storefront
+ * match a mapping entry; a storefront ID reused by another tenant is not.
+ * Registered storefronts are the ones with approved return and cancel URLs of
+ * their own.
+ */
+export function findRegisteredStorefrontMapping(input: {
+  tenantPublicId: string;
+  storefrontPublicId: string;
+}): PaymentsMerchantMapping | null {
+  const mapping = findMerchantMappingByTenant(input.tenantPublicId);
+  return mapping && mapping.storefrontPublicId === input.storefrontPublicId ? mapping : null;
+}
+
 export function selectPilotMerchantForCheckout(
   input: {
     tenantPublicId: string;
@@ -266,12 +299,8 @@ export function selectPilotMerchantForCheckout(
   },
   source: EnvSource = process.env,
 ): PaymentsMerchantMapping | null {
-  const mapping = findMerchantMappingByTenant(input.tenantPublicId);
+  const mapping = findRegisteredStorefrontMapping(input);
   if (!mapping || !isPaymentsPilotEnabled(mapping.key, source)) {
-    return null;
-  }
-
-  if (mapping.storefrontPublicId !== input.storefrontPublicId) {
     return null;
   }
 

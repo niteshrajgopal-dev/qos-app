@@ -14,7 +14,8 @@ const nextConfig: NextConfig = {
   output: "standalone",
   poweredByHeader: false,
   // Native PDF rasterization (@napi-rs/canvas, pdfjs-dist) runs only on the API upload path.
-  serverExternalPackages: ["@napi-rs/canvas", "pdfjs-dist"],
+  // unzipper lazily requires the optional @aws-sdk/client-s3 for an S3 helper exceljs never calls.
+  serverExternalPackages: ["@napi-rs/canvas", "pdfjs-dist", "unzipper"],
   outputFileTracingIncludes: {
     "/api/tenants/*/catalogue/menu-extraction/upload": [
       "./node_modules/pdfjs-dist/legacy/build/pdf.worker.mjs",
