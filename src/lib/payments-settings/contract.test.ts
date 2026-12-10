@@ -404,15 +404,30 @@ describe("public storefront payment settings (QOS-243)", () => {
     expect(published.checkoutCopy.arabicPendingApproval).toContain("status.pending.title");
   });
 
-  it("marks exactly the copy that has no approved Arabic", () => {
+  it("has approved Arabic for every default copy entry", () => {
     const pending = Object.entries(defaultCheckoutCopy())
       .filter(([, entry]) => entry.ar === null)
       .map(([key]) => key);
-    expect(pending).toEqual([
-      "action.continueToPayment",
-      "action.retry",
-      "error.paymentsUnavailable",
-      "error.storefrontNotRegistered",
-    ]);
+    expect(pending).toEqual([]);
+  });
+
+  it("fits the approved Arabic within each entry's length limit", () => {
+    for (const [key, entry] of Object.entries(defaultCheckoutCopy())) {
+      expect(entry.ar?.length ?? 0, key).toBeLessThanOrEqual(entry.maxLength);
+    }
+  });
+
+  it("clears the approved Arabic action when a tenant rewords its English", () => {
+    const binding = resolveOperatorPaymentBinding(QUOTES, QUOTES_ENV);
+    const tenant = validateTenantPaymentSettings(
+      {
+        ...defaultTenantPaymentSettings(),
+        checkoutCopy: { overrides: { "action.retry": { en: "Retry payment" } } },
+      },
+      binding.operator.capabilities,
+    );
+    const published = toPublicStorefrontPaymentSettings(document(binding, tenant), context);
+    expect(published.checkoutCopy.entries["action.retry"]).toMatchObject({ en: "Retry payment", ar: null });
+    expect(published.checkoutCopy.arabicPendingApproval).toEqual(["action.retry"]);
   });
 });

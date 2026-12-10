@@ -152,11 +152,21 @@ describe("storefront payment fixtures (QOS-243)", () => {
         .map(([key]) => key)
         .sort(),
     );
-    expect(arabicPendingApproval.sort()).toEqual([
-      "action.continueToPayment",
-      "action.retry",
-      "error.paymentsUnavailable",
-      "error.storefrontNotRegistered",
-    ]);
+    expect(arabicPendingApproval).toEqual([]);
+  });
+
+  it("publishes the Arabic approved for the checkout actions and errors verbatim", () => {
+    const fixture = readFixture("quotes.json") as {
+      public: { withPaymentsService: { checkoutCopy: { entries: Record<string, { ar: string | null }> } } };
+    };
+    const { entries } = fixture.public.withPaymentsService.checkoutCopy;
+    expect(entries["action.continueToPayment"].ar).toBe("المتابعة إلى الدفع");
+    expect(entries["action.retry"].ar).toBe("إعادة المحاولة");
+    expect(entries["error.paymentsUnavailable"].ar).toBe(
+      "خدمة الدفع غير متاحة مؤقتًا في هذا المتجر. لم يُخصم أي مبلغ.",
+    );
+    expect(entries["error.storefrontNotRegistered"].ar).toBe(
+      "الدفع غير متاح في هذا المتجر بعد. لم يُخصم أي مبلغ.",
+    );
   });
 });

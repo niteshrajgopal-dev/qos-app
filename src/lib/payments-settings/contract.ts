@@ -189,7 +189,8 @@ function announceFor(status: CheckoutPaymentOutcomeStatus): CheckoutCopyEntry["a
 /**
  * Status titles and bodies reuse the approved English and Arabic outcome
  * messages. Sandbox bodies carry the "no real charge" disclosure, so they are
- * not tenant-editable. Entries with `ar: null` have no approved Arabic yet.
+ * not tenant-editable. Entries with `ar: null` have no approved Arabic yet;
+ * the action and error Arabic was approved on QOS-243.
  */
 export function defaultCheckoutCopy(): Record<CheckoutCopyKey, CheckoutCopyEntry> {
   const copy = {} as Record<CheckoutCopyKey, CheckoutCopyEntry>;
@@ -214,28 +215,28 @@ export function defaultCheckoutCopy(): Record<CheckoutCopyKey, CheckoutCopyEntry
 
   copy["action.continueToPayment"] = {
     en: "Continue to payment",
-    ar: null,
+    ar: "المتابعة إلى الدفع",
     announce: "none",
     maxLength: ACTION_MAX,
     tenantEditable: true,
   };
   copy["action.retry"] = {
     en: "Try again",
-    ar: null,
+    ar: "إعادة المحاولة",
     announce: "none",
     maxLength: ACTION_MAX,
     tenantEditable: true,
   };
   copy["error.paymentsUnavailable"] = {
     en: "Payments are temporarily unavailable for this storefront. No payment was taken.",
-    ar: null,
+    ar: "خدمة الدفع غير متاحة مؤقتًا في هذا المتجر. لم يُخصم أي مبلغ.",
     announce: "assertive",
     maxLength: BODY_MAX,
     tenantEditable: false,
   };
   copy["error.storefrontNotRegistered"] = {
     en: UNREGISTERED_STOREFRONT_CHECKOUT_MESSAGE,
-    ar: null,
+    ar: "الدفع غير متاح في هذا المتجر بعد. لم يُخصم أي مبلغ.",
     announce: "assertive",
     maxLength: BODY_MAX,
     tenantEditable: false,

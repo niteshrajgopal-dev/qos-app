@@ -247,31 +247,26 @@
           },
           "action.continueToPayment": {
             "en": "Continue to payment",
-            "ar": null,
+            "ar": "المتابعة إلى الدفع",
             "announce": "none"
           },
           "action.retry": {
             "en": "Try again",
-            "ar": null,
+            "ar": "إعادة المحاولة",
             "announce": "none"
           },
           "error.paymentsUnavailable": {
             "en": "Payments are temporarily unavailable for this storefront. No payment was taken.",
-            "ar": null,
+            "ar": "خدمة الدفع غير متاحة مؤقتًا في هذا المتجر. لم يُخصم أي مبلغ.",
             "announce": "assertive"
           },
           "error.storefrontNotRegistered": {
             "en": "Checkout is not available for this storefront yet. No payment was taken.",
-            "ar": null,
+            "ar": "الدفع غير متاح في هذا المتجر بعد. لم يُخصم أي مبلغ.",
             "announce": "assertive"
           }
         },
-        "arabicPendingApproval": [
-          "action.continueToPayment",
-          "action.retry",
-          "error.paymentsUnavailable",
-          "error.storefrontNotRegistered"
-        ]
+        "arabicPendingApproval": []
       },
       "branding": {
         "buttonBackground": "#2F2322",
@@ -426,31 +421,26 @@
           },
           "action.continueToPayment": {
             "en": "Continue to payment",
-            "ar": null,
+            "ar": "المتابعة إلى الدفع",
             "announce": "none"
           },
           "action.retry": {
             "en": "Try again",
-            "ar": null,
+            "ar": "إعادة المحاولة",
             "announce": "none"
           },
           "error.paymentsUnavailable": {
             "en": "Payments are temporarily unavailable for this storefront. No payment was taken.",
-            "ar": null,
+            "ar": "خدمة الدفع غير متاحة مؤقتًا في هذا المتجر. لم يُخصم أي مبلغ.",
             "announce": "assertive"
           },
           "error.storefrontNotRegistered": {
             "en": "Checkout is not available for this storefront yet. No payment was taken.",
-            "ar": null,
+            "ar": "الدفع غير متاح في هذا المتجر بعد. لم يُخصم أي مبلغ.",
             "announce": "assertive"
           }
         },
-        "arabicPendingApproval": [
-          "action.continueToPayment",
-          "action.retry",
-          "error.paymentsUnavailable",
-          "error.storefrontNotRegistered"
-        ]
+        "arabicPendingApproval": []
       },
       "branding": {
         "buttonBackground": "#2F2322",
