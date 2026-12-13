@@ -8,6 +8,7 @@ import {
   staffAuthUsers,
   staffAuthVerifications,
 } from "@/db/schema";
+import { staffVerificationPlugin } from "@/lib/staff/verification";
 import { readStaffAuthConfig } from "@/lib/staff/config";
 
 type StaffAuth = ReturnType<typeof betterAuth>;
@@ -20,6 +21,7 @@ export function getStaffAuth(): StaffAuth {
   }
 
   const config = readStaffAuthConfig();
+  const verification = staffVerificationPlugin();
 
   staffAuthInstance = betterAuth({
     secret: config.secret,
@@ -47,18 +49,18 @@ export function getStaffAuth(): StaffAuth {
       enabled: true,
       requireEmailVerification: true,
     },
+    // Retire previously logged link tokens. Existing verified sign-ins
+    // continue to work even if the delivery service is not configured.
+    disabledPaths: [
+      "/verify-email",
+      "/send-verification-email",
+      ...(!verification ? ["/sign-up/email"] : []),
+    ],
+    plugins: verification ? [verification] : [],
     emailVerification: {
       sendOnSignUp: true,
-      sendVerificationEmail: async ({ user, url }) => {
-        console.info(
-          JSON.stringify({
-            type: "staff_email_verification",
-            userId: user.id,
-            email: user.email,
-            url,
-          }),
-        );
-      },
+      sendOnSignIn: true,
+      autoSignInAfterVerification: false,
     },
     socialProviders: {
       ...(config.googleClientId && config.googleClientSecret

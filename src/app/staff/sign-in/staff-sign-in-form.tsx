@@ -9,12 +9,18 @@ import { staffUiCopy } from "@/lib/staff/locale";
 import { resolveStaffDestinationAfterSignIn } from "@/lib/staff/post-sign-in";
 import { fetchStaffSession } from "@/lib/staff/staff-session-client";
 
-type AuthMode = "sign-in" | "sign-up";
+type AuthMode = "sign-in" | "sign-up" | "verify";
+const endpoints = {
+  "sign-up": "/api/staff-auth/sign-up/email",
+  "sign-in": "/api/staff-auth/sign-in/email",
+  verify: "/api/staff-auth/email-otp/verify-email",
+};
 
 export function StaffSignInForm() {
   const router = useRouter();
   const { locale, setLocale } = useStaffLocale();
   const [mode, setMode] = useState<AuthMode>("sign-in");
+  const [otp, setOtp] = useState("");
   const [form, setForm] = useState({
     name: "",
     email: "",
@@ -27,7 +33,9 @@ export function StaffSignInForm() {
   useEffect(() => {
     fetchStaffSession().then((result) => {
       if (result.ok) {
-        router.replace(resolveStaffDestinationAfterSignIn(result.data.memberships));
+        router.replace(
+          resolveStaffDestinationAfterSignIn(result.data.memberships),
+        );
       }
     });
   }, [router]);
@@ -37,7 +45,17 @@ export function StaffSignInForm() {
     if (!session.ok) {
       throw new Error(session.error);
     }
-    router.replace(resolveStaffDestinationAfterSignIn(session.data.memberships));
+    router.replace(
+      resolveStaffDestinationAfterSignIn(session.data.memberships),
+    );
+  }
+
+  function changeMode(next: AuthMode) {
+    setOtp("");
+    setForm((current) => ({ ...current, password: "" }));
+    setMessage(null);
+    setError(null);
+    setMode(next);
   }
 
   async function handleSubmit(event: React.FormEvent) {
@@ -46,48 +64,48 @@ export function StaffSignInForm() {
     setError(null);
     setMessage(null);
 
-    const endpoint =
-      mode === "sign-in"
-        ? "/api/staff-auth/sign-in/email"
-        : "/api/staff-auth/sign-up/email";
-
+    const email = form.email.trim();
     const body =
-      mode === "sign-in"
-        ? {
-            email: form.email,
-            password: form.password,
-            rememberMe: true,
-          }
-        : {
-            name: form.name,
-            email: form.email,
-            password: form.password,
-          };
+      mode === "verify"
+        ? { email, otp }
+        : mode === "sign-in"
+          ? { email, password: form.password, rememberMe: true }
+          : { name: form.name, email, password: form.password };
 
     try {
-      const response = await fetch(endpoint, {
+      const response = await fetch(endpoints[mode], {
         method: "POST",
         credentials: "include",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       });
+      const payload = await response.json().catch(() => ({}));
 
-      const raw = await response.text();
-      const payload = (
-        raw
-          ? (JSON.parse(raw) as { error?: string; message?: string })
-          : {}
-      ) as { error?: string; message?: string };
-
+      if (
+        (mode === "sign-up" && response.ok) ||
+        (mode === "sign-in" && payload?.code === "EMAIL_NOT_VERIFIED")
+      ) {
+        changeMode("verify");
+        setMessage(
+          "Check your work email for an eight-digit code. It expires in five minutes. Sign in again to request another code.",
+        );
+        return;
+      }
       if (!response.ok) {
+        if (response.status === 404 || response.status >= 500) {
+          throw new Error(
+            "Staff authentication is unavailable. Please contact your operator.",
+          );
+        }
         throw new Error(
-          payload.error ?? payload.message ?? "Staff authentication failed.",
+          mode === "verify"
+            ? "Verification failed. Check the code or sign in again for a new one."
+            : (payload?.message ?? "Staff authentication failed."),
         );
       }
-
-      if (mode === "sign-up") {
-        setMessage("Account created. Verify email in local logs, then sign in.");
-        setMode("sign-in");
+      if (mode === "verify") {
+        changeMode("sign-in");
+        setMessage("Email verified. Sign in to request access.");
         return;
       }
 
@@ -116,7 +134,9 @@ export function StaffSignInForm() {
         >
           {staffUiCopy(locale, "signInTitle")}
         </h2>
-        <p style={{ fontSize: 14, color: "var(--text-secondary)", marginTop: 6 }}>
+        <p
+          style={{ fontSize: 14, color: "var(--text-secondary)", marginTop: 6 }}
+        >
           {staffUiCopy(locale, "signInSubtitle")}
         </p>
       </div>
@@ -138,12 +158,15 @@ export function StaffSignInForm() {
         ) : null}
 
         <label className="qos-field" htmlFor="staff-email">
-          <span className="qos-field-label">{staffUiCopy(locale, "workEmail")}</span>
+          <span className="qos-field-label">
+            {staffUiCopy(locale, "workEmail")}
+          </span>
           <input
             id="staff-email"
             type="email"
             className="qos-input"
             autoComplete="username"
+            readOnly={mode === "verify"}
             value={form.email}
             onChange={(event) =>
               setForm((current) => ({ ...current, email: event.target.value }))
@@ -152,21 +175,45 @@ export function StaffSignInForm() {
           />
         </label>
 
-        <label className="qos-field" htmlFor="staff-password">
-          <span className="qos-field-label">{staffUiCopy(locale, "password")}</span>
-          <input
-            id="staff-password"
-            type="password"
-            className="qos-input"
-            autoComplete={mode === "sign-in" ? "current-password" : "new-password"}
-            value={form.password}
-            onChange={(event) =>
-              setForm((current) => ({ ...current, password: event.target.value }))
-            }
-            required
-            minLength={8}
-          />
-        </label>
+        {mode === "verify" ? (
+          <label className="qos-field" htmlFor="staff-otp">
+            <span className="qos-field-label">Verification code</span>
+            <input
+              id="staff-otp"
+              className="qos-input"
+              autoComplete="one-time-code"
+              inputMode="numeric"
+              pattern="[0-9]{8}"
+              maxLength={8}
+              value={otp}
+              onChange={(event) => setOtp(event.target.value)}
+              required
+            />
+          </label>
+        ) : (
+          <label className="qos-field" htmlFor="staff-password">
+            <span className="qos-field-label">
+              {staffUiCopy(locale, "password")}
+            </span>
+            <input
+              id="staff-password"
+              type="password"
+              className="qos-input"
+              autoComplete={
+                mode === "sign-in" ? "current-password" : "new-password"
+              }
+              value={form.password}
+              onChange={(event) =>
+                setForm((current) => ({
+                  ...current,
+                  password: event.target.value,
+                }))
+              }
+              required
+              minLength={8}
+            />
+          </label>
+        )}
 
         <button
           type="submit"
@@ -177,7 +224,11 @@ export function StaffSignInForm() {
           data-loading={busy || undefined}
           disabled={busy}
         >
-          {mode === "sign-in" ? staffUiCopy(locale, "continue") : "Create account"}
+          {mode === "verify"
+            ? "Verify email"
+            : mode === "sign-in"
+              ? staffUiCopy(locale, "continue")
+              : "Create account"}
         </button>
       </form>
 
@@ -218,7 +269,8 @@ export function StaffSignInForm() {
             className="qos-btn"
             data-variant="ghost"
             data-size="sm"
-            onClick={() => setMode("sign-up")}
+            disabled={busy}
+            onClick={() => changeMode("sign-up")}
           >
             Create a local staff account
           </button>
@@ -228,7 +280,8 @@ export function StaffSignInForm() {
             className="qos-btn"
             data-variant="ghost"
             data-size="sm"
-            onClick={() => setMode("sign-in")}
+            disabled={busy}
+            onClick={() => changeMode("sign-in")}
           >
             Back to sign in
           </button>
