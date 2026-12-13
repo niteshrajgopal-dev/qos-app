@@ -65,10 +65,11 @@ const FORBIDDEN_CLIENT_FIELDS = [
   "provider",
 ] as const;
 
-const ACTIVE_PAYMENT_STATUSES = [
+const BLOCKING_PAYMENT_STATUSES = [
   "pending",
   "provider_handoff",
   "unknown",
+  "succeeded",
 ] as const;
 
 export class CheckoutPaymentError extends Error {
@@ -390,6 +391,9 @@ export async function createAuthenticatedPaymentAttempt(
         );
       }
 
+      // Separate tabs can have distinct quotes for one basket version. Lock
+      // their common basket until the attempt is reserved, before any I/O
+      // with either processor.
       const [basket] = await tx
         .select()
         .from(storefrontCustomerBaskets)
@@ -397,9 +401,11 @@ export async function createAuthenticatedPaymentAttempt(
           and(
             eq(storefrontCustomerBaskets.tenantId, accountContext.tenantId),
             eq(storefrontCustomerBaskets.id, quoteRow.basketId),
+            eq(storefrontCustomerBaskets.customerUserId, accountContext.customerUserId),
           ),
         )
-        .limit(1);
+        .limit(1)
+        .for("update");
 
       if (!basket || basket.status !== "active") {
         throw new CheckoutPaymentError("Basket not found.", 404);
@@ -486,26 +492,32 @@ export async function createAuthenticatedPaymentAttempt(
         quote,
       );
 
+      // A flag change must never reopen a paid quote, including a legacy
+      // checkout that completed while this storefront was on Payments.
       const [conflictingAttempt] = await tx
         .select({
           id: storefrontCheckoutPaymentAttempts.id,
+          quoteId: storefrontCheckoutPaymentAttempts.quoteId,
+          status: storefrontCheckoutPaymentAttempts.status,
           processingOwner: storefrontCheckoutPaymentAttempts.processingOwner,
-          customerUserId: storefrontCheckoutPaymentAttempts.customerUserId,
         })
         .from(storefrontCheckoutPaymentAttempts)
+        .innerJoin(
+          storefrontCheckoutQuotes,
+          and(
+            eq(storefrontCheckoutQuotes.tenantId, storefrontCheckoutPaymentAttempts.tenantId),
+            eq(storefrontCheckoutQuotes.id, storefrontCheckoutPaymentAttempts.quoteId),
+          ),
+        )
         .where(
           and(
             eq(storefrontCheckoutPaymentAttempts.tenantId, accountContext.tenantId),
-            eq(storefrontCheckoutPaymentAttempts.quoteId, quoteRow.id),
+            eq(storefrontCheckoutPaymentAttempts.customerUserId, accountContext.customerUserId),
+            eq(storefrontCheckoutPaymentAttempts.basketId, basket.id),
+            eq(storefrontCheckoutQuotes.basketVersion, quoteRow.basketVersion),
             or(
-              inArray(
-                storefrontCheckoutPaymentAttempts.status,
-                [...ACTIVE_PAYMENT_STATUSES],
-              ),
-              and(
-                eq(storefrontCheckoutPaymentAttempts.status, "succeeded"),
-                eq(storefrontCheckoutPaymentAttempts.processingOwner, PAYMENTS_SERVICE_OWNER),
-              ),
+              inArray(storefrontCheckoutPaymentAttempts.status, [...BLOCKING_PAYMENT_STATUSES]),
+              eq(storefrontCheckoutPaymentAttempts.needsReconciliation, true),
             ),
           ),
         )
@@ -513,14 +525,16 @@ export async function createAuthenticatedPaymentAttempt(
 
       if (
         conflictingAttempt?.processingOwner === PAYMENTS_SERVICE_OWNER &&
-        conflictingAttempt.customerUserId === accountContext.customerUserId
+        conflictingAttempt.quoteId === quoteRow.id
       ) {
         return { owner: "resume" as const, attemptId: conflictingAttempt.id };
       }
 
       if (conflictingAttempt) {
         throw new CheckoutPaymentError(
-          "An active payment attempt already exists for this quote.",
+          conflictingAttempt.status === "succeeded"
+            ? "This basket has already been paid for."
+            : "A payment for this basket is still being confirmed. Check its status before trying again.",
           409,
           "quotePublicId",
         );
@@ -540,26 +554,6 @@ export async function createAuthenticatedPaymentAttempt(
       const paymentAttemptPublicId = generatePaymentAttemptPublicId();
 
       if (pilotMerchant && tenant) {
-        const [paidLegacyAttempt] = await tx
-          .select({ id: storefrontCheckoutPaymentAttempts.id })
-          .from(storefrontCheckoutPaymentAttempts)
-          .where(
-            and(
-              eq(storefrontCheckoutPaymentAttempts.tenantId, accountContext.tenantId),
-              eq(storefrontCheckoutPaymentAttempts.quoteId, quoteRow.id),
-              eq(storefrontCheckoutPaymentAttempts.status, "succeeded"),
-            ),
-          )
-          .limit(1);
-
-        if (paidLegacyAttempt) {
-          throw new CheckoutPaymentError(
-            "This checkout quote has already been paid.",
-            409,
-            "quotePublicId",
-          );
-        }
-
         if (quote.currency !== "AED") {
           throw new CheckoutPaymentError(
             "Payments pilot checkout requires an AED quote.",
@@ -757,6 +751,8 @@ export async function createAuthenticatedPaymentAttempt(
         .where(
           and(
             eq(storefrontCheckoutPaymentAttempts.tenantId, accountContext.tenantId),
+            // A verified callback can win the race with a lost create response.
+            eq(storefrontCheckoutPaymentAttempts.status, "pending"),
             eq(
               storefrontCheckoutPaymentAttempts.publicId,
               pendingAttempt.paymentAttemptPublicId,
@@ -789,16 +785,8 @@ export async function createAuthenticatedPaymentAttempt(
     );
   }
 
-  const response = buildPaymentAttemptResponse({
-    paymentAttemptPublicId: pendingAttempt.paymentAttemptPublicId,
-    status: "provider_handoff",
-    quote: pendingAttempt.quote,
-    providerMode: providerResult.providerMode,
-    handoff: providerResult.handoff,
-  });
-
-  await withTenantContext(db, accountContext.tenantId, async (tx) => {
-    await tx
+  const [opened] = await withTenantContext(db, accountContext.tenantId, (tx) =>
+    tx
       .update(storefrontCheckoutPaymentAttempts)
       .set({
         status: "provider_handoff",
@@ -810,12 +798,26 @@ export async function createAuthenticatedPaymentAttempt(
       .where(
         and(
           eq(storefrontCheckoutPaymentAttempts.tenantId, accountContext.tenantId),
+          eq(storefrontCheckoutPaymentAttempts.status, "pending"),
           eq(
             storefrontCheckoutPaymentAttempts.publicId,
             pendingAttempt.paymentAttemptPublicId,
           ),
         ),
-      );
+      )
+      .returning({ id: storefrontCheckoutPaymentAttempts.id }),
+  );
+
+  // If a callback already settled the payment, send the customer to status
+  // instead of re-opening the provider session.
+  const response = buildPaymentAttemptResponse({
+    paymentAttemptPublicId: pendingAttempt.paymentAttemptPublicId,
+    status: opened ? "provider_handoff" : "pending",
+    quote: pendingAttempt.quote,
+    providerMode: providerResult.providerMode,
+    handoff: opened
+      ? providerResult.handoff
+      : { ...providerResult.handoff, url: pendingAttempt.legacyRedirect.returnUrl },
   });
 
   return persistPaymentOperation(

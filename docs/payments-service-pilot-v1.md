@@ -84,6 +84,19 @@ Payments-side options, only after the QOS flag:
 
 Rollback never touches the other store or legacy attempts. To roll back the code, deploy the previous image only after both flags are off and no service attempt is unresolved. Migration 0067 is additive and the old image writes legacy attempts through the column default.
 
+### QOS-222 rollback rehearsal
+
+One signed-in customer's basket version represents one purchase within a tenant. A second tab can obtain another quote for the same basket version. QOS locks the basket while reserving the attempt, then releases the lock before contacting either provider. A different quote cannot replace an unresolved, flagged or successful payment for that version. The create route returns HTTP 409 with field `quotePublicId`. Recover the original payment through the customer's scoped status or latest-return route. A confirmed cancellation, expiry or failure without a reconciliation flag permits another attempt. Editing the basket creates a new version.
+
+Reproduce the integration checks using the disposable PostgreSQL 16 database from CI. The suite resets the QOS schema, so both database URLs must point to that isolated test instance. Run `npm test -- src/lib/payments-service/payments-pilot.test.ts -t "per-store rollback"`. The tests exercise the real QOS routes, signature verifiers, database and refund routing with simulated Payments and Stripe responses.
+
+For a separate provider-backed rehearsal, use an isolated sandbox with its own database, test credentials and callback destinations. Never direct these callbacks to the shared pilot.
+
+1. Start a legacy checkout and leave it open. Enable that store's pilot, start a different checkout through Payments and leave it pending. Record the redacted attempt, owner, amount and currency for each.
+2. Disable just that store's pilot. Preserve its merchant mapping, callback destination and verification keys. Retry each original operation, try a new key and repeat from another tab for the unchanged basket. Check that the original attempts remain the only ones for those purchases. Start a new purchase on each storefront and check that only the selected store has switched to legacy.
+3. Finish both pending checkouts. Delay confirmation of the Payments read and replay both signed callbacks. Check that a timeout leaves the event retryable, that the verified result survives a late create response and that refresh returns the correct attempt. Confirm one provider payment and one QOS success per purchase. Sandbox checkout does not fulfil an order.
+4. Refund each original payment through QOS. Repeat the same refund operation and check for one provider refund per payment and the original owner on each QOS refund. Repeat with the other store selected. Retain redacted timings and counts with the test evidence.
+
 ## QOS-220 inventory (read-only)
 
 Run with the admin connection:
