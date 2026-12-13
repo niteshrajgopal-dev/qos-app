@@ -1,6 +1,8 @@
 import { eq } from "drizzle-orm";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { GET as memberships } from "@/app/api/staff/me/memberships/route";
+import { POST as staffAuthPost } from "@/app/api/staff-auth/[...all]/route";
 import {
   customerAuthUsers,
   staffAuthUsers,
@@ -21,6 +23,7 @@ import {
   requireStaffIdentity,
 } from "@/lib/staff/auth";
 import { getStaffAuth } from "@/lib/staff/auth-server";
+import { signOutStaff } from "@/lib/staff/staff-session-client";
 import {
   buildStaffInvitationExpiry,
   generateStaffInvitationToken,
@@ -159,6 +162,36 @@ integrationDescribe("staff authentication and membership enforcement", () => {
 
     return { token, invitation };
   }
+
+  it("ends only the current staff session through the browser sign-out request", async () => {
+    const email = "switch@example.test";
+    await registerStaff(email, "Password123!", "Switch Accounts");
+    const current = await signInStaff(email, "Password123!");
+    const other = await signInStaff(email, "Password123!");
+    expect((await memberships(current)).status).toBe(200);
+
+    // Pass the actual client request to the routes. Reuse the old cookie on
+    // the follow-up GET to prove it has also been invalidated on the server.
+    const origin = "http://localhost:3000";
+    vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+      const headers = new Headers(init.headers);
+      headers.set("origin", origin);
+      headers.set("cookie", current.headers.get("cookie")!);
+      const request = new Request(origin + path, { ...init, headers });
+      if (path === "/api/staff/me/memberships") return memberships(request);
+      expect(path).toBe("/api/staff-auth/sign-out");
+      const response = await staffAuthPost(request);
+      expect(response.headers.get("set-cookie")).toMatch(/qos-staff\.session_token=;[^,]*Max-Age=0/i);
+      return response;
+    });
+    try {
+      expect(await signOutStaff()).toBe(true);
+      expect((await memberships(current)).status).toBe(401);
+      expect((await memberships(other)).status).toBe(200);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
 
   it("redeems an invitation for a verified staff session and grants membership", async () => {
     const quotes = await createTenantHierarchy(db, quotesTenantFixture());
