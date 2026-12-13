@@ -90,6 +90,8 @@ Two tabs can obtain different quotes for the same customer's basket version. QOS
 
 After success, neither the paid quote nor another tab's quote issued before settlement can start a second payment. A customer who deliberately buys the same items again can obtain a fresh quote after settlement and use the current route. A confirmed cancellation, expiry or failure without a reconciliation flag also permits another attempt.
 
+Retry a refund with its original operation ID. Overlapping requests return the same pending refund. If a submitter stops responding, the same operation can retry after two minutes with the original provider idempotency key. A known timeout can retry immediately. A rejected retry cannot release funds held by an earlier unconfirmed request. A late timeout cannot undo a verified result. QOS releases its database locks before calling the provider.
+
 Reproduce the integration checks using the disposable PostgreSQL 16 database from CI. The suite resets the QOS schema, so both database URLs must point to that isolated test instance. Run `npm test -- src/lib/payments-service/payments-pilot.test.ts -t "per-store rollback"`. The tests exercise the real QOS routes, signature verifiers, database and refund routing with simulated Payments and Stripe responses.
 
 For a separate provider-backed rehearsal, use an isolated sandbox with its own database, test credentials and callback destinations. Never direct these callbacks to the shared pilot.

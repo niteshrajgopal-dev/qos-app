@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import { and, eq } from "drizzle-orm";
+import { and, eq, inArray } from "drizzle-orm";
 import Stripe from "stripe";
 
 import type { DbClient } from "@/db/client";
@@ -64,6 +64,9 @@ export type CheckoutRefundDeps = PaymentsServiceDeps & {
 const FORBIDDEN_FIELDS = ["currency", "provider", "processingOwner", "paymentId"] as const;
 const RESUBMITTABLE = new Set<RefundStatus>(["pending", "unknown", "not_submitted"]);
 const NOT_COUNTED = new Set<RefundStatus>(["failed", "not_submitted"]);
+// A crashed submitter can be replaced with the same provider idempotency key.
+// Keep the reservation in PostgreSQL so retries on other replicas see it.
+const REFUND_SUBMISSION_WINDOW_MS = 120_000;
 
 export const defaultLegacyStripeRefunder: LegacyStripeRefunder = async (input) => {
   const config = readCheckoutPaymentConfig();
@@ -248,7 +251,8 @@ export async function requestCheckoutPaymentRefund(
           eq(storefrontCheckoutPaymentRefunds.operationId, request.operationId),
         ),
       )
-      .limit(1);
+      .limit(1)
+      .for("update");
 
     if (existing) {
       if (existing.requestHash !== requestHash || existing.paymentAttemptId !== attempt.id) {
@@ -259,7 +263,9 @@ export async function requestCheckoutPaymentRefund(
         );
       }
 
-      if (!RESUBMITTABLE.has(existing.status)) {
+      const inFlight = existing.status === "pending" &&
+        Date.now() - existing.updatedAt.getTime() < REFUND_SUBMISSION_WINDOW_MS;
+      if (!RESUBMITTABLE.has(existing.status) || inFlight) {
         return { attempt, refund: existing, tenantPublicId, submit: false };
       }
 
@@ -269,7 +275,20 @@ export async function requestCheckoutPaymentRefund(
         }
       }
 
-      return { attempt, refund: existing, tenantPublicId, submit: true };
+      // Reserve the amount again before releasing the attempt lock. A retry
+      // of a previously unconfirmed request cannot release that reservation.
+      const [reserved] = await tx
+        .update(storefrontCheckoutPaymentRefunds)
+        .set({ status: "pending", updatedAt: new Date() })
+        .where(and(
+          eq(storefrontCheckoutPaymentRefunds.tenantId, input.tenantId),
+          eq(storefrontCheckoutPaymentRefunds.id, existing.id),
+        ))
+        .returning();
+      return {
+        attempt, refund: reserved, tenantPublicId, submit: true,
+        previouslyUnconfirmed: existing.status !== "not_submitted",
+      };
     }
 
     if (attempt.status !== "succeeded") {
@@ -307,11 +326,12 @@ export async function requestCheckoutPaymentRefund(
         amountMinor,
         currency: "AED",
         status: "pending",
+        updatedAt: new Date(),
         requestedBySubject: input.actorSubject,
       })
       .returning();
 
-    return { attempt, refund, tenantPublicId, submit: true };
+    return { attempt, refund, tenantPublicId, submit: true, previouslyUnconfirmed: false };
   });
 
   const { attempt, refund, tenantPublicId } = prepared;
@@ -373,22 +393,33 @@ export async function requestCheckoutPaymentRefund(
           failureReason: null,
         }
       : {
-          status: (submission.kind === "rejected" ? "not_submitted" : "unknown") as RefundStatus,
+          status: (submission.kind === "rejected" && !prepared.previouslyUnconfirmed
+            ? "not_submitted" : "unknown") as RefundStatus,
           failureReason: submission.reason,
         };
 
-  const [updated] = await withTenantContext(db, input.tenantId, (tx) =>
-    tx
+  const updated = await withTenantContext(db, input.tenantId, async (tx) => {
+    const row = and(
+      eq(storefrontCheckoutPaymentRefunds.tenantId, input.tenantId),
+      eq(storefrontCheckoutPaymentRefunds.id, refund.id),
+    );
+    // Only the current submitter can record an uncertain result. A verified
+    // response for the same key can still settle an earlier timeout.
+    const writable = submission.kind === "ok" && submission.value.status !== "unknown"
+      ? inArray(storefrontCheckoutPaymentRefunds.status, ["pending", "unknown"])
+      : and(
+          eq(storefrontCheckoutPaymentRefunds.status, "pending"),
+          eq(storefrontCheckoutPaymentRefunds.updatedAt, refund.updatedAt),
+        );
+    const [saved] = await tx
       .update(storefrontCheckoutPaymentRefunds)
       .set({ ...update, updatedAt: new Date() })
-      .where(
-        and(
-          eq(storefrontCheckoutPaymentRefunds.tenantId, input.tenantId),
-          eq(storefrontCheckoutPaymentRefunds.id, refund.id),
-        ),
-      )
-      .returning(),
-  );
+      .where(and(row, writable))
+      .returning();
+    if (saved) return saved;
+    const [current] = await tx.select().from(storefrontCheckoutPaymentRefunds).where(row).limit(1);
+    return current;
+  });
 
   return toResponse(updated, attempt.publicId);
 }

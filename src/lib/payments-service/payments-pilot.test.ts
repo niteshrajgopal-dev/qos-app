@@ -40,7 +40,7 @@ import {
   reconcileLabelledFixturePaymentOutcome,
 } from "@/lib/checkout/checkout-payment-outcome";
 import { issueAuthenticatedCheckoutQuote } from "@/lib/checkout/checkout-quote";
-import { requestCheckoutPaymentRefund } from "@/lib/checkout/payment-refunds";
+import { requestCheckoutPaymentRefund, type LegacyStripeRefunder } from "@/lib/checkout/payment-refunds";
 import * as stripeProvider from "@/lib/checkout/stripe-provider";
 import { getCustomerAuth } from "@/lib/customer/auth-server";
 import { createPaymentsServiceClient, type PaymentsStatus } from "@/lib/payments-service/client";
@@ -2094,6 +2094,92 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
         },
         20_000,
       );
+
+      it("returns the in-flight Payments refund during rollback and keeps uncertain funds reserved", async () => {
+        const fake = newFake();
+        const { row } = await paidServicePayment(fake);
+        const client = paymentsClient(fake);
+        const operationId = randomUUID();
+        const refund = () => requestCheckoutPaymentRefund(db, {
+          tenantId: quotes.tenantId, actorSubject: quotes.adminSubject, paymentAttemptPublicId: row.publicId,
+          body: { operationId },
+        }, { paymentsClient: client });
+        const submit = vi.spyOn(client, "createRefund")
+          .mockImplementationOnce(async () => {
+            process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "false";
+            expect((await refund()).status).toBe("pending");
+            return { kind: "unknown", reason: "timeout" };
+          })
+          .mockResolvedValueOnce({ kind: "rejected", reason: "unavailable" });
+
+        const first = await refund();
+        expect(first.status).toBe("unknown");
+        expect(submit).toHaveBeenCalledTimes(1);
+        // A rejected retry cannot prove that the earlier request failed.
+        expect(await refund()).toEqual(first);
+        await expect(refundAs(row.publicId, randomUUID(), fake)).rejects.toMatchObject({ statusCode: 409 });
+        expect(await refund()).toMatchObject({ refundPublicId: first.refundPublicId, status: "submitted" });
+        expect(new Set(submit.mock.calls.map(([request]) => request.idempotencyKey)).size).toBe(1);
+        expect(fake.refunds.size).toBe(1);
+      });
+
+      it("reserves a previously rejected refund again before another operation can spend its balance", async () => {
+        const fake = newFake();
+        const { row } = await paidServicePayment(fake);
+        const client = paymentsClient(fake);
+        const submit = client.createRefund.bind(client);
+        const operationId = randomUUID();
+        const refund = () => requestCheckoutPaymentRefund(db, {
+          tenantId: quotes.tenantId, actorSubject: quotes.adminSubject, paymentAttemptPublicId: row.publicId,
+          body: { operationId },
+        }, { paymentsClient: client });
+        vi.spyOn(client, "createRefund")
+          .mockResolvedValueOnce({ kind: "rejected", reason: "unavailable" })
+          .mockImplementationOnce(async (request) => {
+            await expect(refundAs(row.publicId, randomUUID(), fake)).rejects.toMatchObject({ statusCode: 409 });
+            return submit(request);
+          });
+
+        const first = await refund();
+        expect(first.status).toBe("not_submitted");
+        process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "false";
+        expect(await refund()).toMatchObject({ refundPublicId: first.refundPublicId, status: "submitted" });
+        expect(fake.refunds.size).toBe(1);
+      });
+
+      it("recovers a stalled legacy refund once and ignores a late timeout from the first request", async () => {
+        const fake = newFake();
+        const checkout = await startCheckout(azur);
+        process.env.PAYMENTS_PILOT_AZUR_ENABLED = "false";
+        const sessionId = `cs_test_${randomUUID()}`;
+        const stripe = vi.spyOn(stripeProvider, "createStripeCheckoutSession").mockResolvedValue(sandboxSession(sessionId));
+        const opened = await createViaRoute(checkout, 2);
+        await completedSession(stripe.mock.calls[0][0], sessionId)();
+        process.env.PAYMENTS_PILOT_AZUR_ENABLED = "true";
+        const operationId = randomUUID();
+        const refunder = vi.fn<LegacyStripeRefunder>();
+        const refund = () => requestCheckoutPaymentRefund(db, {
+          tenantId: azur.tenantId, actorSubject: azur.adminSubject,
+          paymentAttemptPublicId: String(opened.body.checkout.paymentAttemptPublicId), body: { operationId },
+        }, { paymentsClient: paymentsClient(fake), legacyStripeRefunder: refunder });
+        refunder.mockImplementationOnce(async () => {
+          const overlap = await refund();
+          expect(overlap.status).toBe("pending");
+          expect(refunder).toHaveBeenCalledTimes(1);
+          // Simulate an interrupted submission without waiting for the retry window.
+          await db.update(storefrontCheckoutPaymentRefunds).set({ updatedAt: new Date(Date.now() - 300_000) })
+            .where(eq(storefrontCheckoutPaymentRefunds.publicId, overlap.refundPublicId));
+          expect(await refund()).toMatchObject({ refundPublicId: overlap.refundPublicId, status: "succeeded" });
+          return { kind: "unknown", reason: "timeout" };
+        }).mockResolvedValue({ kind: "ok", value: { reference: "re_test_retry", status: "succeeded" } });
+
+        const result = await refund();
+        expect(result).toMatchObject({ status: "succeeded", processingOwner: "legacy_qos" });
+        expect(await refund()).toEqual(result);
+        expect(refunder).toHaveBeenCalledTimes(2);
+        expect(refunder.mock.calls[0]).toEqual(refunder.mock.calls[1]);
+        expect(fake.requests).toHaveLength(0);
+      });
 
       it.each(["before timeout", "after timeout", "before handoff"] as const)(
         "keeps a signed legacy completion refundable when it arrives %s",
