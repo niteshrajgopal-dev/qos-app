@@ -16,7 +16,15 @@ const endpoints = {
   verify: "/api/staff-auth/email-otp/verify-email",
 };
 
-export function StaffSignInForm() {
+export function StaffSignInForm({
+  microsoft,
+  failed,
+  allowSignup,
+}: {
+  microsoft: boolean;
+  failed: boolean;
+  allowSignup: boolean;
+}) {
   const router = useRouter();
   const { locale, setLocale } = useStaffLocale();
   const [mode, setMode] = useState<AuthMode>("sign-in");
@@ -27,18 +35,22 @@ export function StaffSignInForm() {
     password: "",
   });
   const [message, setMessage] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(
+    failed ? "Microsoft sign-in failed. Use your approved work account." : null,
+  );
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
     fetchStaffSession().then((result) => {
       if (result.ok) {
         router.replace(
-          resolveStaffDestinationAfterSignIn(result.data.memberships),
+          microsoft && !result.data.memberships.length
+            ? "/staff/request-access"
+            : resolveStaffDestinationAfterSignIn(result.data.memberships),
         );
       }
     });
-  }, [router]);
+  }, [router, microsoft]);
 
   async function redirectAfterSession() {
     const session = await fetchStaffSession();
@@ -56,6 +68,32 @@ export function StaffSignInForm() {
     setMessage(null);
     setError(null);
     setMode(next);
+  }
+
+  async function signInWithMicrosoft() {
+    setBusy(true);
+    setError(null);
+    try {
+      const result = await fetch("/api/staff-auth/sign-in/social", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          provider: "microsoft",
+          callbackURL: "/staff/sign-in",
+          errorCallbackURL: "/staff/sign-in?microsoft=failed",
+          disableRedirect: true,
+        }),
+      });
+      if (!result.ok) throw new Error();
+      const destination = new URL((await result.json()).url);
+      if (destination.origin !== "https://login.microsoftonline.com")
+        throw new Error();
+      window.location.assign(destination.href);
+    } catch {
+      setBusy(false);
+      setError("Microsoft sign-in is unavailable. Please try again.");
+    }
   }
 
   async function handleSubmit(event: React.FormEvent) {
@@ -81,6 +119,9 @@ export function StaffSignInForm() {
       });
       const payload = await response.json().catch(() => ({}));
 
+      if (!allowSignup && payload?.code === "EMAIL_NOT_VERIFIED") {
+        throw new Error("Contact your operator to verify your staff account.");
+      }
       if (
         (mode === "sign-up" && response.ok) ||
         (mode === "sign-in" && payload?.code === "EMAIL_NOT_VERIFIED")
@@ -141,6 +182,21 @@ export function StaffSignInForm() {
         </p>
       </div>
 
+      {microsoft && mode === "sign-in" && (
+        <button
+          type="button"
+          className="qos-btn"
+          data-variant="primary"
+          data-size="lg"
+          data-full="true"
+          disabled={busy}
+          onClick={signInWithMicrosoft}
+        >
+          {locale === "ar"
+            ? "متابعة باستخدام Microsoft"
+            : "Continue with Microsoft"}
+        </button>
+      )}
       <form onSubmit={handleSubmit} style={{ display: "grid", gap: 16 }}>
         {mode === "sign-up" ? (
           <label className="qos-field" htmlFor="staff-name">
@@ -218,7 +274,7 @@ export function StaffSignInForm() {
         <button
           type="submit"
           className="qos-btn"
-          data-variant="primary"
+          data-variant={microsoft ? "secondary" : "primary"}
           data-size="lg"
           data-full="true"
           data-loading={busy || undefined}
@@ -263,29 +319,30 @@ export function StaffSignInForm() {
           textAlign: "center",
         }}
       >
-        {mode === "sign-in" ? (
-          <button
-            type="button"
-            className="qos-btn"
-            data-variant="ghost"
-            data-size="sm"
-            disabled={busy}
-            onClick={() => changeMode("sign-up")}
-          >
-            Create a local staff account
-          </button>
-        ) : (
-          <button
-            type="button"
-            className="qos-btn"
-            data-variant="ghost"
-            data-size="sm"
-            disabled={busy}
-            onClick={() => changeMode("sign-in")}
-          >
-            Back to sign in
-          </button>
-        )}
+        {allowSignup &&
+          (mode === "sign-in" ? (
+            <button
+              type="button"
+              className="qos-btn"
+              data-variant="ghost"
+              data-size="sm"
+              disabled={busy}
+              onClick={() => changeMode("sign-up")}
+            >
+              Create a local staff account
+            </button>
+          ) : (
+            <button
+              type="button"
+              className="qos-btn"
+              data-variant="ghost"
+              data-size="sm"
+              disabled={busy}
+              onClick={() => changeMode("sign-in")}
+            >
+              Back to sign in
+            </button>
+          ))}
         <button
           type="button"
           className="qos-btn"

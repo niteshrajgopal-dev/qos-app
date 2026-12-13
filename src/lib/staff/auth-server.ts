@@ -8,6 +8,12 @@ import {
   staffAuthUsers,
   staffAuthVerifications,
 } from "@/db/schema";
+import {
+  readStaffEntra,
+  staffEntraPlugin,
+  staffEntraRequested,
+  staffEntraGuard,
+} from "@/lib/staff/entra";
 import { staffVerificationPlugin } from "@/lib/staff/verification";
 import { readStaffAuthConfig } from "@/lib/staff/config";
 
@@ -21,7 +27,9 @@ export function getStaffAuth(): StaffAuth {
   }
 
   const config = readStaffAuthConfig();
-  const verification = staffVerificationPlugin();
+  const entra = readStaffEntra();
+  const restricted = staffEntraRequested();
+  const verification = restricted ? null : staffVerificationPlugin();
 
   staffAuthInstance = betterAuth({
     secret: config.secret,
@@ -55,31 +63,71 @@ export function getStaffAuth(): StaffAuth {
       "/verify-email",
       "/send-verification-email",
       ...(!verification ? ["/sign-up/email"] : []),
+      ...(restricted
+        ? [
+            "/link-social",
+            "/unlink-account",
+            "/get-access-token",
+            "/refresh-token",
+            "/account-info",
+          ]
+        : []),
     ],
-    plugins: verification ? [verification] : [],
+    plugins: entra
+      ? [staffEntraPlugin(entra)]
+      : verification
+        ? [verification]
+        : [],
+    hooks: entra ? { before: staffEntraGuard } : undefined,
+    databaseHooks: entra
+      ? {
+          account: {
+            create: {
+              before: async (account) => {
+                if (
+                  account.providerId !== "microsoft" ||
+                  account.accountId !== entra.accountId
+                )
+                  return false;
+                // QOS needs a stable identity only. Do not retain Graph or ID tokens.
+                return {
+                  data: {
+                    ...account,
+                    accessToken: null,
+                    refreshToken: null,
+                    idToken: null,
+                  },
+                };
+              },
+            },
+          },
+        }
+      : undefined,
     emailVerification: {
-      sendOnSignUp: true,
-      sendOnSignIn: true,
+      sendOnSignUp: !!verification,
+      sendOnSignIn: !!verification,
       autoSignInAfterVerification: false,
     },
-    socialProviders: {
-      ...(config.googleClientId && config.googleClientSecret
-        ? {
-            google: {
-              clientId: config.googleClientId,
-              clientSecret: config.googleClientSecret,
-            },
-          }
-        : {}),
-      ...(config.microsoftClientId && config.microsoftClientSecret
-        ? {
-            microsoft: {
-              clientId: config.microsoftClientId,
-              clientSecret: config.microsoftClientSecret,
-            },
-          }
-        : {}),
-    },
+    socialProviders: restricted
+      ? {}
+      : {
+          ...(config.googleClientId && config.googleClientSecret
+            ? {
+                google: {
+                  clientId: config.googleClientId,
+                  clientSecret: config.googleClientSecret,
+                },
+              }
+            : {}),
+          ...(config.microsoftClientId && config.microsoftClientSecret
+            ? {
+                microsoft: {
+                  clientId: config.microsoftClientId,
+                  clientSecret: config.microsoftClientSecret,
+                },
+              }
+            : {}),
+        },
     session: {
       modelName: "staff_auth_sessions",
       expiresIn: config.sessionMaxAgeSeconds,
@@ -89,6 +137,9 @@ export function getStaffAuth(): StaffAuth {
     },
     account: {
       modelName: "staff_auth_accounts",
+      ...(restricted
+        ? { accountLinking: { enabled: false }, updateAccountOnSignIn: false }
+        : {}),
     },
     verification: {
       modelName: "staff_auth_verifications",

@@ -1,3 +1,8 @@
+import { eq, isNull } from "drizzle-orm";
+
+import { db } from "@/db";
+import { staffAuthAccounts } from "@/db/schema";
+import { readStaffEntra } from "@/lib/staff/entra";
 import { getStaffAuth } from "@/lib/staff/auth-server";
 
 export class StaffAuthError extends Error {
@@ -22,6 +27,31 @@ export async function requireVerifiedStaffSession(request: Request) {
 
   if (!session?.user) {
     throw new StaffAuthError("Staff sign-in is required.", 401, "session");
+  }
+
+  const entra = readStaffEntra();
+  if (entra && session.user.email.toLowerCase() === entra.email) {
+    const accounts = await db
+      .select({
+        provider: staffAuthAccounts.providerId,
+        accountId: staffAuthAccounts.accountId,
+        passwordless: isNull(staffAuthAccounts.password),
+      })
+      .from(staffAuthAccounts)
+      .where(eq(staffAuthAccounts.userId, session.user.id))
+      .limit(2);
+    if (
+      accounts.length !== 1 ||
+      !accounts[0].passwordless ||
+      accounts[0].provider !== "microsoft" ||
+      accounts[0].accountId !== entra.accountId
+    ) {
+      throw new StaffAuthError(
+        "The approved Microsoft sign-in is required.",
+        401,
+      );
+    }
+    return session;
   }
 
   if (!session.user.emailVerified) {

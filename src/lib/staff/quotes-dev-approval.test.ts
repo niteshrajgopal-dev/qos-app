@@ -9,6 +9,7 @@ import {
 } from "@/db/test-utils";
 import { quotesLocationFixtures } from "@/lib/seed/fixtures/quotes-locations";
 import { submitAccessRequest } from "@/lib/staff/access-requests";
+import { entraAccountId } from "@/lib/staff/entra";
 import { ensureStaffIdentityRecord } from "@/lib/staff/identity-sync";
 import { listActiveStaffMembershipsForSubject } from "@/lib/staff/memberships";
 import {
@@ -26,7 +27,10 @@ import {
 
 const operatorKey = randomUUID();
 const settings = {
-  QOS_ENVIRONMENT: "dev",
+  QOS_ENVIRONMENT: "dev" as const,
+  STAFF_ENTRA_TENANT_ID: randomUUID(),
+  STAFF_ENTRA_CLIENT_ID: randomUUID(),
+  STAFF_ENTRA_USER_ID: randomUUID(),
   DATABASE_URL: "postgresql://psql-qos-dev.postgres.database.azure.com/qos_db",
   QUOTES_DEV_ADMIN_EMAIL: "applicant@example.test",
   QUOTES_DEV_OPERATOR_SUBJECT: "operator-qa",
@@ -45,9 +49,12 @@ it("requires a separate operator key and a pinned development job", () => {
     { CONTAINER_APP_NAME: "qos-staging-api" },
     { DATABASE_URL: "postgresql://other.example.test/qos_db" },
     { DATABASE_URL: settings.DATABASE_URL + "?host=other.example.test" },
+    { STAFF_ENTRA_USER_ID: "" },
+    { STAFF_ENTRA_TENANT_ID: "common" },
     { QUOTES_DEV_ADMIN_EMAIL: "" },
     { QUOTES_DEV_REQUEST_ID: "" },
     { QUOTES_DEV_OPERATOR_SUBJECT: "" },
+    { QUOTES_DEV_OPERATOR_SUBJECT: settings.STAFF_ENTRA_USER_ID },
     { PLATFORM_OPERATOR_API_KEY: "" },
   ]) {
     expect(() =>
@@ -99,10 +106,11 @@ describe.skipIf(!hasIntegrationDatabase())(
       const { db, sql } = connection;
       const subject = randomUUID();
       const email = `${subject}@example.test`;
+      const config = { ...settings, STAFF_ENTRA_USER_ID: randomUUID() };
       await sql`insert into qos.staff_auth_users (id, name, email, email_verified)
-      values (${subject}, 'Applicant', ${email}, true)`;
+      values (${subject}, 'Applicant', ${email}, false)`;
       await sql`insert into qos.staff_auth_accounts (id, user_id, account_id, provider_id, password)
-      values (${randomUUID()}, ${subject}, ${subject}, 'credential', 'test-fixture')`;
+      values (${randomUUID()}, ${subject}, ${entraAccountId(config)}, 'microsoft', null)`;
       const identity = await ensureStaffIdentityRecord(db, subject, email);
       const request = await submitAccessRequest(db, {
         tenantPublicId,
@@ -110,7 +118,7 @@ describe.skipIf(!hasIntegrationDatabase())(
       });
       const input = readQuotesApproval(
         {
-          ...settings,
+          ...config,
           QUOTES_DEV_ADMIN_EMAIL: email,
           QUOTES_DEV_REQUEST_ID: request.id,
         },
@@ -120,7 +128,7 @@ describe.skipIf(!hasIntegrationDatabase())(
       return { subject, identity, input };
     }
 
-    it("refuses another tenant, a mismatched address, self-approval, stale or unverified requests", async () => {
+    it("refuses another tenant, a mismatched address, self-approval, stale or unbound requests", async () => {
       const { sql, db } = connection;
       const { input, subject } = await candidate();
       const otherRequest = await candidate(other.tenant.publicId);
@@ -128,6 +136,7 @@ describe.skipIf(!hasIntegrationDatabase())(
         otherRequest.input,
         { ...input, email: "different@example.test" },
         { ...input, operator: subject },
+        { ...input, accountId: entraAccountId(settings) },
         { ...input, start: new Date(Date.now() - 86_500_000).toISOString() },
         { ...input, start: new Date(Date.now() + 60_000).toISOString() },
       ]) {
@@ -135,11 +144,12 @@ describe.skipIf(!hasIntegrationDatabase())(
           "Ineligible",
         );
       }
-      await sql`update qos.staff_auth_users set email_verified = false where id = ${subject}`;
+      await sql`insert into qos.staff_auth_accounts (id, user_id, account_id, provider_id, password)
+        values (${randomUUID()}, ${subject}, ${subject}, 'credential', 'test-fixture')`;
       await expect(approveQuotesRequest(db, input)).rejects.toThrow(
         "Ineligible",
       );
-      await sql`update qos.staff_auth_users set email_verified = true where id = ${subject}`;
+      await sql`delete from qos.staff_auth_accounts where user_id = ${subject} and provider_id = 'credential'`;
       await sql`update qos.staff_access_requests set version = 2 where id = ${input.requestId}`;
       await expect(approveQuotesRequest(db, input)).rejects.toThrow(
         "Ineligible",

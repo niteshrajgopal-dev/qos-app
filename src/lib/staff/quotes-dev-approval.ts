@@ -14,14 +14,13 @@ import type { EnvSource } from "@/lib/env";
 import { requireOperatorIdentity } from "@/lib/platform/operator-auth";
 import { QUOTES_TENANT_PUBLIC_ID } from "@/lib/seed/constants";
 import { assertDevOnlySeedTarget } from "@/lib/seed/dev-only-environment";
+import { entraAccountId, staffEntraIdentity } from "@/lib/staff/entra";
 import { setTenantContext } from "@/lib/tenant/context";
 
 // Operator job only. Neither the browser nor the requester chooses the grant.
 const branchIds = ["loc_quotes_al_ain_zoo", "loc_quotes_hbz", "loc_quotes_hct"];
 const role = "administrator";
-const policy = z.object({
-  QOS_ENVIRONMENT: z.literal("dev"),
-  QUOTES_DEV_ADMIN_EMAIL: z.string().trim().toLowerCase().pipe(z.email()),
+const policy = staffEntraIdentity.extend({
   QUOTES_DEV_REQUEST_ID: z.uuid(),
   QUOTES_DEV_APPROVAL_START: z.iso.datetime(),
   QUOTES_DEV_OPERATOR_SUBJECT: z.string().regex(/^[a-zA-Z0-9._:-]{3,128}$/),
@@ -61,10 +60,13 @@ export function readQuotesApproval(
     }),
     config.PLATFORM_OPERATOR_API_KEY,
   );
+  if (operator.subject.toLowerCase() === config.STAFF_ENTRA_USER_ID)
+    throw new Error("A separate operator is required.");
   return {
     operator: operator.subject,
     requestId: config.QUOTES_DEV_REQUEST_ID,
     email: config.QUOTES_DEV_ADMIN_EMAIL,
+    accountId: entraAccountId(config),
     start: config.QUOTES_DEV_APPROVAL_START,
     apply: args[0] === "--apply",
   };
@@ -84,8 +86,8 @@ export async function approveQuotesRequest(
       if (!tenantId) throw new Error("Quotes is unavailable.");
       await setTenantContext(tx, tenantId);
 
-      // Bound the approval to a new credential account created after the
-      // private verification rollout. No previous link-verified or linked users.
+      // Only the pinned Microsoft binding may receive this grant. Neither
+      // a verified email nor a different linked provider is sufficient.
       const [request] = await tx.execute<{ subject: string }>(sql`
       select u.id as subject
       from qos.staff_access_requests r
@@ -93,15 +95,15 @@ export async function approveQuotesRequest(
       join qos.tenants t on t.id = r.tenant_id
       where r.id = ${input.requestId} and t.id = ${tenantId} and t.status = 'active'
         and r.status = 'pending' and r.version = 1
-        and u.email_verified and u.id <> ${input.operator}
+        and u.id <> ${input.operator}
         and u.email = ${input.email} and r.requester_email = u.email
         and ${input.start}::timestamptz between now() - interval '24 hours' and now()
         and u.created_at >= ${input.start}::timestamptz
         and r.created_at >= u.created_at
+        and (select count(*) from qos.staff_auth_accounts a where a.user_id = u.id) = 1
         and exists (select 1 from qos.staff_auth_accounts a
-          where a.user_id = u.id and a.provider_id = 'credential' and a.password is not null)
-        and not exists (select 1 from qos.staff_auth_accounts a
-          where a.user_id = u.id and a.provider_id <> 'credential')
+          where a.user_id = u.id and a.provider_id = 'microsoft'
+            and a.account_id = ${input.accountId} and a.password is null)
         and not exists (select 1 from qos.list_active_staff_memberships(u.id))
         and not exists (select 1 from qos.staff_identities i
           join qos.staff_memberships m on m.staff_identity_id = i.id

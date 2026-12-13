@@ -92,7 +92,7 @@ describe.skipIf(!hasIntegrationDatabase())("private staff verification", () => {
     vi.unstubAllEnvs();
   });
 
-  it("requires mailbox proof and a signed-in request before a Quotes-only grant", async () => {
+  it("accepts verified password sign-in but refuses a Microsoft-only operator grant", async () => {
     const start = new Date(Date.now() - 1_000).toISOString();
     const { db } = connection;
     const quotes = await createTenantHierarchy(db, quotesTenantFixture());
@@ -149,20 +149,18 @@ describe.skipIf(!hasIntegrationDatabase())("private staff verification", () => {
     expect(request.status).toBe("pending");
     const me = new Request(origin + "/api/staff/me/memberships", { headers });
     expect((await (await myMemberships(me)).json()).memberships).toEqual([]);
-    await approveQuotesRequest(db, {
-      email,
-      start,
-      requestId: request.id,
-      operator: "test-operator",
-      apply: true,
-    });
-    const result = await (await myMemberships(me)).json();
-    expect(result.memberships).toEqual([
-      expect.objectContaining({
-        tenantId: quotes.tenant.id,
-        role: "administrator",
+    await expect(
+      approveQuotesRequest(db, {
+        accountId: "entra:synthetic",
+        email,
+        start,
+        requestId: request.id,
+        operator: "test-operator",
+        apply: true,
       }),
-    ]);
+    ).rejects.toThrow("Ineligible");
+    const result = await (await myMemberships(me)).json();
+    expect(result.memberships).toEqual([]);
     await expect(
       requireAdministratorMembership(db, other.tenant.id, result.subject),
     ).rejects.toThrow();

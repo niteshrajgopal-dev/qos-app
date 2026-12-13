@@ -7,7 +7,7 @@ import type { EnvSource } from "@/lib/env";
 const endpointPattern =
   /^https:\/\/[a-z0-9][a-z0-9-]*\.communication\.azure\.com\/?$/i;
 
-export function staffVerificationPlugin(env: EnvSource = process.env) {
+function mailSettings(env: EnvSource) {
   const endpoint = env.STAFF_EMAIL_ACS_ENDPOINT?.trim();
   const senderAddress = env.STAFF_EMAIL_SENDER?.trim();
   if (
@@ -19,6 +19,17 @@ export function staffVerificationPlugin(env: EnvSource = process.env) {
     return null;
   }
 
+  return { endpoint, senderAddress };
+}
+
+export function staffEmailAvailable() {
+  return !!mailSettings(process.env);
+}
+
+export function staffVerificationPlugin(env: EnvSource = process.env) {
+  const settings = mailSettings(env);
+  if (!settings) return null;
+  const { endpoint, senderAddress } = settings;
   const clientId = env.STAFF_EMAIL_MANAGED_IDENTITY_CLIENT_ID?.trim();
   const client = new EmailClient(
     endpoint,
