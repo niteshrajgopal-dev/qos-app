@@ -8,25 +8,21 @@ import { staffApiFetch } from "@/lib/staff/dev-fetch";
 type SubmitResponse = {
   id: string;
   tenantPublicId: string;
-  status: string;
+  status: "pending" | "approved" | "rejected";
   version: number;
   createdAt: string;
 };
 
-type StatusResponse = {
-  id: string;
-  tenantPublicId: string;
-  status: string;
-  version: number;
+type StatusResponse = SubmitResponse & {
   decisionNote: string | null;
-  createdAt: string;
   decidedAt: string | null;
 };
 
 export function RequestAccessForm() {
   const [tenantPublicId, setTenantPublicId] = useState("ten_quotes_dev");
-  const [submitted, setSubmitted] = useState<SubmitResponse | null>(null);
-  const [status, setStatus] = useState<StatusResponse | null>(null);
+  const [submitted, setSubmitted] = useState<
+    SubmitResponse | StatusResponse | null
+  >(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState<"submit" | "refresh" | null>(null);
 
@@ -50,7 +46,6 @@ export function RequestAccessForm() {
       }
 
       setSubmitted(payload);
-      setStatus(null);
     } catch (submitError) {
       setError(
         submitError instanceof Error
@@ -73,6 +68,7 @@ export function RequestAccessForm() {
     try {
       const response = await staffApiFetch(
         `/api/staff/access-requests/${submitted.id}`,
+        { cache: "no-store" },
       );
 
       const payload = (await response.json()) as StatusResponse & {
@@ -83,7 +79,7 @@ export function RequestAccessForm() {
         throw new Error(payload.error ?? "Unable to load request status.");
       }
 
-      setStatus(payload);
+      setSubmitted(payload);
     } catch (refreshError) {
       setError(
         refreshError instanceof Error
@@ -95,11 +91,68 @@ export function RequestAccessForm() {
     }
   }
 
+  if (submitted) {
+    return (
+      <div className="qos-card space-y-3" data-padding="sm">
+        <p className="font-medium text-zinc-900">Request submitted</p>
+        <p className="break-all text-zinc-600">Request ID: {submitted.id}</p>
+        <div className="space-y-2 text-zinc-700" role="status">
+          <p>Current status: {submitted.status}</p>
+          {submitted.status === "pending" ? (
+            <p>
+              Your request is waiting for approval. Select Refresh status to
+              check for a decision. You only need to submit once.
+            </p>
+          ) : null}
+          {"decisionNote" in submitted && submitted.decisionNote ? (
+            <p>Decision note: {submitted.decisionNote}</p>
+          ) : null}
+        </div>
+        {error ? (
+          <p role="alert" className="qos-alert" data-tone="error">
+            {error}
+          </p>
+        ) : null}
+        {submitted.status === "pending" ? (
+          <button
+            type="button"
+            onClick={refreshStatus}
+            disabled={busy !== null}
+            className="qos-btn"
+            data-variant="secondary"
+          >
+            {busy === "refresh" ? "Refreshing…" : "Refresh status"}
+          </button>
+        ) : submitted.status === "approved" ? (
+          <Link
+            href="/staff/businesses"
+            className="qos-btn"
+            data-variant="primary"
+          >
+            Continue to QOS
+          </Link>
+        ) : (
+          <button
+            type="button"
+            className="qos-btn"
+            data-variant="secondary"
+            onClick={() => setSubmitted(null)}
+          >
+            Back to request form
+          </button>
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-6">
       <p className="text-sm text-zinc-600">
         Sign in first at{" "}
-        <Link href="/staff/sign-in" className="font-medium text-zinc-900 underline">
+        <Link
+          href="/staff/sign-in"
+          className="font-medium text-zinc-900 underline"
+        >
           staff sign-in
         </Link>
         . This form uses your verified staff session cookie.
@@ -120,7 +173,8 @@ export function RequestAccessForm() {
         <button
           type="submit"
           disabled={busy !== null}
-          className="qos-btn" data-variant="primary"
+          className="qos-btn"
+          data-variant="primary"
         >
           {busy === "submit" ? "Submitting…" : "Submit request"}
         </button>
@@ -130,30 +184,6 @@ export function RequestAccessForm() {
         <p className="qos-alert" data-tone="error">
           {error}
         </p>
-      ) : null}
-
-      {submitted ? (
-        <div className="qos-card" data-padding="sm">
-          <p className="font-medium text-zinc-900">Request submitted</p>
-          <p className="mt-2 text-zinc-600">Request ID: {submitted.id}</p>
-          <p className="text-zinc-600">Status: {submitted.status}</p>
-          <button
-            type="button"
-            onClick={refreshStatus}
-            disabled={busy !== null}
-            className="qos-btn" data-variant="secondary"
-          >
-            {busy === "refresh" ? "Refreshing…" : "Refresh status"}
-          </button>
-          {status ? (
-            <div className="mt-4 space-y-1 text-zinc-700">
-              <p>Current status: {status.status}</p>
-              {status.decisionNote ? (
-                <p>Decision note: {status.decisionNote}</p>
-              ) : null}
-            </div>
-          ) : null}
-        </div>
       ) : null}
     </div>
   );

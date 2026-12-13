@@ -35,5 +35,18 @@ export async function fetchStaffSession(): Promise<
 }
 
 export async function signOutStaff() {
-  await staffApiFetch("/api/staff-auth/sign-out", { method: "POST" });
+  // Better Auth rejects a bodyless POST. staffApiFetch sets the JSON header.
+  const response = await staffApiFetch("/api/staff-auth/sign-out", {
+    method: "POST",
+    body: "{}",
+    redirect: "error",
+  });
+  if (!response.ok || (await response.json())?.success !== true) return false;
+
+  // A still-active session would immediately redirect sign-in back to the picker.
+  const session = await staffApiFetch("/api/staff/me/memberships", {
+    cache: "no-store",
+    redirect: "error",
+  });
+  return session.status === 401 && (await session.json())?.field === "session";
 }

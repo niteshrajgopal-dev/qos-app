@@ -14,6 +14,7 @@ import { useAmbientMotion } from "@/components/portal/use-ambient-motion";
 import { CommandPalette } from "@/design-system";
 import { BranchChangeDialog } from "@/components/staff/branch-change-guard";
 import { useStaffLocale } from "@/components/staff/StaffLocaleProvider";
+import { useStaffSignOut } from "@/components/staff/use-staff-sign-out";
 import { BranchChangeGuard } from "@/lib/staff/branch-change-guard-state";
 import {
   fetchBranchContext,
@@ -45,10 +46,7 @@ import {
   buildStaffCommandGroups,
   filterCommandGroups,
 } from "@/lib/staff/overlay";
-import {
-  fetchStaffSession,
-  signOutStaff,
-} from "@/lib/staff/staff-session-client";
+import { fetchStaffSession } from "@/lib/staff/staff-session-client";
 
 type PortalShellRegister = (
   registration: Parameters<BranchChangeGuard["register"]>[0],
@@ -87,6 +85,7 @@ export function StaffAppShell({ tenantId, children }: StaffAppShellProps) {
   const searchParams = useSearchParams();
   const router = useRouter();
   const { locale, setLocale } = useStaffLocale();
+  const { signOut, pending, failed, dismissError } = useStaffSignOut();
   const { motion, toggleMotion } = useAmbientMotion();
   const [email, setEmail] = useState("");
   const [memberships, setMemberships] = useState<ActiveStaffMembershipSummary[]>([]);
@@ -239,11 +238,6 @@ export function StaffAppShell({ tenantId, children }: StaffAppShellProps) {
     if (href) router.push(withBranchParam(href, branch.selection));
   }
 
-  async function handleSignOut() {
-    await signOutStaff();
-    router.replace("/staff/sign-in");
-  }
-
   /* The palette moves you around this business. It lists real destinations only;
      record search will arrive with the screens that own those records. */
   const commandGroups = useMemo(
@@ -325,11 +319,28 @@ export function StaffAppShell({ tenantId, children }: StaffAppShellProps) {
           onSelectTenant={(id) => router.push(`/tenants/${id}`)}
           branch={branchView}
           onSelectBranch={requestBranchChange}
-          onSignOut={() => {
-            void handleSignOut();
-          }}
+          onSignOut={signOut}
         />
-        {fallbackName ? (
+        {pending || failed ? (
+          <div className="qosp-branch-notice" role={failed ? "alert" : "status"}>
+            <span>{staffUiCopy(locale, failed ? "signOutFailed" : "signingOut")}</span>
+            {failed ? (
+              <>
+                <button type="button" className="qos-btn" data-size="sm" onClick={signOut}>
+                  {staffUiCopy(locale, "signOut")}
+                </button>
+                <button
+                  type="button"
+                  className="qosp-icon-button"
+                  aria-label={staffUiCopy(locale, "dismiss")}
+                  onClick={dismissError}
+                >
+                  <Icon name="x" size={14} />
+                </button>
+              </>
+            ) : null}
+          </div>
+        ) : fallbackName ? (
           <div className="qosp-branch-notice" role="status">
             <Icon name="alert-triangle" size={16} />
             <span>
