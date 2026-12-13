@@ -2215,23 +2215,22 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
         expect(fake.intents.size).toBe(1);
       });
 
-      it("rejects a fresh quote for a paid basket but allows a new basket version on the changed route", async () => {
+      it("blocks a stale tab but allows an intentional repeat purchase quoted after settlement", async () => {
         const fake = newFake();
         const { checkout, row } = await startServicePayment(quotes, fake);
-        await paymentsStatusEvent("quotes", row.paymentsPaymentId!, "succeeded");
-        process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "false";
-        const requote = (expectedBasketVersion: number) =>
+        const requote = () =>
           issueAuthenticatedCheckoutQuote(db, checkout.request, checkout.context, {
-            expectedBasketVersion, operationId: randomUUID(),
+            expectedBasketVersion: checkout.quote.basketVersion, operationId: randomUUID(),
           });
-        const unchanged = await requote(checkout.quote.basketVersion);
-        expect((await createViaRoute({ ...checkout, quote: unchanged }, 1)).status).toBe(409);
-        const changed = await upsertCustomerAccountBasketLine(db, checkout.request, {
-          ...checkout.context, productPublicId: quotes.productPublicId, quantity: 3,
-          expectedVersion: checkout.quote.basketVersion,
-        });
-        const fresh = await createViaRoute({ ...checkout, quote: await requote(changed.version) }, 1);
+        const stale = await requote();
+        process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "false";
+        expect((await paymentsStatusEvent("quotes", row.paymentsPaymentId!, "succeeded")).status).toBe(200);
+        expect((await createViaRoute({ ...checkout, quote: stale }, 1)).status).toBe(409);
+        const fresh = await createViaRoute({ ...checkout, quote: await requote() }, 1);
         expect(fresh.body.paymentAttempt).toMatchObject({ processingOwner: "legacy_qos", status: "provider_handoff" });
+        expect((await createViaRoute(checkout, 2)).body.checkout).toMatchObject({
+          paymentAttemptPublicId: row.publicId, processingOwner: "payments_service",
+        });
         expect(fake.intents.size).toBe(1);
         await expectSingleAttempt(row);
       });

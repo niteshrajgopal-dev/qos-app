@@ -86,7 +86,9 @@ Rollback never touches the other store or legacy attempts. To roll back the code
 
 ### QOS-222 rollback rehearsal
 
-One signed-in customer's basket version represents one purchase within a tenant. A second tab can obtain another quote for the same basket version. QOS locks the basket while reserving the attempt, then releases the lock before contacting either provider. A different quote cannot replace an unresolved, flagged or successful payment for that version. The create route returns HTTP 409 with field `quotePublicId`. Recover the original payment through the customer's scoped status or latest-return route. A confirmed cancellation, expiry or failure without a reconciliation flag permits another attempt. Editing the basket creates a new version.
+Two tabs can obtain different quotes for the same customer's basket version. QOS locks the basket while reserving a payment attempt, then releases the lock before contacting either provider. While payment is unresolved or flagged for reconciliation, a competing quote for that version returns HTTP 409 with field `quotePublicId`. Recover the original payment through the customer's scoped status or latest-return route.
+
+After success, neither the paid quote nor another tab's quote issued before settlement can start a second payment. A customer who deliberately buys the same items again can obtain a fresh quote after settlement and use the current route. A confirmed cancellation, expiry or failure without a reconciliation flag also permits another attempt.
 
 Reproduce the integration checks using the disposable PostgreSQL 16 database from CI. The suite resets the QOS schema, so both database URLs must point to that isolated test instance. Run `npm test -- src/lib/payments-service/payments-pilot.test.ts -t "per-store rollback"`. The tests exercise the real QOS routes, signature verifiers, database and refund routing with simulated Payments and Stripe responses.
 

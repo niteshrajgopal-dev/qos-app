@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import { and, eq, inArray, or } from "drizzle-orm";
+import { and, desc, eq, gte, inArray, or } from "drizzle-orm";
 
 import type { DbClient } from "@/db/client";
 import {
@@ -65,11 +65,10 @@ const FORBIDDEN_CLIENT_FIELDS = [
   "provider",
 ] as const;
 
-const BLOCKING_PAYMENT_STATUSES = [
+const ACTIVE_PAYMENT_STATUSES = [
   "pending",
   "provider_handoff",
   "unknown",
-  "succeeded",
 ] as const;
 
 export class CheckoutPaymentError extends Error {
@@ -492,8 +491,9 @@ export async function createAuthenticatedPaymentAttempt(
         quote,
       );
 
-      // A flag change must never reopen a paid quote, including a legacy
-      // checkout that completed while this storefront was on Payments.
+      // A second tab may hold a quote issued before the first payment
+      // settled. Only a new quote issued after settlement can pay again.
+      const sameQuote = eq(storefrontCheckoutPaymentAttempts.quoteId, quoteRow.id);
       const [conflictingAttempt] = await tx
         .select({
           id: storefrontCheckoutPaymentAttempts.id,
@@ -516,11 +516,17 @@ export async function createAuthenticatedPaymentAttempt(
             eq(storefrontCheckoutPaymentAttempts.basketId, basket.id),
             eq(storefrontCheckoutQuotes.basketVersion, quoteRow.basketVersion),
             or(
-              inArray(storefrontCheckoutPaymentAttempts.status, [...BLOCKING_PAYMENT_STATUSES]),
+              inArray(storefrontCheckoutPaymentAttempts.status, [...ACTIVE_PAYMENT_STATUSES]),
               eq(storefrontCheckoutPaymentAttempts.needsReconciliation, true),
+              and(
+                eq(storefrontCheckoutPaymentAttempts.status, "succeeded"),
+                or(sameQuote, gte(storefrontCheckoutPaymentAttempts.reconciledAt, quoteRow.createdAt)),
+              ),
             ),
           ),
         )
+        // Prefer the original attempt when a later purchase is also open.
+        .orderBy(desc(sameQuote))
         .limit(1);
 
       if (
@@ -533,7 +539,7 @@ export async function createAuthenticatedPaymentAttempt(
       if (conflictingAttempt) {
         throw new CheckoutPaymentError(
           conflictingAttempt.status === "succeeded"
-            ? "This basket has already been paid for."
+            ? "This checkout has already been paid."
             : "A payment for this basket is still being confirmed. Check its status before trying again.",
           409,
           "quotePublicId",
