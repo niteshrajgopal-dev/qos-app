@@ -21,6 +21,7 @@
     "db:generate": "drizzle-kit generate",
     "db:push": "drizzle-kit push",
     "db:migrate": "drizzle-kit migrate",
+    "staff:quotes-admin": "node --import tsx scripts/approve-quotes-dev-admin.ts",
     "db:seed": "tsx scripts/seed-dev.ts",
     "db:seed:quotes-checkout-tester": "tsx scripts/seed-quotes-checkout-tester.ts",
     "verify:stripe-sandbox": "tsx scripts/verify-stripe-sandbox.ts",
@@ -37,6 +38,7 @@
     "ai:spend": "tsx scripts/ai-spend-operator-cli.ts"
   },
   "dependencies": {
+    "@azure/communication-email": "^1.1.0",
     "@azure/identity": "^4.14.1",
     "@azure/storage-blob": "^12.33.0",
     "@modelcontextprotocol/sdk": "^1.32.2",
@@ -45,6 +47,7 @@
     "better-auth": "^1.7.15",
     "drizzle-orm": "^0.45.2",
     "exceljs": "^4.4.0",
+    "jose": "^6.2.12",
     "lucide-react": "^0.469.0",
     "next": "16.4.4",
     "pdfjs-dist": "^6.4.299",
