@@ -463,12 +463,39 @@ integrationDescribe("Quotes DEV checkout tester", () => {
       resumedRequest,
       context,
     );
+    // A new quote on the paid basket cannot start the cancellation scenario.
+    const duplicateQuote = await issueAuthenticatedCheckoutQuote(db, resumedRequest, context, {
+      expectedBasketVersion: basketAfterSuccess.version,
+      operationId: "checkout_tester_duplicate_quote",
+    });
+    await expect(
+      createAuthenticatedPaymentAttempt(db, resumedRequest, context, {
+        operationId: "checkout_tester_duplicate_payment",
+        quotePublicId: duplicateQuote.quotePublicId,
+        expectedQuoteVersion: duplicateQuote.version,
+        returnPath: "/checkout/success",
+        cancelPath: "/checkout/cancelled",
+      }),
+    ).rejects.toMatchObject({
+      statusCode: 409,
+      code: "already_paid",
+      paymentAttemptPublicId: paymentAttempt.paymentAttemptPublicId,
+      quotePublicId: quote.quotePublicId,
+    });
+
+    const nextBasket = await upsertCustomerAccountBasketLine(db, resumedRequest, {
+      ...context,
+      productPublicId: seededMenu.latte.publicId,
+      quantity: 2,
+      expectedVersion: basketAfterSuccess.version,
+    });
+    expect(nextBasket.version).toBeGreaterThan(basketAfterSuccess.version);
     const cancelledQuote = await issueAuthenticatedCheckoutQuote(
       db,
       resumedRequest,
       context,
       {
-        expectedBasketVersion: basketAfterSuccess.version,
+        expectedBasketVersion: nextBasket.version,
         operationId: "checkout_tester_cancel_quote",
       },
     );
