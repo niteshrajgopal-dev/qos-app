@@ -86,9 +86,9 @@ Rollback never touches the other store or legacy attempts. To roll back the code
 
 ### QOS-222 rollback rehearsal
 
-Two tabs can obtain different quotes for the same customer's basket version. QOS locks the basket while reserving a payment attempt, then releases the lock before contacting either provider. While payment is unresolved or flagged for reconciliation, a competing quote for that version returns HTTP 409 with field `quotePublicId`. Recover the original payment through the customer's scoped status or latest-return route.
+Two tabs can obtain different quotes for the same customer's basket version. QOS locks the basket while reserving a payment attempt, then releases the lock before contacting either provider. While payment is unresolved or flagged for reconciliation, a competing quote for that version returns HTTP 409 with `code=payment_open` and `field=quotePublicId`. Use the returned `paymentAttemptPublicId` to check status. If the ID is missing, use the [basket obligation read](storefront-checkout-contract-v1.md#basket-payment-obligations-qos-251).
 
-After success, neither the paid quote nor another tab's quote issued before settlement can start a second payment. A customer who deliberately buys the same items again can obtain a fresh quote after settlement and use the current route. A confirmed cancellation, expiry or failure without a reconciliation flag also permits another attempt.
+After success, QOS blocks a second payment for that basket version, including quotes issued after settlement. A competing quote returns `already_paid` even after it expires. A repeat purchase requires a new basket version and uses the current route. A confirmed payment cancellation, expiry or failure without a reconciliation flag permits another attempt. Quote expiry alone gives no evidence of payment status.
 
 Retry a refund with its original operation ID. Overlapping requests return the same pending refund. If a submitter stops responding, the same operation can retry after two minutes with the original provider idempotency key. A known timeout can retry immediately. A rejected retry cannot release funds held by an earlier unconfirmed request. A late timeout cannot undo a verified result. QOS releases its database locks before calling the provider.
 

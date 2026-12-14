@@ -77,7 +77,7 @@ const V2_SERVER_OWNED_FIELDS = [
 
 export function parseSupportedCheckoutContractVersion(
   value: string | null,
-  contractName: "checkout payment" | "checkout payment outcome",
+  contractName: "checkout payment" | "checkout payment outcome" | "checkout payment obligation",
   makeError: (message: string, statusCode: number) => Error,
 ): SupportedCheckoutContractVersion {
   if (value === null || value.trim() === "") {

@@ -26,6 +26,7 @@ import {
   CheckoutPricingError,
 } from "@/lib/checkout/pricing-arithmetic";
 import { PHASE1_SYNTHETIC_COUPON_FIXTURES } from "@/lib/checkout/pricing-fixtures";
+import { CheckoutConflictError } from "@/lib/checkout/checkout-conflict";
 import { PHASE1_SYNTHETIC_CHECKOUT_PRICING_POLICY } from "@/lib/checkout/pricing-policy";
 import { withTenantContext } from "@/lib/tenant/context";
 
@@ -154,9 +155,9 @@ export async function issueAuthenticatedCheckoutQuote(
     }
 
     if (basket.version !== input.expectedBasketVersion) {
-      throw new CheckoutQuoteError(
+      throw new CheckoutConflictError(
+        "basket_version_conflict",
         "Basket version conflict. Reload the basket and retry.",
-        409,
         "expectedBasketVersion",
       );
     }
@@ -192,9 +193,9 @@ export async function issueAuthenticatedCheckoutQuote(
 
       if (existingOperation) {
         if (existingOperation.requestHash !== requestHash) {
-          throw new CheckoutQuoteError(
+          throw new CheckoutConflictError(
+            "conflicting_operation",
             "operationId was already used with a different quote request.",
-            409,
             "operationId",
           );
         }
