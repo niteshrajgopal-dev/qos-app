@@ -108,7 +108,7 @@ QOS verifies the active basket against the customer, tenant, storefront, locatio
 | `open` | Pending, handed off, unknown or awaiting reconciliation. | Keep Pay off. Check the returned attempt by ID. |
 | `paid` | QOS recorded success, including subsequently refunded payments. | Check the matching receipt by ID. A repeat purchase requires a new basket version. |
 
-Treat any failed or mismatched response as unresolved. A 401, 403 or 404 must never release the quote. A 409 on `basketVersion` requires reloading the basket. Keep any prior checkout separate. Retry the read on 429 or transient server errors. Never substitute a latest receipt or automatically submit a payment.
+Treat any failed or mismatched response as unresolved. A 401, 403 or 404 must never release the quote. QOS returns 404 for unknown or other customers’ baskets. A valid but mismatched storefront or location on the customer’s own basket returns 403. A 409 on `basketVersion` requires reloading the basket. Keep any prior checkout separate. Retry the read on 429 or transient server errors. Never substitute a latest receipt or automatically submit a payment.
 
 ### Checkout conflicts
 

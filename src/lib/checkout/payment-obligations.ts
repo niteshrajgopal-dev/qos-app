@@ -82,14 +82,19 @@ export async function readAuthenticatedPaymentObligation(
 ) {
   return withCustomerBasketScope(db, request, context, async (tx, scope) => {
     const [basket] = await tx
-      .select({ id: baskets.id, publicId: baskets.publicId, version: baskets.version, menuId: baskets.menuId })
+      .select({
+        id: baskets.id,
+        publicId: baskets.publicId,
+        version: baskets.version,
+        storefrontId: baskets.storefrontId,
+        locationId: baskets.locationId,
+        menuId: baskets.menuId,
+      })
       .from(baskets)
       .where(
         and(
           eq(baskets.tenantId, scope.tenantId),
           eq(baskets.customerUserId, scope.customerUserId),
-          eq(baskets.storefrontId, scope.binding.storefrontId),
-          eq(baskets.locationId, scope.binding.locationId),
           eq(baskets.publicId, input.basketPublicId),
           eq(baskets.status, "active"),
         ),
@@ -99,6 +104,12 @@ export async function readAuthenticatedPaymentObligation(
 
     if (!basket) {
       throw new CustomerBasketError("Basket not found.", 404, "basketPublicId");
+    }
+    if (basket.storefrontId !== scope.binding.storefrontId) {
+      throw new CustomerBasketError("Basket does not belong to this storefront.", 403, "storefrontPublicId");
+    }
+    if (basket.locationId !== scope.binding.locationId) {
+      throw new CustomerBasketError("Basket does not belong to this location.", 403, "locationPublicId");
     }
     if (basket.version !== input.basketVersion || basket.menuId !== scope.binding.menuId) {
       throw new CheckoutConflictError(

@@ -56,6 +56,7 @@ import {
   TEST_PAYMENTS_API_CONFIG,
 } from "@/lib/payments-service/test-support";
 import { defaultStorefrontDraftConfig } from "@/lib/storefront/default-theme";
+import { upsertStorefrontDeployment } from "@/lib/storefront/storefront-deployments";
 import {
   assignPublishedCollection,
   createStorefront,
@@ -195,6 +196,8 @@ type StoreKey = keyof typeof STORES;
 type SeededStore = {
   key: StoreKey;
   tenantId: string;
+  brandPublicId: string;
+  menuPublicId: string;
   storefrontPublicId: string;
   locationPublicId: string;
   productPublicId: string;
@@ -329,6 +332,8 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
     return {
       key,
       tenantId: hierarchy.tenant.id,
+      brandPublicId: hierarchy.brand.publicId,
+      menuPublicId: menu.publicId,
       storefrontPublicId: store.storefrontPublicId,
       locationPublicId: hierarchy.location.publicId,
       productPublicId: product.publicId,
@@ -2087,10 +2092,48 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
         } })).toEqual(missing);
         expect((await obligationViaRoute(checkout, 2, (url) => url.searchParams.set("locationPublicId", azur.locationPublicId))).status)
           .toBe(404);
+        vi.stubEnv("QOS_STOREFRONT_PUBLIC_ID", "stf_unavailable");
+        expect(await obligationViaRoute(checkout)).toEqual({
+          status: 503, body: { error: "Unable to check the payment status." },
+        });
+        await upsertStorefrontDeployment(db, azur.tenantId, {
+          storefrontPublicId: azur.storefrontPublicId,
+          environment: "dev",
+          region: "uaenorth",
+          containerAppName: "ca-qos-dev-storefront-azur",
+          lifecycleStatus: "active",
+          applicationVersion: "0.12.0",
+          publicId: "sfd_azur_dev_uaenorth",
+        });
         vi.stubEnv("QOS_STOREFRONT_PUBLIC_ID", azur.storefrontPublicId);
-        expect((await obligationViaRoute(checkout)).status).toBe(403);
+        expect(await obligationViaRoute(checkout)).toMatchObject({ status: 403, body: { field: "storefrontPublicId" } });
         expect(await baskets()).toEqual(before);
         expect(fake.requests).toHaveLength(calls);
+      });
+
+      it("rejects an owned basket and operation replay through another storefront of the same tenant", async () => {
+        const fake = newFake();
+        const checkout = await startCheckout(quotes);
+        const operationId = randomUUID();
+        const created = await createViaRoute(checkout, 2, { operationId });
+        expect(created.status).toBe(200);
+        const sibling = await createStorefront(db, quotes.tenantId, {
+          brandPublicId: quotes.brandPublicId,
+          internalName: "Sibling checkout",
+          slug: "sibling-checkout",
+          defaultLocale: "en",
+          supportedLocales: ["en", "ar"],
+          draftConfig: defaultStorefrontDraftConfig("hospitality"),
+          locationPublicIds: [quotes.locationPublicId],
+        });
+        await assignPublishedCollection(db, quotes.tenantId, sibling.publicId, quotes.locationPublicId, quotes.menuPublicId);
+        const other = { ...checkout, context: { ...checkout.context, storefrontPublicId: sibling.publicId } };
+        expect(await obligationViaRoute(other)).toMatchObject({ status: 403, body: { field: "storefrontPublicId" } });
+        expect(await createViaRoute(other, 2, { operationId })).toEqual({
+          status: 404, body: { error: "Payment attempt not found.", field: "quotePublicId" },
+        });
+        expect(await createViaRoute(checkout, 2, { operationId })).toEqual(created);
+        expect(fake.intents.size).toBe(1);
       });
 
       it("keeps a flagged terminal attempt open and releases only confirmed non-payments", async () => {
