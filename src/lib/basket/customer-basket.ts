@@ -27,7 +27,7 @@ import {
 } from "@/lib/basket/menu-eligibility";
 import { requireVerifiedCustomerSession } from "@/lib/customer/session";
 import { enforceDeploymentBoundaryFromRequest } from "@/lib/storefront/storefront-deployment-binding";
-import { withTenantContext } from "@/lib/tenant/context";
+import { type DbTransaction, withTenantContext } from "@/lib/tenant/context";
 import { assertTenantActive } from "@/lib/tenant/tenant-status";
 
 export class CustomerBasketError extends Error {
@@ -428,11 +428,18 @@ type AccountBasketContext = {
   customerUserId: string;
 };
 
-export async function resolveCustomerAccountBasketContext(
+/** Authenticate and scope an account lookup without creating or rebinding a basket. */
+export async function withCustomerBasketScope<T>(
   db: DbClient,
   request: Request,
   input: BasketContextInput,
-): Promise<AccountBasketContext> {
+  read: (tx: DbTransaction, scope: {
+    tenantId: string;
+    customerUserId: string;
+    binding: Awaited<ReturnType<typeof resolveStorefrontBinding>>;
+    locale: ReturnType<typeof parseBasketLocale>;
+  }) => Promise<T>,
+): Promise<T> {
   const session = await requireVerifiedCustomerSession(request);
   const context = parseBasketContextInput(input);
 
@@ -462,9 +469,25 @@ export async function resolveCustomerAccountBasketContext(
       context.locationPublicId,
     );
 
+    return read(tx, {
+      tenantId: storefrontRow.tenantId,
+      customerUserId: session.user.id,
+      binding,
+      locale: context.locale,
+    });
+  });
+}
+
+export async function resolveCustomerAccountBasketContext(
+  db: DbClient,
+  request: Request,
+  input: BasketContextInput,
+): Promise<AccountBasketContext> {
+  return withCustomerBasketScope(db, request, input, async (tx, scope) => {
+    const { tenantId, customerUserId, binding } = scope;
     const bindingSnapshot = await loadPublishedMenuSnapshot(
       tx,
-      storefrontRow.tenantId,
+      tenantId,
       binding.menuId,
       binding.locationId,
     );
@@ -472,7 +495,7 @@ export async function resolveCustomerAccountBasketContext(
     const [tenant] = await tx
       .select({ baseCurrency: tenants.baseCurrency })
       .from(tenants)
-      .where(eq(tenants.id, storefrontRow.tenantId))
+      .where(eq(tenants.id, tenantId))
       .limit(1);
 
     if (!tenant) {
@@ -484,8 +507,8 @@ export async function resolveCustomerAccountBasketContext(
       .from(storefrontCustomerBaskets)
       .where(
         and(
-          eq(storefrontCustomerBaskets.tenantId, storefrontRow.tenantId),
-          eq(storefrontCustomerBaskets.customerUserId, session.user.id),
+          eq(storefrontCustomerBaskets.tenantId, tenantId),
+          eq(storefrontCustomerBaskets.customerUserId, customerUserId),
           eq(storefrontCustomerBaskets.storefrontId, binding.storefrontId),
           eq(storefrontCustomerBaskets.locationId, binding.locationId),
         ),
@@ -496,13 +519,13 @@ export async function resolveCustomerAccountBasketContext(
       [basket] = await tx
         .insert(storefrontCustomerBaskets)
         .values({
-          tenantId: storefrontRow.tenantId,
+          tenantId,
           storefrontId: binding.storefrontId,
           locationId: binding.locationId,
           menuId: binding.menuId,
-          customerUserId: session.user.id,
+          customerUserId,
           publicId: generateBasketPublicId(),
-          locale: context.locale,
+          locale: scope.locale,
           currency: tenant.baseCurrency,
         })
         .returning();
@@ -515,7 +538,7 @@ export async function resolveCustomerAccountBasketContext(
     if (basket.menuId !== binding.menuId) {
       basket = await rebindBasketToPublishedMenu(
         tx,
-        storefrontRow.tenantId,
+        tenantId,
         basket,
         binding.menuId,
         bindingSnapshot,
@@ -523,9 +546,9 @@ export async function resolveCustomerAccountBasketContext(
     }
 
     return {
-      tenantId: storefrontRow.tenantId,
+      tenantId,
       basketId: basket.id,
-      customerUserId: session.user.id,
+      customerUserId,
     };
   });
 }

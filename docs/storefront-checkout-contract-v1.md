@@ -68,7 +68,7 @@ Branding sets the button background and text colours as a pair with a contrast r
 
 ## Checkout contract version 2
 
-Version 1 of `POST /api/public/checkout/payment-attempts`, the status route and `payment-returns/latest` are unchanged. Existing Quotes and Azur clients keep sending `contractVersion: 1` and get the same response keys; tests pin them.
+The successful version 1 payment, status and latest-return response shapes are unchanged. Existing Quotes and Azur clients can continue sending `contractVersion: 1`.
 
 A storefront opts in by sending `contractVersion: 2`. The response is `{ checkout }` with:
 
@@ -82,6 +82,47 @@ A storefront opts in by sending `contractVersion: 2`. The response is `{ checkou
 Version 2 create rejects server-owned fields in the body (`tenantId`, `merchantId`, `processingOwner`, `configVersion`, `returnUrl` and similar) with 400.
 
 **Resume.** To resume, re-send the same create request. QOS reuses the open attempt for that quote and returns the same redirect; it does not create a second payment. A status read never offers the redirect again.
+
+## Basket payment obligations (QOS-251)
+
+`GET /api/public/checkout/payment-obligations` requires the verified customer session. The storefront proxy supplies its trusted `storefrontPublicId` and `locationPublicId`, plus `basketPublicId` and integer `basketVersion` from the original server basket. Send `contractVersion=1` or `contractVersion=2`. Each query parameter is required exactly once. Both versions use the same envelope.
+
+```json
+{
+  "obligation": {
+    "contractVersion": 2,
+    "state": "open",
+    "paymentAttemptPublicId": "pa_example",
+    "quotePublicId": "qt_example",
+    "basketPublicId": "bsk_example",
+    "basketVersion": 7
+  }
+}
+```
+
+QOS verifies the active basket against the customer, tenant, storefront, location and version. The read never creates or rebinds a basket, contacts a provider or looks up a latest receipt. All responses include `Cache-Control: private, no-store` and `Vary: Cookie`.
+
+| State | Meaning | Storefront action |
+| --- | --- | --- |
+| `none` | No blocking attempt for this exact version. Both payment and quote IDs are null. | After expiry, offer an explicit action to request a fresh quote. Keep the payment operation ID and recheck checkout settings. |
+| `open` | Pending, handed off, unknown or awaiting reconciliation. | Keep Pay off. Check the returned attempt by ID. |
+| `paid` | QOS recorded success, including subsequently refunded payments. | Check the matching receipt by ID. A repeat purchase requires a new basket version. |
+
+Treat any failed or mismatched response as unresolved. A 401, 403 or 404 must never release the quote. QOS returns 404 for unknown or other customers’ baskets. A valid but mismatched storefront or location on the customer’s own basket returns 403. A 409 on `basketVersion` requires reloading the basket. Keep any prior checkout separate. Retry the read on 429 or transient server errors. Never substitute a latest receipt or automatically submit a payment.
+
+### Checkout conflicts
+
+HTTP 409 responses keep the existing `error` text and `field`. Use `code` for decisions on both contract versions. The two payment conflicts include the signed-in customer's blocking `paymentAttemptPublicId` and `quotePublicId`. A conflict alone cannot confirm an order or clear a basket.
+
+| Code | Handling |
+| --- | --- |
+| `payment_open`, `already_paid` | Check the original attempt. Both take precedence over expiry of a competing quote. |
+| `quote_expired` | Read the exact obligation before offering a replacement. |
+| `basket_version_conflict`, `quote_version_conflict` | Reload the relevant state and require an explicit decision. |
+| `conflicting_operation` | The operation ID was already used with a different request. Recover the original operation. |
+| `lines_ineligible`, `prices_changed`, `unsupported_currency` | Resolve the basket or currency issue before starting checkout. |
+
+A successful read is a snapshot. The payment POST locks the basket and rechecks both processing owners before reserving an attempt. A second tab cannot use an earlier `none` or a new quote after settlement to charge the same version again. Replays remain bound to their original attempt and processor across merchant rollback. A confirmed failed, cancelled or expired payment releases the version only when reconciliation is clear and there is no other blocking attempt.
 
 ## Polling
 

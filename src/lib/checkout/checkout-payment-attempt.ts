@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 
-import { and, desc, eq, gte, inArray, or } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 
 import type { DbClient } from "@/db/client";
 import {
@@ -17,6 +17,8 @@ import {
   CustomerBasketError,
   resolveCustomerAccountBasketContext,
 } from "@/lib/basket/customer-basket";
+import { CheckoutConflictError } from "@/lib/checkout/checkout-conflict";
+import { findBlockingPayment } from "@/lib/checkout/payment-obligations";
 import type { CheckoutQuoteResponse } from "@/lib/checkout/checkout-quote-contract";
 import type { CheckoutPaymentAttemptResponse } from "@/lib/checkout/checkout-payment-contract";
 import {
@@ -63,12 +65,6 @@ const FORBIDDEN_CLIENT_FIELDS = [
   "providerAccountId",
   "providerMode",
   "provider",
-] as const;
-
-const ACTIVE_PAYMENT_STATUSES = [
-  "pending",
-  "provider_handoff",
-  "unknown",
 ] as const;
 
 export class CheckoutPaymentError extends Error {
@@ -236,8 +232,17 @@ async function loadExistingPaymentOperation(
       requestHash: storefrontCheckoutPaymentOperations.requestHash,
       responseSnapshot: storefrontCheckoutPaymentOperations.responseSnapshot,
       paymentAttemptId: storefrontCheckoutPaymentOperations.paymentAttemptId,
+      basketId: storefrontCheckoutPaymentAttempts.basketId,
     })
     .from(storefrontCheckoutPaymentOperations)
+    .innerJoin(
+      storefrontCheckoutPaymentAttempts,
+      and(
+        eq(storefrontCheckoutPaymentAttempts.id, storefrontCheckoutPaymentOperations.paymentAttemptId),
+        eq(storefrontCheckoutPaymentAttempts.tenantId, tenantId),
+        eq(storefrontCheckoutPaymentAttempts.customerUserId, customerUserId),
+      ),
+    )
     .where(
       and(
         eq(storefrontCheckoutPaymentOperations.tenantId, tenantId),
@@ -323,11 +328,15 @@ export async function createAuthenticatedPaymentAttempt(
 
   if (replay) {
     if (replay.requestHash !== requestHash) {
-      throw new CheckoutPaymentError(
+      throw new CheckoutConflictError(
+        "conflicting_operation",
         "operationId was already used with a different payment request.",
-        409,
         "operationId",
       );
+    }
+
+    if (replay.basketId !== accountContext.basketId) {
+      throw new CheckoutPaymentError("Payment attempt not found.", 404, "quotePublicId");
     }
 
     const snapshot = replay.responseSnapshot as CheckoutPaymentAttemptResponse;
@@ -375,18 +384,10 @@ export async function createAuthenticatedPaymentAttempt(
       }
 
       if (quoteRow.version !== expectedQuoteVersion) {
-        throw new CheckoutPaymentError(
+        throw new CheckoutConflictError(
+          "quote_version_conflict",
           "Quote version conflict. Request a fresh quote and retry.",
-          409,
           "expectedQuoteVersion",
-        );
-      }
-
-      if (quoteRow.expiresAt.getTime() <= Date.now()) {
-        throw new CheckoutPaymentError(
-          "Checkout quote has expired.",
-          409,
-          "quotePublicId",
         );
       }
 
@@ -473,6 +474,54 @@ export async function createAuthenticatedPaymentAttempt(
         );
       }
 
+      // A status read is only a snapshot. Recheck under the common basket
+      // lock, including after settlement and before reporting quote expiry.
+      const conflictingAttempt = await findBlockingPayment(
+        tx,
+        {
+          tenantId: accountContext.tenantId,
+          customerUserId: accountContext.customerUserId,
+          basketId: basket.id,
+          basketVersion: quoteRow.basketVersion,
+        },
+        quoteRow.id,
+      );
+
+      if (
+        conflictingAttempt?.processingOwner === PAYMENTS_SERVICE_OWNER &&
+        conflictingAttempt.quoteId === quoteRow.id
+      ) {
+        return { owner: "resume" as const, attemptId: conflictingAttempt.id };
+      }
+
+      if (conflictingAttempt) {
+        const paid = conflictingAttempt.status === "succeeded";
+        throw new CheckoutConflictError(
+          paid ? "already_paid" : "payment_open",
+          paid
+            ? "This checkout has already been paid."
+            : "A payment for this basket is still being confirmed. Check its status before trying again.",
+          "quotePublicId",
+          conflictingAttempt,
+        );
+      }
+
+      if (basket.version !== quoteRow.basketVersion) {
+        throw new CheckoutConflictError(
+          "basket_version_conflict",
+          "Basket version conflict. Reload the basket and retry.",
+          "basketVersion",
+        );
+      }
+
+      if (quoteRow.expiresAt.getTime() <= Date.now()) {
+        throw new CheckoutConflictError(
+          "quote_expired",
+          "Checkout quote has expired.",
+          "quotePublicId",
+        );
+      }
+
       const quote = quoteRow.snapshot as CheckoutQuoteResponse;
 
       if (quote.totalMinor <= 0) {
@@ -491,61 +540,6 @@ export async function createAuthenticatedPaymentAttempt(
         quote,
       );
 
-      // A second tab may hold a quote issued before the first payment
-      // settled. Only a new quote issued after settlement can pay again.
-      const sameQuote = eq(storefrontCheckoutPaymentAttempts.quoteId, quoteRow.id);
-      const [conflictingAttempt] = await tx
-        .select({
-          id: storefrontCheckoutPaymentAttempts.id,
-          quoteId: storefrontCheckoutPaymentAttempts.quoteId,
-          status: storefrontCheckoutPaymentAttempts.status,
-          processingOwner: storefrontCheckoutPaymentAttempts.processingOwner,
-        })
-        .from(storefrontCheckoutPaymentAttempts)
-        .innerJoin(
-          storefrontCheckoutQuotes,
-          and(
-            eq(storefrontCheckoutQuotes.tenantId, storefrontCheckoutPaymentAttempts.tenantId),
-            eq(storefrontCheckoutQuotes.id, storefrontCheckoutPaymentAttempts.quoteId),
-          ),
-        )
-        .where(
-          and(
-            eq(storefrontCheckoutPaymentAttempts.tenantId, accountContext.tenantId),
-            eq(storefrontCheckoutPaymentAttempts.customerUserId, accountContext.customerUserId),
-            eq(storefrontCheckoutPaymentAttempts.basketId, basket.id),
-            eq(storefrontCheckoutQuotes.basketVersion, quoteRow.basketVersion),
-            or(
-              inArray(storefrontCheckoutPaymentAttempts.status, [...ACTIVE_PAYMENT_STATUSES]),
-              eq(storefrontCheckoutPaymentAttempts.needsReconciliation, true),
-              and(
-                eq(storefrontCheckoutPaymentAttempts.status, "succeeded"),
-                or(sameQuote, gte(storefrontCheckoutPaymentAttempts.reconciledAt, quoteRow.createdAt)),
-              ),
-            ),
-          ),
-        )
-        // Prefer the original attempt when a later purchase is also open.
-        .orderBy(desc(sameQuote))
-        .limit(1);
-
-      if (
-        conflictingAttempt?.processingOwner === PAYMENTS_SERVICE_OWNER &&
-        conflictingAttempt.quoteId === quoteRow.id
-      ) {
-        return { owner: "resume" as const, attemptId: conflictingAttempt.id };
-      }
-
-      if (conflictingAttempt) {
-        throw new CheckoutPaymentError(
-          conflictingAttempt.status === "succeeded"
-            ? "This checkout has already been paid."
-            : "A payment for this basket is still being confirmed. Check its status before trying again.",
-          409,
-          "quotePublicId",
-        );
-      }
-
       const pilotMerchant = tenant
         ? selectPilotMerchantForCheckout(
             {
@@ -561,9 +555,9 @@ export async function createAuthenticatedPaymentAttempt(
 
       if (pilotMerchant && tenant) {
         if (quote.currency !== "AED") {
-          throw new CheckoutPaymentError(
+          throw new CheckoutConflictError(
+            "unsupported_currency",
             "Payments pilot checkout requires an AED quote.",
-            409,
             "quotePublicId",
           );
         }
@@ -925,9 +919,9 @@ async function persistPaymentOperation(
 
     if (replay) {
       if (replay.requestHash !== requestHash) {
-        throw new CheckoutPaymentError(
+        throw new CheckoutConflictError(
+          "conflicting_operation",
           "operationId was already used with a different payment request.",
-          409,
           "operationId",
         );
       }

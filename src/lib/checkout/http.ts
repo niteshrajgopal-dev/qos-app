@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { CheckoutConflictError } from "@/lib/checkout/checkout-conflict";
 import { CheckoutPaymentContractError } from "@/lib/checkout/checkout-payment-contract";
 import { CheckoutPaymentError } from "@/lib/checkout/checkout-payment-attempt";
 import { CheckoutPaymentOutcomeContractError } from "@/lib/checkout/checkout-payment-outcome-contract";
@@ -19,6 +20,19 @@ export function mapCheckoutRouteError(error: unknown) {
   const tenantInactive = mapTenantInactiveRouteError(error);
   if (tenantInactive) {
     return tenantInactive;
+  }
+
+  if (error instanceof CheckoutConflictError) {
+    return {
+      statusCode: error.statusCode,
+      body: {
+        error: error.message,
+        code: error.code,
+        field: error.field,
+        paymentAttemptPublicId: error.paymentAttemptPublicId,
+        quotePublicId: error.quotePublicId,
+      },
+    };
   }
 
   if (error instanceof CheckoutPaymentContractError) {
@@ -62,6 +76,7 @@ export function mapCheckoutRouteError(error: unknown) {
       body: {
         error: error.message,
         field: error.field,
+        ...(error.lineValidations && { code: "lines_ineligible" }),
         lineValidations: error.lineValidations,
       },
     };
@@ -80,6 +95,7 @@ export function mapCheckoutRouteError(error: unknown) {
       body: {
         error: error.message,
         field: error.field,
+        ...(error.priceCorrections && { code: "prices_changed" }),
         priceCorrections: error.priceCorrections,
       },
     };
@@ -125,5 +141,8 @@ export function mapCheckoutRouteError(error: unknown) {
 
 export function checkoutErrorResponse(error: unknown) {
   const mapped = mapCheckoutRouteError(error);
-  return NextResponse.json(mapped.body, { status: mapped.statusCode });
+  return NextResponse.json(mapped.body, {
+    status: mapped.statusCode,
+    headers: { "Cache-Control": "private, no-store", Vary: "Cookie" },
+  });
 }

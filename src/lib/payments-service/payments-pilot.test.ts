@@ -10,6 +10,7 @@ import { POST as paymentsWebhookPOST } from "@/app/api/webhooks/payments/route";
 import { POST as stripeWebhookPOST } from "@/app/api/webhooks/stripe/checkout/route";
 import { POST as paymentAttemptsPOST } from "@/app/api/public/checkout/payment-attempts/route";
 import { GET as paymentAttemptGET } from "@/app/api/public/checkout/payment-attempts/[paymentAttemptPublicId]/route";
+import { GET as paymentObligationsGET } from "@/app/api/public/checkout/payment-obligations/route";
 import { GET as latestReturnGET } from "@/app/api/public/checkout/payment-returns/latest/route";
 import { GET as providerSessionOutcomeGET } from "@/app/api/public/checkout/provider-sessions/[providerReference]/outcome/route";
 import {
@@ -21,6 +22,8 @@ import {
   storefrontCheckoutPaymentOperations,
   storefrontCheckoutPaymentRefunds,
   storefrontCheckoutProviderEvents,
+  storefrontCheckoutQuotes,
+  storefrontCustomerBaskets,
   storefronts,
 } from "@/db/schema";
 import { hasIntegrationDatabase, integrationDatabaseUrl, resetAndMigrate } from "@/db/test-utils";
@@ -53,6 +56,7 @@ import {
   TEST_PAYMENTS_API_CONFIG,
 } from "@/lib/payments-service/test-support";
 import { defaultStorefrontDraftConfig } from "@/lib/storefront/default-theme";
+import { upsertStorefrontDeployment } from "@/lib/storefront/storefront-deployments";
 import {
   assignPublishedCollection,
   createStorefront,
@@ -192,6 +196,8 @@ type StoreKey = keyof typeof STORES;
 type SeededStore = {
   key: StoreKey;
   tenantId: string;
+  brandPublicId: string;
+  menuPublicId: string;
   storefrontPublicId: string;
   locationPublicId: string;
   productPublicId: string;
@@ -326,6 +332,8 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
     return {
       key,
       tenantId: hierarchy.tenant.id,
+      brandPublicId: hierarchy.brand.publicId,
+      menuPublicId: menu.publicId,
       storefrontPublicId: store.storefrontPublicId,
       locationPublicId: hierarchy.location.publicId,
       productPublicId: product.publicId,
@@ -1979,6 +1987,211 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
         }]);
       }
 
+      async function obligationViaRoute(
+        checkout: Checkout,
+        version = 2,
+        change?: (url: URL) => void,
+      ) {
+        const request = routeRequest(checkout, "/api/public/checkout/payment-obligations", version);
+        const url = new URL(request.url);
+        url.searchParams.set("basketPublicId", checkout.quote.basketPublicId);
+        url.searchParams.set("basketVersion", String(checkout.quote.basketVersion));
+        change?.(url);
+        const response = await paymentObligationsGET(new Request(url, { headers: request.headers }));
+        expect(response.headers.get("cache-control")).toBe("private, no-store");
+        expect(response.headers.get("vary")).toBe("Cookie");
+        const body = (await response.json()) as Json;
+        if (response.status !== 200) {
+          expect(body).not.toHaveProperty("obligation");
+          expect(body).not.toHaveProperty("paymentAttemptPublicId");
+          expect(body).not.toHaveProperty("quotePublicId");
+        }
+        return { status: response.status, body };
+      }
+
+      async function expireQuote(quote: Checkout["quote"]) {
+        await db.update(storefrontCheckoutQuotes)
+          .set({ expiresAt: new Date(Date.now() - 60_000) })
+          .where(eq(storefrontCheckoutQuotes.publicId, quote.quotePublicId));
+      }
+
+      it.each(stores)(
+        "reads just the verified %s obligation from none through open to paid without provider I/O",
+        async (key, flag) => {
+          const fake = newFake();
+          const checkout = await startCheckout(key === "quotes" ? quotes : azur);
+          const { basketPublicId, basketVersion, quotePublicId } = checkout.quote;
+          const basket = { basketPublicId, basketVersion };
+          const before = await obligationViaRoute(checkout, 1);
+          expect(before).toEqual({ status: 200, body: { obligation: {
+            ...basket, contractVersion: 1, state: "none", paymentAttemptPublicId: null, quotePublicId: null,
+          } } });
+          expect(fake.requests).toHaveLength(0);
+
+          const operationId = randomUUID();
+          const result = await createViaRoute(checkout, 2, { operationId });
+          const paymentAttemptPublicId = String(result.body.checkout.paymentAttemptPublicId);
+          const row = await loadAttempt(paymentAttemptPublicId);
+          process.env[flag] = "false";
+          const calls = fake.requests.length;
+          const ids = { ...basket, paymentAttemptPublicId, quotePublicId };
+          expect(await obligationViaRoute(checkout)).toEqual({
+            status: 200, body: { obligation: { ...ids, contractVersion: 2, state: "open" } },
+          });
+          expect(fake.requests).toHaveLength(calls);
+          expect(await loadAttempt(paymentAttemptPublicId)).toEqual(row);
+          expect(await createViaRoute(checkout, 2, {
+            operationId, extra: { returnPath: "/checkout/other" },
+          })).toMatchObject({ status: 409, body: { field: "operationId", code: "conflicting_operation" } });
+
+          expect((await paymentsStatusEvent(key, row.paymentsPaymentId!, "succeeded")).status).toBe(200);
+          const afterWebhook = fake.requests.length;
+          for (const contractVersion of [1, 2]) {
+            expect(await obligationViaRoute(checkout, contractVersion)).toEqual({
+              status: 200, body: { obligation: { ...ids, contractVersion, state: "paid" } },
+            });
+          }
+          expect(fake.requests).toHaveLength(afterWebhook);
+          await expectSingleAttempt(row);
+        },
+      );
+
+      it("rejects missing or ambiguous assertions and stale basket versions", async () => {
+        const checkout = await startCheckout(quotes);
+        for (const field of ["storefrontPublicId", "locationPublicId", "basketPublicId", "basketVersion", "contractVersion"]) {
+          expect(await obligationViaRoute(checkout, 2, (url) => url.searchParams.delete(field)))
+            .toMatchObject({ status: 400, body: { field } });
+          expect(await obligationViaRoute(checkout, 2, (url) => url.searchParams.append(field, "1")))
+            .toMatchObject({ status: 400, body: { field } });
+        }
+        for (const version of ["0", "-1", "1.5", "2e0", "9007199254740993"]) {
+          expect(await obligationViaRoute(checkout, 2, (url) => url.searchParams.set("basketVersion", version)))
+            .toMatchObject({ status: 400, body: { field: "basketVersion" } });
+        }
+        expect((await obligationViaRoute(checkout, 3)).status).toBe(406);
+        const stale = String(checkout.quote.basketVersion + 1);
+        expect(await obligationViaRoute(checkout, 2, (url) => url.searchParams.set("basketVersion", stale)))
+          .toMatchObject({ status: 409, body: { code: "basket_version_conflict", field: "basketVersion" } });
+      });
+
+      it("never substitutes another customer, branch, store or receipt and never provisions a basket", async () => {
+        const fake = newFake();
+        const { checkout, row } = await startServicePayment(quotes, fake);
+        const other = await startCheckout(quotes);
+        const calls = fake.requests.length;
+        const baskets = () => db.select().from(storefrontCustomerBaskets)
+          .where(eq(storefrontCustomerBaskets.customerUserId, row.customerUserId));
+        const before = await baskets();
+        expect(before).toHaveLength(1);
+        expect((await obligationViaRoute({ ...checkout, request: new Request(checkout.request.url) })).status).toBe(401);
+        const missing = await obligationViaRoute(checkout, 2, (url) => url.searchParams.set("basketPublicId", "bsk_missing"));
+        expect(missing).toEqual({ status: 404, body: { error: "Basket not found.", field: "basketPublicId" } });
+        expect(await obligationViaRoute({ ...checkout, request: other.request })).toEqual(missing);
+        expect(await obligationViaRoute({ ...checkout, context: {
+          storefrontPublicId: azur.storefrontPublicId, locationPublicId: azur.locationPublicId,
+        } })).toEqual(missing);
+        expect((await obligationViaRoute(checkout, 2, (url) => url.searchParams.set("locationPublicId", azur.locationPublicId))).status)
+          .toBe(404);
+        vi.stubEnv("QOS_STOREFRONT_PUBLIC_ID", "stf_unavailable");
+        expect(await obligationViaRoute(checkout)).toEqual({
+          status: 503, body: { error: "Unable to check the payment status." },
+        });
+        await upsertStorefrontDeployment(db, azur.tenantId, {
+          storefrontPublicId: azur.storefrontPublicId,
+          environment: "dev",
+          region: "uaenorth",
+          containerAppName: "ca-qos-dev-storefront-azur",
+          lifecycleStatus: "active",
+          applicationVersion: "0.12.0",
+          publicId: "sfd_azur_dev_uaenorth",
+        });
+        vi.stubEnv("QOS_STOREFRONT_PUBLIC_ID", azur.storefrontPublicId);
+        expect(await obligationViaRoute(checkout)).toMatchObject({ status: 403, body: { field: "storefrontPublicId" } });
+        expect(await baskets()).toEqual(before);
+        expect(fake.requests).toHaveLength(calls);
+      });
+
+      it("rejects an owned basket and operation replay through another storefront of the same tenant", async () => {
+        const fake = newFake();
+        const checkout = await startCheckout(quotes);
+        const operationId = randomUUID();
+        const created = await createViaRoute(checkout, 2, { operationId });
+        expect(created.status).toBe(200);
+        const sibling = await createStorefront(db, quotes.tenantId, {
+          brandPublicId: quotes.brandPublicId,
+          internalName: "Sibling checkout",
+          slug: "sibling-checkout",
+          defaultLocale: "en",
+          supportedLocales: ["en", "ar"],
+          draftConfig: defaultStorefrontDraftConfig("hospitality"),
+          locationPublicIds: [quotes.locationPublicId],
+        });
+        await assignPublishedCollection(db, quotes.tenantId, sibling.publicId, quotes.locationPublicId, quotes.menuPublicId);
+        const other = { ...checkout, context: { ...checkout.context, storefrontPublicId: sibling.publicId } };
+        expect(await obligationViaRoute(other)).toMatchObject({ status: 403, body: { field: "storefrontPublicId" } });
+        expect(await createViaRoute(other, 2, { operationId })).toEqual({
+          status: 404, body: { error: "Payment attempt not found.", field: "quotePublicId" },
+        });
+        expect(await createViaRoute(checkout, 2, { operationId })).toEqual(created);
+        expect(fake.intents.size).toBe(1);
+      });
+
+      it("keeps a flagged terminal attempt open and releases only confirmed non-payments", async () => {
+        const fake = newFake();
+        const { checkout, row } = await startServicePayment(azur, fake);
+        const calls = fake.requests.length;
+        for (const status of ["failed", "expired", "cancelled"] as const) {
+          for (const needsReconciliation of [true, false]) {
+            await db.update(storefrontCheckoutPaymentAttempts).set({ status, needsReconciliation })
+              .where(eq(storefrontCheckoutPaymentAttempts.id, row.id));
+            expect(await obligationViaRoute(checkout)).toMatchObject({
+              status: 200, body: { obligation: {
+                state: needsReconciliation ? "open" : "none",
+                paymentAttemptPublicId: needsReconciliation ? row.publicId : null,
+              } },
+            });
+          }
+        }
+        expect(fake.requests).toHaveLength(calls);
+      });
+
+      it("refuses an unpaid stale quote if the basket changes after the read", async () => {
+        const fake = newFake();
+        const checkout = await startCheckout(azur);
+        expect((await obligationViaRoute(checkout)).body.obligation.state).toBe("none");
+        await upsertCustomerAccountBasketLine(db, checkout.request, {
+          ...checkout.context, productPublicId: azur.productPublicId, quantity: 3,
+          expectedVersion: checkout.quote.basketVersion,
+        });
+        expect(await createViaRoute(checkout, 2)).toMatchObject({
+          status: 409, body: { code: "basket_version_conflict", field: "basketVersion" },
+        });
+        expect(fake.requests).toHaveLength(0);
+      });
+
+      it("allows explicit recovery after expiry only while the same version is clear", async () => {
+        const fake = newFake();
+        const checkout = await startCheckout(quotes);
+        await expireQuote(checkout.quote);
+        const operationId = randomUUID();
+        expect(await createViaRoute(checkout, 1, { operationId })).toEqual({ status: 409, body: {
+          code: "quote_expired", field: "quotePublicId", error: "Checkout quote has expired.",
+        } });
+        expect((await obligationViaRoute(checkout)).body.obligation.state).toBe("none");
+        expect(fake.requests).toHaveLength(0);
+        const quote = await issueAuthenticatedCheckoutQuote(db, checkout.request, checkout.context, {
+          expectedBasketVersion: checkout.quote.basketVersion, operationId: randomUUID(),
+        });
+        const created = await createViaRoute({ ...checkout, quote }, 2, { operationId });
+        expect(created.status).toBe(200);
+        expect(await createViaRoute(checkout, 1)).toEqual({ status: 409, body: {
+          code: "payment_open", field: "quotePublicId",
+          error: "A payment for this basket is still being confirmed. Check its status before trying again.",
+          quotePublicId: quote.quotePublicId, paymentAttemptPublicId: created.body.checkout.paymentAttemptPublicId,
+        } });
+        expect(fake.intents.size).toBe(1);
+      });
+
       it.each(stores)(
         "drains both owners during %s rollback, isolates the other store and refunds each payment once",
         async (key, flag, otherKey) => {
@@ -1997,6 +2210,9 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
           const legacyRow = await loadAttempt(String(original.body.checkout.paymentAttemptPublicId));
           expect(legacyRow).toMatchObject({ processingOwner: "legacy_qos", status: "provider_handoff" });
           const completeLegacy = completedSession(stripe.mock.calls[0][0], sessionId);
+          expect((await obligationViaRoute(legacy)).body.obligation).toMatchObject({
+            state: "open", paymentAttemptPublicId: legacyRow.publicId, quotePublicId: legacy.quote.quotePublicId,
+          });
 
           process.env[flag] = "true";
           expect(await createViaRoute(legacy, 2, legacyOp)).toEqual(original);
@@ -2051,7 +2267,12 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
             });
           }
           // A new operation ID must not reopen a paid quote after rollback.
-          expect(await createViaRoute(legacy, 2)).toMatchObject({ status: 409, body: { field: "quotePublicId" } });
+          expect((await obligationViaRoute(legacy, 1)).body.obligation).toMatchObject({
+            state: "paid", paymentAttemptPublicId: legacyRow.publicId,
+          });
+          expect(await createViaRoute(legacy, 2)).toMatchObject({ status: 409, body: {
+            field: "quotePublicId", code: "already_paid", paymentAttemptPublicId: legacyRow.publicId,
+          } });
           expect((await createViaRoute(service, 2)).body.checkout).toMatchObject({
             paymentAttemptPublicId: row.publicId, nextAction: { type: "poll" },
           });
@@ -2275,7 +2496,12 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
           };
           expect(replacement.quote.quotePublicId).not.toBe(checkout.quote.quotePublicId);
           const priorSessions = stripeMocks.sessions.length;
-          expect(await createViaRoute(replacement, 2)).toMatchObject({ status: 409, body: { field: "quotePublicId" } });
+          expect((await obligationViaRoute(replacement)).body.obligation).toMatchObject({
+            state: "open", paymentAttemptPublicId: id, quotePublicId: checkout.quote.quotePublicId,
+          });
+          expect(await createViaRoute(replacement, 2)).toMatchObject({ status: 409, body: {
+            field: "quotePublicId", code: "payment_open", paymentAttemptPublicId: id,
+          } });
           expect(stripeMocks.sessions).toHaveLength(priorSessions);
 
           // The original service attempt can still reconcile without a callback.
@@ -2285,6 +2511,7 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
             processingOwner: "payments_service", paymentAttemptPublicId: id, status: "cancelled",
           });
           expect(fake.intents.size).toBe(1);
+          expect((await obligationViaRoute(replacement)).body.obligation.state).toBe("none");
           expect((await createViaRoute(replacement, 2)).body.checkout.processingOwner).toBe("legacy_qos");
           expect(stripeMocks.sessions).toHaveLength(priorSessions + 1);
         },
@@ -2296,23 +2523,57 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
         const quote = await issueAuthenticatedCheckoutQuote(db, checkout.request, checkout.context, {
           expectedBasketVersion: checkout.quote.basketVersion, operationId: randomUUID(),
         });
-        const results = await Promise.all([createViaRoute(checkout, 2), createViaRoute({ ...checkout, quote }, 2)]);
+        const tabs = [checkout, { ...checkout, quote }];
+        const reads = await Promise.all(tabs.map((tab) => obligationViaRoute(tab)));
+        expect(reads.map((read) => read.body.obligation.state)).toEqual(["none", "none"]);
+        const results = await Promise.all(tabs.map((tab) => createViaRoute(tab, 2)));
         expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+        const winner = results.find((result) => result.status === 200)!.body.checkout;
+        expect(results.find((result) => result.status === 409)!.body).toMatchObject({
+          code: "payment_open", paymentAttemptPublicId: winner.paymentAttemptPublicId,
+          quotePublicId: winner.quotePublicId,
+        });
         expect(fake.intents.size).toBe(1);
       });
 
-      it("blocks a stale tab but allows an intentional repeat purchase quoted after settlement", async () => {
+      it("blocks stale, expired and newly issued quotes after payment until the basket version changes", async () => {
         const fake = newFake();
-        const { checkout, row } = await startServicePayment(quotes, fake);
-        const requote = () =>
+        const checkout = await startCheckout(quotes);
+        const requote = (expectedBasketVersion = checkout.quote.basketVersion) =>
           issueAuthenticatedCheckoutQuote(db, checkout.request, checkout.context, {
-            expectedBasketVersion: checkout.quote.basketVersion, operationId: randomUUID(),
+            expectedBasketVersion, operationId: randomUUID(),
           });
         const stale = await requote();
+        expect((await obligationViaRoute(checkout)).body.obligation.state).toBe("none");
+
+        // Tab A pays and the merchant rolls back while tab B holds the earlier read.
+        const created = await createViaRoute(checkout, 2);
+        const row = await loadAttempt(String(created.body.checkout.paymentAttemptPublicId));
         process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "false";
         expect((await paymentsStatusEvent("quotes", row.paymentsPaymentId!, "succeeded")).status).toBe(200);
-        expect((await createViaRoute({ ...checkout, quote: stale }, 1)).status).toBe(409);
-        const fresh = await createViaRoute({ ...checkout, quote: await requote() }, 1);
+        const blocked = { status: 409, body: {
+          error: "This checkout has already been paid.", code: "already_paid", field: "quotePublicId",
+          paymentAttemptPublicId: row.publicId, quotePublicId: checkout.quote.quotePublicId,
+        } };
+        const sessions = stripeMocks.sessions.length;
+        expect(await createViaRoute({ ...checkout, quote: stale }, 1)).toEqual(blocked);
+        await expireQuote(stale);
+        expect(await createViaRoute({ ...checkout, quote: stale }, 2)).toEqual(blocked);
+        expect(await createViaRoute({ ...checkout, quote: await requote() }, 1)).toEqual(blocked);
+        expect(stripeMocks.sessions).toHaveLength(sessions);
+
+        const basket = await upsertCustomerAccountBasketLine(db, checkout.request, {
+          ...checkout.context, productPublicId: quotes.productPublicId, quantity: 3,
+          expectedVersion: checkout.quote.basketVersion,
+        });
+        expect(basket.version).toBeGreaterThan(checkout.quote.basketVersion);
+        expect(await obligationViaRoute(checkout)).toMatchObject({
+          status: 409, body: { field: "basketVersion", code: "basket_version_conflict" },
+        });
+        const repeat = { ...checkout, quote: await requote(basket.version) };
+        expect((await obligationViaRoute(repeat)).body.obligation.state).toBe("none");
+        const fresh = await createViaRoute(repeat, 1);
+        expect(stripeMocks.sessions).toHaveLength(sessions + 1);
         expect(fresh.body.paymentAttempt).toMatchObject({ processingOwner: "legacy_qos", status: "provider_handoff" });
         expect((await createViaRoute(checkout, 2)).body.checkout).toMatchObject({
           paymentAttemptPublicId: row.publicId, processingOwner: "payments_service",
