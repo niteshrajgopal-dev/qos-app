@@ -1,12 +1,13 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
 import { and, desc, eq } from "drizzle-orm";
-import type Stripe from "stripe";
+import Stripe from "stripe";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { GET as staffAttemptGET } from "@/app/api/tenants/[tenantId]/checkout/payment-attempts/[paymentAttemptPublicId]/route";
 import { POST as staffRefundPOST } from "@/app/api/tenants/[tenantId]/checkout/payment-attempts/[paymentAttemptPublicId]/refunds/route";
 import { POST as paymentsWebhookPOST } from "@/app/api/webhooks/payments/route";
+import { POST as stripeWebhookPOST } from "@/app/api/webhooks/stripe/checkout/route";
 import { POST as paymentAttemptsPOST } from "@/app/api/public/checkout/payment-attempts/route";
 import { GET as paymentAttemptGET } from "@/app/api/public/checkout/payment-attempts/[paymentAttemptPublicId]/route";
 import { GET as latestReturnGET } from "@/app/api/public/checkout/payment-returns/latest/route";
@@ -39,7 +40,8 @@ import {
   reconcileLabelledFixturePaymentOutcome,
 } from "@/lib/checkout/checkout-payment-outcome";
 import { issueAuthenticatedCheckoutQuote } from "@/lib/checkout/checkout-quote";
-import { requestCheckoutPaymentRefund } from "@/lib/checkout/payment-refunds";
+import { requestCheckoutPaymentRefund, type LegacyStripeRefunder } from "@/lib/checkout/payment-refunds";
+import * as stripeProvider from "@/lib/checkout/stripe-provider";
 import { getCustomerAuth } from "@/lib/customer/auth-server";
 import { createPaymentsServiceClient, type PaymentsStatus } from "@/lib/payments-service/client";
 import type { PaymentsMerchantKey } from "@/lib/payments-service/config";
@@ -1917,6 +1919,407 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
       expect(latest.status).toBe(200);
       expectV1Outcome(latest.body);
       expect(latest.body.outcome.paymentAttemptPublicId).toBe(attemptId);
+    });
+
+    describe("per-store rollback with outstanding payments (QOS-222)", () => {
+      const signingSecret = randomBytes(32).toString("hex");
+      const stores = [
+        ["quotes", "PAYMENTS_PILOT_QUOTES_ENABLED", "azur"],
+        ["azur", "PAYMENTS_PILOT_AZUR_ENABLED", "quotes"],
+      ] as const;
+
+      beforeEach(() => {
+        vi.stubEnv("STRIPE_WEBHOOK_SECRET", signingSecret);
+        for (const flag of PILOT_FLAGS) process.env[flag] = "true";
+      });
+
+      afterEach(() => {
+        vi.restoreAllMocks();
+        vi.unstubAllEnvs();
+      });
+
+      // Simulate the provider's network boundary. The real webhook verifier,
+      // payment routes, tenant transactions and refund dispatch run below.
+      function sandboxSession(id: string): stripeProvider.StripeCheckoutSessionResult {
+        return {
+          providerMode: "sandbox",
+          providerReference: id,
+          handoff: {
+            kind: "hosted_checkout_url", sessionId: id, isLabelledFixture: false,
+            url: `https://checkout.stripe.com/c/pay/${id}`,
+          },
+        };
+      }
+
+      function completedSession(input: stripeProvider.StripeCheckoutSessionInput, id: string, expectedStatus = 200) {
+        const payload = JSON.stringify({
+          id: `evt_${randomUUID()}`, type: "checkout.session.completed", livemode: false,
+          data: { object: {
+            id, status: "complete", payment_status: "paid", livemode: false,
+            amount_total: input.quote.totalMinor, currency: input.quote.currency.toLowerCase(),
+            metadata: { tenant_id: input.tenantId, payment_attempt_public_id: input.paymentAttemptPublicId },
+          } },
+        });
+        return async () => {
+          const signature = Stripe.webhooks.generateTestHeaderString({ payload, secret: signingSecret });
+          const result = await stripeWebhookPOST(new Request("http://localhost/api/webhooks/stripe/checkout", {
+            method: "POST", body: payload, headers: { "stripe-signature": signature },
+          }));
+          expect(result.status).toBe(expectedStatus);
+          return result.json();
+        };
+      }
+
+      async function expectSingleAttempt(row: Awaited<ReturnType<typeof loadAttempt>>) {
+        const attempts = await db.select().from(storefrontCheckoutPaymentAttempts)
+          .where(eq(storefrontCheckoutPaymentAttempts.quoteId, row.quoteId));
+        expect(attempts).toMatchObject([{
+          id: row.id, tenantId: row.tenantId, processingOwner: row.processingOwner,
+          businessPaymentKey: row.businessPaymentKey, status: "succeeded", needsReconciliation: false,
+        }]);
+      }
+
+      it.each(stores)(
+        "drains both owners during %s rollback, isolates the other store and refunds each payment once",
+        async (key, flag, otherKey) => {
+          const store = key === "quotes" ? quotes : azur;
+          const other = key === "quotes" ? azur : quotes;
+          const fake = newFake();
+          const sessionId = `cs_test_${randomUUID()}`;
+          const stripe = vi.spyOn(stripeProvider, "createStripeCheckoutSession")
+            .mockResolvedValueOnce(sandboxSession(sessionId));
+
+          // A pre-pilot legacy checkout remains open when a new Payments checkout begins.
+          process.env[flag] = "false";
+          const legacy = await startCheckout(store);
+          const legacyOp = { operationId: randomUUID() };
+          const original = await createViaRoute(legacy, 2, legacyOp);
+          const legacyRow = await loadAttempt(String(original.body.checkout.paymentAttemptPublicId));
+          expect(legacyRow).toMatchObject({ processingOwner: "legacy_qos", status: "provider_handoff" });
+          const completeLegacy = completedSession(stripe.mock.calls[0][0], sessionId);
+
+          process.env[flag] = "true";
+          expect(await createViaRoute(legacy, 2, legacyOp)).toEqual(original);
+          expect((await createViaRoute(legacy, 2)).status).toBe(409);
+          const service = await startCheckout(store);
+          const operation = { operationId: randomUUID() };
+          const opened = await createViaRoute(service, 2, operation);
+          const row = await loadAttempt(String(opened.body.checkout.paymentAttemptPublicId));
+          expect(row).toMatchObject({
+            processingOwner: "payments_service", paymentsMerchantKey: key, paymentsStatus: "pending",
+          });
+          const paymentId = row.paymentsPaymentId!;
+
+          process.env[flag] = "false";
+          expect(await createViaRoute(service, 2, operation)).toEqual(opened);
+          expect((await createViaRoute(service, 2)).body.checkout).toEqual(opened.body.checkout);
+          expect(await createViaRoute(legacy, 2, legacyOp)).toEqual(original);
+          expect(stripe).toHaveBeenCalledTimes(1);
+          expect(fake.intents.size).toBe(1);
+
+          // Only fresh obligations use the changed route. The other merchant can settle.
+          const fresh = await createViaRoute(await startCheckout(store), 2);
+          expect(fresh.body.checkout.processingOwner).toBe("legacy_qos");
+          const control = await startCheckout(other);
+          const created = await createViaRoute(control, 2);
+          const controlRow = await loadAttempt(String(created.body.checkout.paymentAttemptPublicId));
+          expect(controlRow).toMatchObject({ processingOwner: "payments_service", paymentsMerchantKey: otherKey });
+          expect((await paymentsStatusEvent(otherKey, controlRow.paymentsPaymentId!, "succeeded")).status).toBe(200);
+          expect((await latestViaRoute(control, 2)).body.checkout.status).toBe("succeeded");
+
+          // Payment verification is unavailable. The signed receipt must stay retryable.
+          const event = { paymentId, status: "succeeded", eventId: randomUUID(), occurredAt: new Date().toISOString() };
+          fake.setStatus(paymentId, "succeeded");
+          fake.setReadBehaviour("timeout");
+          expect((await deliverEvent(key, event)).status).toBe(503);
+          expect(await eventRecord(event.eventId)).toMatchObject({ processingStatus: "received" });
+          expect((await statusViaRoute(service, row.publicId, 2)).body.checkout).toMatchObject({
+            paymentAttemptPublicId: row.publicId, processingOwner: "payments_service", isTerminal: false,
+          });
+          expect((await createViaRoute(service, 2)).body.checkout.paymentAttemptPublicId).toBe(row.publicId);
+
+          fake.setReadBehaviour("ok");
+          const [settled, direct] = await Promise.all([deliverEvent(key, event), completeLegacy()]);
+          expect(settled).toMatchObject({ status: 200, body: { outcome: "applied" } });
+          expect(direct).toMatchObject({ duplicate: false, status: "succeeded" });
+          expect((await deliverEvent(key, event)).body.outcome).toBe("duplicate");
+          expect(await completeLegacy()).toMatchObject({ duplicate: true });
+          expect(await eventsWithId(event.eventId)).toMatchObject([{ paymentAttemptId: row.id, processingStatus: "processed" }]);
+          for (const [checkout, attempt] of [[service, row], [legacy, legacyRow]] as const) {
+            expect((await latestViaRoute(checkout, 2)).body.checkout).toMatchObject({
+              paymentAttemptPublicId: attempt.publicId, processingOwner: attempt.processingOwner, status: "succeeded",
+            });
+          }
+          // A new operation ID must not reopen a paid quote after rollback.
+          expect(await createViaRoute(legacy, 2)).toMatchObject({ status: 409, body: { field: "quotePublicId" } });
+          expect((await createViaRoute(service, 2)).body.checkout).toMatchObject({
+            paymentAttemptPublicId: row.publicId, nextAction: { type: "poll" },
+          });
+
+          const legacyStripeRefunder = vi.fn(async () => ({
+            kind: "ok" as const, value: { reference: "re_test_rollback", status: "succeeded" as const },
+          }));
+          async function refundTwice(attempt: typeof row) {
+            const body = { operationId: randomUUID() };
+            const request = () => requestCheckoutPaymentRefund(db, {
+              tenantId: store.tenantId, actorSubject: store.adminSubject, paymentAttemptPublicId: attempt.publicId, body,
+            }, { paymentsClient: paymentsClient(fake), legacyStripeRefunder });
+            const refund = await request();
+            expect(refund).toMatchObject({ processingOwner: attempt.processingOwner, amountMinor: attempt.amountMinor });
+            expect(await request()).toEqual(refund);
+            const refunds = await db.select().from(storefrontCheckoutPaymentRefunds)
+              .where(eq(storefrontCheckoutPaymentRefunds.paymentAttemptId, attempt.id));
+            expect(refunds).toHaveLength(1);
+            return refunds[0];
+          }
+
+          const refund = await refundTwice(row);
+          expect(legacyStripeRefunder).not.toHaveBeenCalled();
+          fake.setRefundStatus(refund.providerRefundReference!, "succeeded");
+          expect((await paymentsStatusEvent(key, paymentId, "refunded")).status).toBe(200);
+          expect((await loadRefund(refund.publicId)).status).toBe("succeeded");
+          process.env[flag] = "true";
+          expect((await refundTwice(legacyRow)).status).toBe("succeeded");
+          expect(legacyStripeRefunder).toHaveBeenCalledTimes(1);
+          expect(legacyStripeRefunder).toHaveBeenCalledWith(expect.objectContaining({
+            providerReference: sessionId, amountMinor: legacyRow.amountMinor,
+          }));
+          expect(fake.requests.filter((request) => request.path.endsWith("/refunds"))).toMatchObject([
+            { path: `/v1/payment-intents/${paymentId}/refunds`, body: { amount_minor: String(row.amountMinor) } },
+          ]);
+          expect(fake.refunds.size).toBe(1);
+          expect(stripe).toHaveBeenCalledTimes(2);
+          expect(fake.intents.size).toBe(2);
+          for (const attempt of [legacyRow, row, controlRow]) await expectSingleAttempt(attempt);
+        },
+        20_000,
+      );
+
+      it("returns the in-flight Payments refund during rollback and keeps uncertain funds reserved", async () => {
+        const fake = newFake();
+        const { row } = await paidServicePayment(fake);
+        const client = paymentsClient(fake);
+        const operationId = randomUUID();
+        const refund = () => requestCheckoutPaymentRefund(db, {
+          tenantId: quotes.tenantId, actorSubject: quotes.adminSubject, paymentAttemptPublicId: row.publicId,
+          body: { operationId },
+        }, { paymentsClient: client });
+        const submit = vi.spyOn(client, "createRefund")
+          .mockImplementationOnce(async () => {
+            process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "false";
+            expect((await refund()).status).toBe("pending");
+            return { kind: "unknown", reason: "timeout" };
+          })
+          .mockResolvedValueOnce({ kind: "rejected", reason: "unavailable" });
+
+        const first = await refund();
+        expect(first.status).toBe("unknown");
+        expect(submit).toHaveBeenCalledTimes(1);
+        // A rejected retry cannot prove that the earlier request failed.
+        expect(await refund()).toEqual(first);
+        await expect(refundAs(row.publicId, randomUUID(), fake)).rejects.toMatchObject({ statusCode: 409 });
+        expect(await refund()).toMatchObject({ refundPublicId: first.refundPublicId, status: "submitted" });
+        expect(new Set(submit.mock.calls.map(([request]) => request.idempotencyKey)).size).toBe(1);
+        expect(fake.refunds.size).toBe(1);
+      });
+
+      it("reserves a previously rejected refund again before another operation can spend its balance", async () => {
+        const fake = newFake();
+        const { row } = await paidServicePayment(fake);
+        const client = paymentsClient(fake);
+        const submit = client.createRefund.bind(client);
+        const operationId = randomUUID();
+        const refund = () => requestCheckoutPaymentRefund(db, {
+          tenantId: quotes.tenantId, actorSubject: quotes.adminSubject, paymentAttemptPublicId: row.publicId,
+          body: { operationId },
+        }, { paymentsClient: client });
+        vi.spyOn(client, "createRefund")
+          .mockResolvedValueOnce({ kind: "rejected", reason: "unavailable" })
+          .mockImplementationOnce(async (request) => {
+            await expect(refundAs(row.publicId, randomUUID(), fake)).rejects.toMatchObject({ statusCode: 409 });
+            return submit(request);
+          });
+
+        const first = await refund();
+        expect(first.status).toBe("not_submitted");
+        process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "false";
+        expect(await refund()).toMatchObject({ refundPublicId: first.refundPublicId, status: "submitted" });
+        expect(fake.refunds.size).toBe(1);
+      });
+
+      it("recovers a stalled legacy refund once and ignores a late timeout from the first request", async () => {
+        const fake = newFake();
+        const checkout = await startCheckout(azur);
+        process.env.PAYMENTS_PILOT_AZUR_ENABLED = "false";
+        const sessionId = `cs_test_${randomUUID()}`;
+        const stripe = vi.spyOn(stripeProvider, "createStripeCheckoutSession").mockResolvedValue(sandboxSession(sessionId));
+        const opened = await createViaRoute(checkout, 2);
+        await completedSession(stripe.mock.calls[0][0], sessionId)();
+        process.env.PAYMENTS_PILOT_AZUR_ENABLED = "true";
+        const operationId = randomUUID();
+        const refunder = vi.fn<LegacyStripeRefunder>();
+        const refund = () => requestCheckoutPaymentRefund(db, {
+          tenantId: azur.tenantId, actorSubject: azur.adminSubject,
+          paymentAttemptPublicId: String(opened.body.checkout.paymentAttemptPublicId), body: { operationId },
+        }, { paymentsClient: paymentsClient(fake), legacyStripeRefunder: refunder });
+        refunder.mockImplementationOnce(async () => {
+          const overlap = await refund();
+          expect(overlap.status).toBe("pending");
+          expect(refunder).toHaveBeenCalledTimes(1);
+          // Simulate an interrupted submission without waiting for the retry window.
+          await db.update(storefrontCheckoutPaymentRefunds).set({ updatedAt: new Date(Date.now() - 300_000) })
+            .where(eq(storefrontCheckoutPaymentRefunds.publicId, overlap.refundPublicId));
+          expect(await refund()).toMatchObject({ refundPublicId: overlap.refundPublicId, status: "succeeded" });
+          return { kind: "unknown", reason: "timeout" };
+        }).mockResolvedValue({ kind: "ok", value: { reference: "re_test_retry", status: "succeeded" } });
+
+        const result = await refund();
+        expect(result).toMatchObject({ status: "succeeded", processingOwner: "legacy_qos" });
+        expect(await refund()).toEqual(result);
+        expect(refunder).toHaveBeenCalledTimes(2);
+        expect(refunder.mock.calls[0]).toEqual(refunder.mock.calls[1]);
+        expect(fake.requests).toHaveLength(0);
+      });
+
+      it.each(["before timeout", "after timeout", "before handoff"] as const)(
+        "keeps a signed legacy completion refundable when it arrives %s",
+        async (timing) => {
+          const fake = newFake();
+          const checkout = await startCheckout(quotes);
+          process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "false";
+          const sessionId = `cs_test_${randomUUID()}`;
+          // An actual provider-mode attempt, with all network calls intercepted.
+          vi.stubEnv("STRIPE_SECRET_KEY", `sk_test_${randomUUID()}`);
+          const stripe = vi.spyOn(stripeProvider, "createStripeCheckoutSession").mockImplementation(async (input) => {
+            process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "true";
+            if (timing !== "after timeout") await completedSession(input, sessionId)();
+            if (timing === "before handoff") return sandboxSession(sessionId);
+            throw new Error("Connection closed after provider acceptance");
+          });
+          const created = await createViaRoute(checkout, 2);
+          const id = String(created.body.checkout.paymentAttemptPublicId);
+          vi.stubEnv("STRIPE_SECRET_KEY", undefined);
+          expect(created.body.checkout.nextAction.type).toBe("poll");
+          if (timing === "after timeout") {
+            expect((await loadAttempt(id)).status).toBe("unknown");
+            const input = stripe.mock.calls[0][0];
+            const badAmount = { ...input, quote: { ...input.quote, totalMinor: input.quote.totalMinor + 1 } };
+            expect(await completedSession(badAmount, sessionId, 400)()).toMatchObject({ error: "Checkout session amount mismatch." });
+            expect((await loadAttempt(id)).providerReference).toBeNull();
+            expect((await createViaRoute(checkout, 2)).status).toBe(409);
+            expect(await completedSession(stripe.mock.calls[0][0], sessionId)()).toMatchObject({ status: "succeeded" });
+          }
+
+          const row = await loadAttempt(id);
+          expect(row).toMatchObject({ status: "succeeded", processingOwner: "legacy_qos", providerReference: sessionId });
+          const outcome = await providerSessionOutcomeGET(
+            routeRequest(checkout, `/api/public/checkout/provider-sessions/${sessionId}/outcome`, 1),
+            { params: Promise.resolve({ providerReference: sessionId }) },
+          );
+          expect(await outcome.json()).toMatchObject({ outcome: { paymentAttemptPublicId: id, status: "succeeded" } });
+          const refunder = vi.fn(async () => ({
+            kind: "ok" as const, value: { reference: "re_test_recovered", status: "succeeded" as const },
+          }));
+          const refund = await requestCheckoutPaymentRefund(db, {
+            tenantId: quotes.tenantId, actorSubject: quotes.adminSubject, paymentAttemptPublicId: id,
+            body: { operationId: randomUUID() },
+          }, { paymentsClient: paymentsClient(fake), legacyStripeRefunder: refunder });
+          expect(refund.status).toBe("succeeded");
+          expect(refunder).toHaveBeenCalledWith(expect.objectContaining({ providerReference: sessionId }));
+          expect(stripe).toHaveBeenCalledTimes(1);
+          expect(fake.requests).toHaveLength(0);
+        },
+      );
+
+      it("keeps a confirmed Payments result when a slower create times out after rollback and recovery", async () => {
+        const checkout = await startCheckout(azur);
+        let verified: Awaited<ReturnType<typeof deliverEvent>> | undefined;
+        let beforeTimeout: string | undefined;
+        const fake = newFake({
+          onCreate: async (intent) => {
+            process.env.PAYMENTS_PILOT_AZUR_ENABLED = "false";
+            // A return replays the still in-flight request with its original key.
+            const replay = await latestViaRoute(checkout, 2);
+            verified = await paymentsStatusEvent("azur", intent.id, "succeeded");
+            beforeTimeout = (await loadAttempt(String(replay.body.checkout.paymentAttemptPublicId))).status;
+          },
+        });
+        fake.queueCreate("timeout_after_accept");
+        const created = await createViaRoute(checkout, 2);
+        expect(verified).toMatchObject({ status: 200, body: { outcome: "applied" } });
+        expect(beforeTimeout).toBe("succeeded");
+        const row = await loadAttempt(String(created.body.checkout.paymentAttemptPublicId));
+        await expectSingleAttempt(row);
+        expect(fake.intents.size).toBe(1);
+        const creates = fake.requests.filter((r) => r.path === "/v1/payment-intents");
+        expect(creates.map((r) => r.headers["idempotency-key"])).toEqual([row.paymentsIdempotencyKey, row.paymentsIdempotencyKey]);
+      });
+
+      it.each(stores)(
+        "blocks a replacement quote for the same unresolved %s basket across rollback",
+        async (key, flag) => {
+          const store = key === "quotes" ? quotes : azur;
+          const fake = newFake();
+          fake.queueCreate("timeout_after_accept");
+          const checkout = await startCheckout(store);
+          const created = await createViaRoute(checkout, 2);
+          const id = String(created.body.checkout.paymentAttemptPublicId);
+          const row = await loadAttempt(id);
+          expect(row).toMatchObject({ status: "unknown", paymentsPaymentId: null });
+          process.env[flag] = "false";
+          const replacement = {
+            ...checkout,
+            quote: await issueAuthenticatedCheckoutQuote(db, checkout.request, checkout.context, {
+              expectedBasketVersion: checkout.quote.basketVersion, operationId: randomUUID(),
+            }),
+          };
+          expect(replacement.quote.quotePublicId).not.toBe(checkout.quote.quotePublicId);
+          const priorSessions = stripeMocks.sessions.length;
+          expect(await createViaRoute(replacement, 2)).toMatchObject({ status: 409, body: { field: "quotePublicId" } });
+          expect(stripeMocks.sessions).toHaveLength(priorSessions);
+
+          // The original service attempt can still reconcile without a callback.
+          const [intent] = fake.intents.values();
+          fake.setStatus(intent.id, "canceled");
+          expect((await statusViaRoute(checkout, id, 2)).body.checkout).toMatchObject({
+            processingOwner: "payments_service", paymentAttemptPublicId: id, status: "cancelled",
+          });
+          expect(fake.intents.size).toBe(1);
+          expect((await createViaRoute(replacement, 2)).body.checkout.processingOwner).toBe("legacy_qos");
+          expect(stripeMocks.sessions).toHaveLength(priorSessions + 1);
+        },
+      );
+
+      it("serializes two independently quoted tabs for one pending basket", async () => {
+        const fake = newFake();
+        const checkout = await startCheckout(quotes);
+        const quote = await issueAuthenticatedCheckoutQuote(db, checkout.request, checkout.context, {
+          expectedBasketVersion: checkout.quote.basketVersion, operationId: randomUUID(),
+        });
+        const results = await Promise.all([createViaRoute(checkout, 2), createViaRoute({ ...checkout, quote }, 2)]);
+        expect(results.map((result) => result.status).sort()).toEqual([200, 409]);
+        expect(fake.intents.size).toBe(1);
+      });
+
+      it("blocks a stale tab but allows an intentional repeat purchase quoted after settlement", async () => {
+        const fake = newFake();
+        const { checkout, row } = await startServicePayment(quotes, fake);
+        const requote = () =>
+          issueAuthenticatedCheckoutQuote(db, checkout.request, checkout.context, {
+            expectedBasketVersion: checkout.quote.basketVersion, operationId: randomUUID(),
+          });
+        const stale = await requote();
+        process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "false";
+        expect((await paymentsStatusEvent("quotes", row.paymentsPaymentId!, "succeeded")).status).toBe(200);
+        expect((await createViaRoute({ ...checkout, quote: stale }, 1)).status).toBe(409);
+        const fresh = await createViaRoute({ ...checkout, quote: await requote() }, 1);
+        expect(fresh.body.paymentAttempt).toMatchObject({ processingOwner: "legacy_qos", status: "provider_handoff" });
+        expect((await createViaRoute(checkout, 2)).body.checkout).toMatchObject({
+          paymentAttemptPublicId: row.publicId, processingOwner: "payments_service",
+        });
+        expect(fake.intents.size).toBe(1);
+        await expectSingleAttempt(row);
+      });
     });
 
     it("creates, resumes and reads the same QOS attempt through contract version 2", async () => {

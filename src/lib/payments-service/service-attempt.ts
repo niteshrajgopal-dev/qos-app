@@ -452,22 +452,28 @@ async function correlateAndSettle(
   };
 }
 
-async function markAttempt(
+// An overlapping return may already have replayed this create and linked
+// the payment. A late failure is only definitive while it is still unlinked.
+async function markUnlinkedCreate(
   db: DbClient,
   attempt: AttemptRow,
   values: Partial<typeof storefrontCheckoutPaymentAttempts.$inferInsert>,
 ) {
-  await withTenantContext(db, attempt.tenantId, async (tx) => {
-    await tx
+  const [updated] = await withTenantContext(db, attempt.tenantId, (tx) =>
+    tx
       .update(storefrontCheckoutPaymentAttempts)
       .set({ ...values, updatedAt: new Date() })
       .where(
         and(
           eq(storefrontCheckoutPaymentAttempts.tenantId, attempt.tenantId),
           eq(storefrontCheckoutPaymentAttempts.id, attempt.id),
+          eq(storefrontCheckoutPaymentAttempts.status, "pending"),
+          isNull(storefrontCheckoutPaymentAttempts.paymentsPaymentId),
         ),
-      );
-  });
+      )
+      .returning({ id: storefrontCheckoutPaymentAttempts.id }),
+  );
+  return Boolean(updated);
 }
 
 function expectedIntent(attempt: AttemptRow) {
@@ -525,21 +531,23 @@ export async function submitServiceAttempt(
     try {
       return await correlateAndSettle(db, attempt, result.value, deps);
     } catch {
-      await markAttempt(db, attempt, { status: "unknown", needsReconciliation: true });
+      await markUnlinkedCreate(db, attempt, { status: "unknown", needsReconciliation: true });
       return { kind: "unknown", reason: "correlation_failed" };
     }
   }
 
   if (result.kind === "rejected") {
-    await markAttempt(db, attempt, {
+    const rejected = await markUnlinkedCreate(db, attempt, {
       status: "failed",
       reconciledAt: new Date(),
       handoffSnapshot: { kind: "not_created", reason: result.reason },
     });
-    return { kind: "rejected", reason: result.reason };
+    return rejected
+      ? { kind: "rejected", reason: result.reason }
+      : { kind: "unknown", reason: "concurrent_recovery" };
   }
 
-  await markAttempt(db, attempt, {
+  await markUnlinkedCreate(db, attempt, {
     status: "unknown",
     handoffSnapshot: { kind: "unconfirmed", reason: result.reason },
   });

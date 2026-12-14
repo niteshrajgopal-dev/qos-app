@@ -253,6 +253,10 @@ function validateStripeSessionAgainstAttempt(
     throw new CheckoutWebhookError("Checkout session currency mismatch.", 400);
   }
 
+  if (typeof session.id !== "string" || !session.id.startsWith("cs_")) {
+    throw new CheckoutWebhookError("Invalid checkout session reference.", 400);
+  }
+
   if (
     attempt.providerReference &&
     session.id !== attempt.providerReference
@@ -286,8 +290,9 @@ async function loadPaymentAttemptByPublicId(
   tx: TenantDbExecutor,
   tenantId: string,
   paymentAttemptPublicId: string,
+  lock?: "update",
 ) {
-  const [attempt] = await tx
+  const query = tx
     .select()
     .from(storefrontCheckoutPaymentAttempts)
     .where(
@@ -298,6 +303,7 @@ async function loadPaymentAttemptByPublicId(
     )
     .limit(1);
 
+  const [attempt] = await (lock ? query.for(lock) : query);
   return attempt ?? null;
 }
 
@@ -513,6 +519,7 @@ async function applyPaymentOutcome(
   input: {
     providerEventId: string;
     eventType: string;
+    verifiedSessionId?: string;
     diagnostics?: CheckoutPaymentOutcomeDiagnostics;
   },
 ) {
@@ -525,12 +532,15 @@ async function applyPaymentOutcome(
     ? (attempt.reconciledAt ?? new Date())
     : attempt.reconciledAt;
 
+  // A lost create response can leave the session ID known only to Stripe.
+  // Recover it from the validated session under the same lock as the outcome.
+  const providerReference = attempt.providerReference ?? input.verifiedSessionId;
   const outcome = buildPaymentOutcomeResponse({
     paymentAttemptPublicId: attempt.publicId,
     status: nextStatus,
     providerMode: attempt.providerMode,
     quote,
-    providerReference: attempt.providerReference,
+    providerReference,
     reconciledAt,
     diagnostics: {
       ...input.diagnostics,
@@ -544,6 +554,7 @@ async function applyPaymentOutcome(
     .update(storefrontCheckoutPaymentAttempts)
     .set({
       status: nextStatus,
+      providerReference,
       outcomeSnapshot: outcome,
       reconciledAt,
       lastProviderEventId: input.providerEventId,
@@ -597,6 +608,7 @@ export async function processVerifiedStripeCheckoutEvent(
       tx,
       summary.tenantId!,
       summary.paymentAttemptPublicId!,
+      "update",
     );
     const attempt = found?.processingOwner === LEGACY_QOS_OWNER ? found : null;
 
@@ -620,14 +632,12 @@ export async function processVerifiedStripeCheckoutEvent(
 
     let proposedStatus: CheckoutPaymentOutcomeStatus | null = null;
 
-    if (event.type === "checkout.session.completed") {
+    let verifiedSessionId: string | undefined;
+    if (event.type === "checkout.session.completed" || event.type === "checkout.session.expired") {
       const session = event.data.object as Stripe.Checkout.Session;
       validateStripeSessionAgainstAttempt(session, attempt);
-      proposedStatus = mapStripeSessionOutcome(session);
-    } else if (event.type === "checkout.session.expired") {
-      const session = event.data.object as Stripe.Checkout.Session;
-      validateStripeSessionAgainstAttempt(session, attempt);
-      proposedStatus = "expired";
+      verifiedSessionId = session.id;
+      proposedStatus = event.type === "checkout.session.expired" ? "expired" : mapStripeSessionOutcome(session);
     } else if (
       event.type === "checkout.session.async_payment_failed" ||
       event.type === "payment_intent.payment_failed"
@@ -678,6 +688,7 @@ export async function processVerifiedStripeCheckoutEvent(
     const outcome = await applyPaymentOutcome(tx, attempt, proposedStatus, {
       providerEventId: event.id,
       eventType: event.type,
+      verifiedSessionId,
       diagnostics: { isLabelledFixture: false },
     });
 
