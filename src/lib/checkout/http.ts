@@ -31,6 +31,7 @@ export function mapCheckoutRouteError(error: unknown) {
         field: error.field,
         paymentAttemptPublicId: error.paymentAttemptPublicId,
         quotePublicId: error.quotePublicId,
+        ...(error.blockingBasketVersion !== undefined ? { blockingBasketVersion: error.blockingBasketVersion } : {}),
       },
     };
   }

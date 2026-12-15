@@ -2517,6 +2517,124 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
         },
       );
 
+      async function editAndRequote(checkout: Checkout): Promise<Checkout> {
+        const basket = await upsertCustomerAccountBasketLine(db, checkout.request, {
+          ...checkout.context, productPublicId: checkout.store.productPublicId, quantity: 1,
+          expectedVersion: checkout.quote.basketVersion,
+        });
+        const quote = await issueAuthenticatedCheckoutQuote(db, checkout.request, checkout.context, {
+          operationId: randomUUID(), expectedBasketVersion: basket.version,
+        });
+        return { ...checkout, quote };
+      }
+
+      it.each(stores)("QOS-252 fences the edited %s basket while the first create is in flight", async (key, flag) => {
+        const checkout = await startCheckout(key === "quotes" ? quotes : azur);
+        const operationId = randomUUID();
+        let edited: Checkout | undefined;
+        let during: Awaited<ReturnType<typeof obligationViaRoute>> | undefined;
+        let competing: Awaited<ReturnType<typeof createViaRoute>> | undefined;
+        const sessions = stripeMocks.sessions.length;
+        const fake = newFake({
+          onCreate: async () => {
+            // Provider accepted the request. QOS has not received its response yet.
+            edited = await editAndRequote(checkout);
+            during = await obligationViaRoute(edited, 1);
+            process.env[flag] = "false";
+            competing = await createViaRoute(edited, 2);
+          },
+        });
+        const first = await createViaRoute(checkout, 2, { operationId });
+        expect(edited).toBeDefined();
+        const original = first.body.checkout;
+        expect(original).toMatchObject({ status: "pending", nextAction: { type: "poll" } });
+        const ids = {
+          paymentAttemptPublicId: original.paymentAttemptPublicId,
+          quotePublicId: checkout.quote.quotePublicId, blockingBasketVersion: checkout.quote.basketVersion,
+        };
+        expect(during).toMatchObject({ status: 200, body: { obligation: {
+          ...ids, state: "open", basketVersion: edited!.quote.basketVersion,
+        } } });
+        expect(competing).toMatchObject({ status: 409, body: { ...ids, code: "payment_open" } });
+        expect((await obligationViaRoute(edited!)).body.obligation).toMatchObject({ ...ids, state: "open" });
+        expect(await createViaRoute(edited!, 1)).toMatchObject({ status: 409, body: { ...ids, code: "payment_open" } });
+        const replay = await createViaRoute(checkout, 1, { operationId });
+        expect(replay.body.paymentAttempt).toMatchObject({
+          paymentAttemptPublicId: ids.paymentAttemptPublicId, status: "pending",
+          handoff: { sessionId: ids.paymentAttemptPublicId, url: RETURN_URLS[key] },
+        });
+        expect(stripeMocks.sessions).toHaveLength(sessions);
+        expect(fake.intents.size).toBe(1);
+        const row = await loadAttempt(String(ids.paymentAttemptPublicId));
+        expect(row.status).toBe("provider_handoff");
+        await paymentsStatusEvent(key, row.paymentsPaymentId!, "succeeded");
+        expect((await obligationViaRoute(edited!)).body.obligation).toMatchObject({
+          state: "none", paymentAttemptPublicId: null, quotePublicId: null,
+        });
+        const repeat = await createViaRoute(edited!, 2);
+        expect(repeat.body.checkout.processingOwner).toBe("legacy_qos");
+        expect(stripeMocks.sessions).toHaveLength(sessions + 1);
+      });
+
+      it("QOS-252 suppresses a cached legacy URL after an edit and keeps both processors blocked", async () => {
+        const checkout = await startCheckout(quotes);
+        const fake = newFake();
+        process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "false";
+        const operationId = randomUUID();
+        const first = (await createViaRoute(checkout, 1, { operationId })).body.paymentAttempt;
+        expect(first.status).toBe("provider_handoff");
+        const edited = await editAndRequote(checkout);
+        process.env.PAYMENTS_PILOT_QUOTES_ENABLED = "true";
+        const replay = (await createViaRoute(checkout, 1, { operationId })).body.paymentAttempt;
+        expect(replay.status).toBe("pending");
+        expect(replay.handoff.url).not.toEqual(first.handoff.url);
+        expect(replay.handoff.sessionId).toBe(first.paymentAttemptPublicId);
+        const row = await loadAttempt(String(first.paymentAttemptPublicId));
+        for (const [status, needsReconciliation] of [
+          ["provider_handoff", false], ["unknown", false], ["failed", true],
+          ["expired", true], ["cancelled", true], ["succeeded", true],
+        ] as const) {
+          await db.update(storefrontCheckoutPaymentAttempts).set({ status, needsReconciliation })
+            .where(eq(storefrontCheckoutPaymentAttempts.id, row.id));
+          const ids = { paymentAttemptPublicId: row.publicId, quotePublicId: checkout.quote.quotePublicId,
+            blockingBasketVersion: checkout.quote.basketVersion };
+          expect((await obligationViaRoute(edited)).body.obligation).toMatchObject({ ...ids, state: "open" });
+          expect(await createViaRoute(edited, 2)).toMatchObject({ status: 409, body: { code: "payment_open", ...ids } });
+        }
+        expect(fake.intents.size).toBe(0);
+        for (const status of ["failed", "expired", "cancelled"] as const) {
+          await db.update(storefrontCheckoutPaymentAttempts).set({ status, needsReconciliation: false })
+            .where(eq(storefrontCheckoutPaymentAttempts.id, row.id));
+          const { body } = await obligationViaRoute(edited);
+          expect(body.obligation.state).toBe("none");
+          expect(body.obligation).not.toHaveProperty("blockingBasketVersion");
+        }
+        expect((await createViaRoute(edited, 2)).body.checkout.processingOwner).toBe("payments_service");
+        const stale = await createViaRoute(checkout, 2);
+        expect(stale).toMatchObject({ status: 409, body: { code: "basket_version_conflict" } });
+        expect(stale.body).not.toHaveProperty("blockingBasketVersion");
+        expect(fake.intents.size).toBe(1);
+      });
+
+      it("QOS-252 leaves a separate basket available and keeps an unchanged service replay usable", async () => {
+        const fake = newFake();
+        const checkout = await startCheckout(quotes);
+        const independent = await startCheckout(quotes);
+        const operationId = randomUUID();
+        const response = await createViaRoute(checkout, 2, { operationId });
+        expect(response.body.checkout.nextAction.type).toBe("redirect");
+        expect(await createViaRoute(checkout, 2, { operationId })).toEqual(response);
+        const edited = await editAndRequote(checkout);
+        expect((await obligationViaRoute(edited)).body.obligation.state).toBe("open");
+        expect((await obligationViaRoute(independent)).body.obligation.state).toBe("none");
+        expect((await createViaRoute(independent, 2)).body.checkout.nextAction.type).toBe("redirect");
+        expect(fake.intents.size).toBe(2);
+        const replay = (await createViaRoute(checkout, 2, { operationId })).body.checkout;
+        expect(replay.nextAction.type).toBe("poll");
+        expect(replay.paymentAttemptPublicId).toBe(response.body.checkout.paymentAttemptPublicId);
+        expect(replay.nextAction).not.toHaveProperty("url");
+      });
+
       it("serializes two independently quoted tabs for one pending basket", async () => {
         const fake = newFake();
         const checkout = await startCheckout(quotes);
