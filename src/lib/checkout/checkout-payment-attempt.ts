@@ -340,11 +340,10 @@ export async function createAuthenticatedPaymentAttempt(
     }
 
     const snapshot = replay.responseSnapshot as CheckoutPaymentAttemptResponse;
-    if (snapshot.processingOwner === PAYMENTS_SERVICE_OWNER && snapshot.status !== "provider_handoff") {
-      return resumeServiceAttempt(db, accountContext.tenantId, replay.paymentAttemptId, deps);
-    }
-
-    return snapshot;
+    const response = snapshot.processingOwner === PAYMENTS_SERVICE_OWNER && snapshot.status !== "provider_handoff"
+      ? await resumeServiceAttempt(db, accountContext.tenantId, replay.paymentAttemptId, deps)
+      : snapshot;
+    return guardHostedHandoff(db, accountContext.tenantId, accountContext.customerUserId, response);
   }
 
   const pendingAttempt = await withTenantContext(
@@ -494,23 +493,28 @@ export async function createAuthenticatedPaymentAttempt(
         return { owner: "resume" as const, attemptId: conflictingAttempt.id };
       }
 
+      // A stale quote may still recover its own payment. Do not attach
+      // another version's newly accepted payment to that old request.
+      if (basket.version !== quoteRow.basketVersion && conflictingAttempt?.basketVersion !== quoteRow.basketVersion) {
+        throw new CheckoutConflictError(
+          "basket_version_conflict",
+          "Basket version conflict. Reload the basket and retry.",
+          "basketVersion",
+        );
+      }
+
       if (conflictingAttempt) {
-        const paid = conflictingAttempt.status === "succeeded";
+        const sameVersion = conflictingAttempt.basketVersion === quoteRow.basketVersion;
+        const paid = sameVersion && conflictingAttempt.status === "succeeded";
         throw new CheckoutConflictError(
           paid ? "already_paid" : "payment_open",
           paid
             ? "This checkout has already been paid."
             : "A payment for this basket is still being confirmed. Check its status before trying again.",
           "quotePublicId",
-          conflictingAttempt,
-        );
-      }
-
-      if (basket.version !== quoteRow.basketVersion) {
-        throw new CheckoutConflictError(
-          "basket_version_conflict",
-          "Basket version conflict. Reload the basket and retry.",
-          "basketVersion",
+          sameVersion ? conflictingAttempt : {
+            ...conflictingAttempt, blockingBasketVersion: conflictingAttempt.basketVersion,
+          },
         );
       }
 
@@ -890,6 +894,53 @@ async function resumeServiceAttempt(
   });
 }
 
+// Do not hold a basket lock across network I/O. Recheck the original binding
+// after provider acceptance and on every replay, including cached responses.
+// The operation remains idempotent. A stale or settled attempt only gets a
+// status lookup, with neither the hosted URL nor its provider session ID.
+async function guardHostedHandoff(
+  db: DbClient,
+  tenantId: string,
+  customerUserId: string,
+  response: CheckoutPaymentAttemptResponse,
+): Promise<CheckoutPaymentAttemptResponse> {
+  if (response.status !== "provider_handoff") return response;
+  const attempts = storefrontCheckoutPaymentAttempts;
+  const baskets = storefrontCustomerBaskets;
+  const quotes = storefrontCheckoutQuotes;
+  const [current] = await withTenantContext(db, tenantId, (tx) =>
+    tx.select({
+      returnUrl: attempts.returnUrl,
+      status: attempts.status,
+      needsReconciliation: attempts.needsReconciliation,
+      basketStatus: baskets.status,
+      version: baskets.version,
+      quotedVersion: quotes.basketVersion,
+    }).from(attempts)
+      .innerJoin(quotes, and(
+        eq(quotes.tenantId, attempts.tenantId), eq(quotes.customerUserId, attempts.customerUserId),
+        eq(quotes.basketId, attempts.basketId), eq(quotes.id, attempts.quoteId),
+      ))
+      .innerJoin(baskets, and(
+        eq(baskets.tenantId, attempts.tenantId), eq(baskets.customerUserId, attempts.customerUserId),
+        eq(baskets.id, attempts.basketId),
+      ))
+      .where(and(
+        eq(attempts.tenantId, tenantId), eq(attempts.customerUserId, customerUserId),
+        eq(attempts.publicId, response.paymentAttemptPublicId), eq(quotes.publicId, response.quotePublicId),
+      ))
+      .limit(1),
+  );
+  if (!current) throw new CheckoutPaymentError("Payment attempt not found.", 404);
+  if (current.basketStatus === "active" && current.version === current.quotedVersion &&
+      current.status === "provider_handoff" && !current.needsReconciliation) return response;
+  return {
+    ...response,
+    status: "pending",
+    handoff: { ...response.handoff, url: current.returnUrl, sessionId: response.paymentAttemptPublicId },
+  };
+}
+
 async function persistPaymentOperation(
   db: DbClient,
   tenantId: string,
@@ -910,8 +961,6 @@ async function persistPaymentOperation(
         responseSnapshot: response,
       });
     });
-
-    return response;
   } catch {
     const replay = await withTenantContext(db, tenantId, async (tx) =>
       loadExistingPaymentOperation(tx, tenantId, customerUserId, operationId),
@@ -926,7 +975,10 @@ async function persistPaymentOperation(
         );
       }
 
-      return replay.responseSnapshot as CheckoutPaymentAttemptResponse;
+      if (replay.basketId !== (await loadAttemptById(db, tenantId, paymentAttemptId)).basketId) {
+        throw new CheckoutPaymentError("Payment attempt not found.", 404, "quotePublicId");
+      }
+      return guardHostedHandoff(db, tenantId, customerUserId, replay.responseSnapshot as CheckoutPaymentAttemptResponse);
     }
 
     throw new CheckoutPaymentError(
@@ -934,6 +986,7 @@ async function persistPaymentOperation(
       500,
     );
   }
+  return guardHostedHandoff(db, tenantId, customerUserId, response);
 }
 
 export function checkoutPaymentPrivateCacheControl() {

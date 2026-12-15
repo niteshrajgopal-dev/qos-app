@@ -15,8 +15,9 @@ import { CheckoutConflictError } from "@/lib/checkout/checkout-conflict";
 import type { SupportedCheckoutContractVersion } from "@/lib/checkout/storefront-checkout-contract";
 import type { DbTransaction } from "@/lib/tenant/context";
 
-// Both processors share one obligation per basket version. Settlement time,
-// quote expiry and the current rollout flags cannot release that obligation.
+// A basket edit cannot revoke a hosted session. Both processors must see
+// every unresolved attempt on this basket. Only a settled success is scoped
+// to its original version, so an intentional repeat purchase stays possible.
 export async function findBlockingPayment(
   tx: DbTransaction,
   scope: {
@@ -33,6 +34,7 @@ export async function findBlockingPayment(
       paymentAttemptPublicId: attempts.publicId,
       quoteId: attempts.quoteId,
       quotePublicId: quotes.publicId,
+      basketVersion: quotes.basketVersion,
       status: attempts.status,
       processingOwner: attempts.processingOwner,
     })
@@ -51,9 +53,9 @@ export async function findBlockingPayment(
         eq(attempts.tenantId, scope.tenantId),
         eq(attempts.customerUserId, scope.customerUserId),
         eq(attempts.basketId, scope.basketId),
-        eq(quotes.basketVersion, scope.basketVersion),
         or(
-          inArray(attempts.status, ["pending", "provider_handoff", "unknown", "succeeded"]),
+          and(eq(quotes.basketVersion, scope.basketVersion), eq(attempts.status, "succeeded")),
+          inArray(attempts.status, ["pending", "provider_handoff", "unknown"]),
           eq(attempts.needsReconciliation, true),
         ),
       ),
@@ -61,6 +63,7 @@ export async function findBlockingPayment(
     .orderBy(
       // Older basket versions could have more than one historical payment.
       ...(resumeQuoteId ? [desc(eq(attempts.quoteId, resumeQuoteId))] : []),
+      desc(eq(quotes.basketVersion, scope.basketVersion)),
       desc(eq(attempts.status, "succeeded")),
       desc(attempts.createdAt),
       desc(attempts.id),
@@ -128,7 +131,8 @@ export async function readAuthenticatedPaymentObligation(
 
     return {
       contractVersion: input.contractVersion,
-      state: !attempt ? "none" : attempt.status === "succeeded" ? "paid" : "open",
+      state: !attempt ? "none" : attempt.status === "succeeded" && attempt.basketVersion === basket.version ? "paid" : "open",
+      ...(attempt && attempt.basketVersion !== basket.version ? { blockingBasketVersion: attempt.basketVersion } : {}),
       paymentAttemptPublicId: attempt?.paymentAttemptPublicId ?? null,
       quotePublicId: attempt?.quotePublicId ?? null,
       basketPublicId: basket.publicId,

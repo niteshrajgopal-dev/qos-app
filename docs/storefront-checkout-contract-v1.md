@@ -104,9 +104,13 @@ QOS verifies the active basket against the customer, tenant, storefront, locatio
 
 | State | Meaning | Storefront action |
 | --- | --- | --- |
-| `none` | No blocking attempt for this exact version. Both payment and quote IDs are null. | After expiry, offer an explicit action to request a fresh quote. Keep the payment operation ID and recheck checkout settings. |
-| `open` | Pending, handed off, unknown or awaiting reconciliation. | Keep Pay off. Check the returned attempt by ID. |
+| `none` | No unresolved attempt on this basket and no settled success on this version. Both payment and quote IDs are null. | After expiry, offer an explicit action to request a fresh quote. Keep the payment operation ID and recheck checkout settings. |
+| `open` | Pending, handed off, unknown or awaiting reconciliation on any version of this basket. | Keep Pay off. Check the returned attempt by ID. |
 | `paid` | QOS recorded success, including subsequently refunded payments. | Check the matching receipt by ID. A repeat purchase requires a new basket version. |
+
+An edit does not cancel a provider session. For an open payment on an older version of the same customer basket, the obligation and the payment_open conflict also include `blockingBasketVersion`. The obligation's `basketVersion` still identifies the active version that was checked. The two IDs belong to the older version. Use them for status only. Never bind its receipt or paid state to the edited version. Other baskets and other customers remain independent.
+
+When creating or replaying an accepted payment, QOS rechecks the basket and attempt after provider I/O. A changed basket or a handoff that is no longer active gets a status-only response for the original attempt. Contract v2 returns `poll`. Contract v1 returns `pending` with the merchant return URL. Neither response authorizes opening a hosted session. Before navigating externally, recheck that the live customer and exact basket, version, attempt and quote still match an open obligation.
 
 Treat any failed or mismatched response as unresolved. A 401, 403 or 404 must never release the quote. QOS returns 404 for unknown or other customers’ baskets. A valid but mismatched storefront or location on the customer’s own basket returns 403. A 409 on `basketVersion` requires reloading the basket. Keep any prior checkout separate. Retry the read on 429 or transient server errors. Never substitute a latest receipt or automatically submit a payment.
 

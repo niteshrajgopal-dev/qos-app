@@ -13,12 +13,13 @@ export class CheckoutConflictError extends Error {
   readonly field: string;
   readonly paymentAttemptPublicId?: string;
   readonly quotePublicId?: string;
+  readonly blockingBasketVersion?: number;
 
   constructor(
     code: CheckoutConflictCode,
     message: string,
     field: string,
-    attempt?: { paymentAttemptPublicId: string; quotePublicId: string },
+    attempt?: { paymentAttemptPublicId: string; quotePublicId: string; blockingBasketVersion?: number },
   ) {
     super(message);
     this.name = "CheckoutConflictError";
@@ -26,5 +27,6 @@ export class CheckoutConflictError extends Error {
     this.field = field;
     this.paymentAttemptPublicId = attempt?.paymentAttemptPublicId;
     this.quotePublicId = attempt?.quotePublicId;
+    this.blockingBasketVersion = attempt?.blockingBasketVersion;
   }
 }
