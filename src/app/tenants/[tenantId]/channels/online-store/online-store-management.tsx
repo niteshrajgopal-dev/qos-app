@@ -163,6 +163,16 @@ export function OnlineStoreManagement({ tenantId }: OnlineStoreManagementProps) 
               <RefreshCw size={16} aria-hidden="true" />
               {copy("refresh")}
             </button>
+            {isAdministrator && selectedStorefront && (
+              <Link
+                href={`/tenants/${tenantId}/settings/payments?store=${encodeURIComponent(selectedStorefront.publicId)}`}
+                className="qos-btn"
+                data-variant="secondary"
+                lang="en"
+              >
+                Payment setup
+              </Link>
+            )}
             <Link
               href={`/tenants/${tenantId}/catalogue/menus`}
               className="qos-btn"

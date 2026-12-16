@@ -287,6 +287,7 @@ export function StaffAppShell({ tenantId, children }: StaffAppShellProps) {
     <PortalShellProvider
       value={{
         tenantId,
+        tenantPublicId: membership?.tenantPublicId ?? null,
         tenantName,
         personName: name,
         roleLabel,

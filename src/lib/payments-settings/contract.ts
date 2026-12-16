@@ -254,6 +254,9 @@ function copyTextIssues(text: string, maxLength: number): string | null {
   if (/[<>{}]/.test(text) || /[\u0000-\u001f]/.test(text)) {
     return "Copy must be plain text without markup or control characters.";
   }
+  if (findPublicPaymentSettingsLeaks(text).length > 0) {
+    return "Remove internal identifiers, configuration values and credentials from public copy.";
+  }
   const latinLetters = text.replace(/[^A-Za-z]/g, "");
   if (latinLetters.length >= 4 && latinLetters === latinLetters.toUpperCase()) {
     return "Copy must be sentence case, not all capitals.";
