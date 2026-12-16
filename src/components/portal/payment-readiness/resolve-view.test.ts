@@ -12,7 +12,7 @@ import {
   rollbackPayload,
 } from "./fixtures";
 import { isProviderReady, resolvePaymentReadinessView, toApprovedPublicSummary } from "./resolve-view";
-import type { PaymentReadinessPanelProps } from "./types";
+import type { PaymentReadinessAuthorizedPayload, PaymentReadinessPanelProps } from "./types";
 
 function authorized(
   store: "quotes" | "azur" | "unregistered",
@@ -23,6 +23,37 @@ function authorized(
     requestStatus: "authorized",
     payload: fixturePayload(store),
     ...overrides,
+  };
+}
+
+/** Clones Quotes: public registration disagrees with the admin document. */
+function quotesPublicRegistrationDisagrees(): PaymentReadinessAuthorizedPayload {
+  const payload = fixturePayload("quotes");
+  return {
+    document: structuredClone(payload.document),
+    publicSummary: { ...structuredClone(payload.publicSummary), registration: "unregistered" },
+  };
+}
+
+/** Clones Quotes: admin configVersion disagrees with the public summary. */
+function quotesConfigVersionsDiffer(): PaymentReadinessAuthorizedPayload {
+  const payload = fixturePayload("quotes");
+  return {
+    document: { ...structuredClone(payload.document), configVersion: payload.document.configVersion + 1 },
+    publicSummary: structuredClone(payload.publicSummary),
+  };
+}
+
+/** Clones Quotes: no public available methods; authorized Payments branches remain. */
+function quotesNoAvailableMethods(): PaymentReadinessAuthorizedPayload {
+  const payload = fixturePayload("quotes");
+  const publicSummary = structuredClone(payload.publicSummary);
+  return {
+    document: structuredClone(payload.document),
+    publicSummary: {
+      ...publicSummary,
+      paymentMethods: { ...publicSummary.paymentMethods, available: [] },
+    },
   };
 }
 
@@ -41,16 +72,21 @@ describe("resolvePaymentReadinessView", () => {
       fixture.public.withPaymentsService.paymentMethods.available.map((method) => method.method),
     );
     expect(view.locations).toEqual(
-      fixture.public.withPaymentsService.locations.map((location) => ({
-        locationPublicId: location.locationPublicId,
-        processingOwner: location.processingOwner,
-        checkoutAvailable: location.checkoutAvailable,
-        authorized:
+      fixture.public.withPaymentsService.locations.map((location) => {
+        const authorized =
           fixture.tenantAdmin.read.current.scope.authorizedBranches.mode === "any_bound_branch" ||
           fixture.tenantAdmin.read.current.scope.authorizedBranches.locationPublicIds.includes(
             location.locationPublicId,
-          ),
-      })),
+          );
+        return {
+          locationPublicId: location.locationPublicId,
+          processingOwner: location.processingOwner,
+          checkoutAvailable: location.checkoutAvailable,
+          authorized,
+          paymentsReady:
+            authorized && location.processingOwner === "payments_service" && location.checkoutAvailable,
+        };
+      }),
     );
     expect(view.providerReady).toBe(true);
     expect(view.legacyCheckoutAvailable).toBe(store === "azur");
@@ -164,6 +200,64 @@ describe("resolvePaymentReadinessView", () => {
       "Cancel URL is missing.",
     ]);
     expect(JSON.stringify(view.missingConfiguration)).not.toMatch(/PAYMENTS_|STRIPE_|CHECKOUT_/);
+  });
+
+  it("does not treat public vs admin registration disagreement as Payments ready", () => {
+    const payload = quotesPublicRegistrationDisagrees();
+    expect(payload.document.operator.registration).toBe("registered");
+    expect(payload.publicSummary.registration).toBe("unregistered");
+    expect(isProviderReady(payload)).toBe(false);
+    const view = resolvePaymentReadinessView({
+      selection: fixtureSelection("quotes"),
+      requestStatus: "authorized",
+      payload,
+    });
+    expect(view.kind).toBe("summary");
+    if (view.kind !== "summary") {
+      return;
+    }
+    expect(view.providerReady).toBe(false);
+    expect(view.locations.every((location) => location.paymentsReady === false)).toBe(true);
+  });
+
+  it("does not treat disagreeing public vs admin configuration versions as Payments ready", () => {
+    const payload = quotesConfigVersionsDiffer();
+    expect(payload.document.configVersion).not.toBe(payload.publicSummary.configVersion);
+    expect(isProviderReady(payload)).toBe(false);
+    const view = resolvePaymentReadinessView({
+      selection: fixtureSelection("quotes"),
+      requestStatus: "authorized",
+      payload,
+    });
+    expect(view.kind).toBe("summary");
+    if (view.kind !== "summary") {
+      return;
+    }
+    expect(view.providerReady).toBe(false);
+    expect(view.locations.every((location) => location.paymentsReady === false)).toBe(true);
+  });
+
+  it("does not treat empty available methods as Payments ready on the store or any branch", () => {
+    const payload = quotesNoAvailableMethods();
+    expect(payload.publicSummary.paymentMethods.available).toEqual([]);
+    expect(
+      payload.publicSummary.locations.some(
+        (location) => location.processingOwner === "payments_service" && location.checkoutAvailable,
+      ),
+    ).toBe(true);
+    expect(isProviderReady(payload)).toBe(false);
+    const view = resolvePaymentReadinessView({
+      selection: fixtureSelection("quotes"),
+      requestStatus: "authorized",
+      payload,
+    });
+    expect(view.kind).toBe("summary");
+    if (view.kind !== "summary") {
+      return;
+    }
+    expect(view.providerReady).toBe(false);
+    expect(view.methods).toEqual([]);
+    expect(view.locations.every((location) => location.paymentsReady === false)).toBe(true);
   });
 
   it("shows the unregistered fixture as not ready with blocked checkouts", () => {

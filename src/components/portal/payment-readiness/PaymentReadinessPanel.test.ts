@@ -17,7 +17,7 @@ import {
   rollbackPayload,
 } from "./fixtures";
 import { PaymentReadinessPanel } from "./PaymentReadinessPanel";
-import type { PaymentReadinessPanelProps } from "./types";
+import type { PaymentReadinessAuthorizedPayload, PaymentReadinessPanelProps } from "./types";
 
 const SECRET_PATTERNS = /sk_test_|sk_live_|whsec_|kv-|vault\.azure\.net|@Microsoft\.KeyVault|providerAccountId|bindingKey/;
 
@@ -30,6 +30,34 @@ function authorized(store: "quotes" | "azur" | "unregistered"): PaymentReadiness
     selection: fixtureSelection(store),
     requestStatus: "authorized",
     payload: fixturePayload(store),
+  };
+}
+
+function quotesPublicRegistrationDisagrees(): PaymentReadinessAuthorizedPayload {
+  const payload = fixturePayload("quotes");
+  return {
+    document: structuredClone(payload.document),
+    publicSummary: { ...structuredClone(payload.publicSummary), registration: "unregistered" },
+  };
+}
+
+function quotesConfigVersionsDiffer(): PaymentReadinessAuthorizedPayload {
+  const payload = fixturePayload("quotes");
+  return {
+    document: { ...structuredClone(payload.document), configVersion: payload.document.configVersion + 1 },
+    publicSummary: structuredClone(payload.publicSummary),
+  };
+}
+
+function quotesNoAvailableMethods(): PaymentReadinessAuthorizedPayload {
+  const payload = fixturePayload("quotes");
+  const publicSummary = structuredClone(payload.publicSummary);
+  return {
+    document: structuredClone(payload.document),
+    publicSummary: {
+      ...publicSummary,
+      paymentMethods: { ...publicSummary.paymentMethods, available: [] },
+    },
   };
 }
 
@@ -191,6 +219,45 @@ describe("PaymentReadinessPanel", () => {
     expect(html).toContain('data-provider-ready="false"');
     expect(html).not.toContain('data-provider-ready="true"');
     expect(html).not.toMatch(/PAYMENTS_AZUR_/);
+  });
+
+  it("does not render Payments ready when public and admin registration disagree", () => {
+    const html = renderPanel({
+      selection: fixtureSelection("quotes"),
+      requestStatus: "authorized",
+      payload: quotesPublicRegistrationDisagrees(),
+    });
+    const copy = paymentReadinessCopy("en");
+    expect(html).toContain('data-provider-ready="false"');
+    expect(html).not.toContain('data-provider-ready="true"');
+    expect(html).not.toContain('data-payments-ready="true"');
+    expect(html).not.toContain(copy.paymentsReady);
+  });
+
+  it("does not render Payments ready when public and admin configuration versions differ", () => {
+    const html = renderPanel({
+      selection: fixtureSelection("quotes"),
+      requestStatus: "authorized",
+      payload: quotesConfigVersionsDiffer(),
+    });
+    const copy = paymentReadinessCopy("en");
+    expect(html).toContain('data-provider-ready="false"');
+    expect(html).not.toContain('data-provider-ready="true"');
+    expect(html).not.toContain('data-payments-ready="true"');
+    expect(html).not.toContain(copy.paymentsReady);
+  });
+
+  it("does not render Payments ready on the store or any branch when no methods are available", () => {
+    const html = renderPanel({
+      selection: fixtureSelection("quotes"),
+      requestStatus: "authorized",
+      payload: quotesNoAvailableMethods(),
+    });
+    const copy = paymentReadinessCopy("en");
+    expect(html).toContain('data-provider-ready="false"');
+    expect(html).not.toContain('data-provider-ready="true"');
+    expect(html).not.toContain('data-payments-ready="true"');
+    expect(html).not.toContain(copy.paymentsReady);
   });
 
   it("renders only approved public summary fields and no secrets, vault values or extra ids", () => {
