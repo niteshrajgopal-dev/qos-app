@@ -1,10 +1,11 @@
-import { readFileSync } from "node:fs";
-import path from "node:path";
-
 import type {
   PublicStorefrontPaymentSettings,
   TenantPaymentSettingsDocument,
 } from "@/lib/payments-settings/contract";
+
+import azurJson from "../../../../fixtures/storefront-payments/v1/azur.json";
+import quotesJson from "../../../../fixtures/storefront-payments/v1/quotes.json";
+import unregisteredJson from "../../../../fixtures/storefront-payments/v1/unregistered.json";
 
 import type { PaymentReadinessAuthorizedPayload, PaymentReadinessSelection } from "./types";
 
@@ -20,9 +21,14 @@ export type StorefrontPaymentFixtureFile = {
   };
 };
 
+const FIXTURES: Record<StorefrontPaymentStoreKey, StorefrontPaymentFixtureFile> = {
+  quotes: quotesJson as StorefrontPaymentFixtureFile,
+  azur: azurJson as StorefrontPaymentFixtureFile,
+  unregistered: unregisteredJson as StorefrontPaymentFixtureFile,
+};
+
 export function readStorefrontPaymentFixture(store: StorefrontPaymentStoreKey): StorefrontPaymentFixtureFile {
-  const filePath = path.join(process.cwd(), "fixtures/storefront-payments/v1", `${store}.json`);
-  return JSON.parse(readFileSync(filePath, "utf8")) as StorefrontPaymentFixtureFile;
+  return FIXTURES[store];
 }
 
 export function fixturePayload(store: StorefrontPaymentStoreKey): PaymentReadinessAuthorizedPayload {
