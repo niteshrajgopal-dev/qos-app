@@ -484,6 +484,13 @@
       "when": 1794100000000,
       "tag": "0068_storefront_payment_settings",
       "breakpoints": true
+    },
+    {
+      "idx": 69,
+      "version": "7",
+      "when": 1794200000000,
+      "tag": "0069_storefront_payment_routes",
+      "breakpoints": true
     }
   ]
 }

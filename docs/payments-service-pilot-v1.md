@@ -1,5 +1,7 @@
 # Payments service pilot v1 (QOS-220, QOS-221, QOS-222)
 
+For stores migrated under QOS-246, follow [Development payment routing](payment-route-adoption.md) for owner changes, account pins and rollback. The flag and environment mapping instructions here apply to unmigrated stores.
+
 Development sandbox only. No live processing path exists in QOS: `PAYMENTS_SERVICE_MODE` accepts only `sandbox`, and the legacy `PAYMENT_PROCESSING_ENABLED=false` behaviour of the current image is unchanged.
 
 Contract: payments-platform branch `cursor/payments-sandbox-api` at contract commit `e5361b7` (`e5361b7e8f0de360a9e8d4940a1df925773c6f4b`) (`openapi/openapi.yaml`, `docs/OPERATIONS.md`, `examples/events`).

@@ -15,7 +15,7 @@ Regenerate after an intentional change with `UPDATE_STOREFRONT_PAYMENT_FIXTURES=
 
 Settings are keyed by tenant, storefront and authorized branch. They have two sections.
 
-- **Operator section.** Registration, merchant reference, event merchant UUID (`merchant_id`), environment, currency, return and cancel URLs, redirect allowlist, capability flags and processing owner. It is derived on every read from the server-side mapping in `src/lib/payments-service/config.ts` and the deployment environment. It is never stored and can't be written through any API.
+- **Operator section.** Registration, merchant reference, event merchant UUID (`merchant_id`), environment, currency, return and cancel URLs, redirect allowlist, capability flags and processing owner. It comes from the [versioned operator route](payment-route-adoption.md) after adoption. Unmigrated stores use the deployment mapping. Tenant writes cannot alter either source.
 - **Tenant section.** Payment methods (enabled list and default), checkout copy overrides and button branding. A tenant administrator edits it as a draft and publishes it as a numbered `config_version`.
 
 `config_version` starts at `0`, meaning built-in defaults. Each publish increases it by one per storefront. Published rows are immutable (a database trigger enforces this), and a storefront has at most one draft. A publish is re-validated against the store's current capabilities.
@@ -31,6 +31,8 @@ QOS refuses a new checkout for an unregistered storefront whenever a redirect wo
 The block depends only on registration. A `legacy_qos` owner never triggers it, so Quotes and Azur keep today's checkout on both paths. With no redirect settings (local development), the redirect comes back to the QOS app itself and checkout is allowed.
 
 ## Legacy return URLs per store
+
+Adopted stores use their published, registered URLs on both paths. On rollback QOS adds the session ID placeholder for Stripe. Unlisted branches remain unavailable. The rules below apply before adoption.
 
 The server-wide `STRIPE_CHECKOUT_SUCCESS_URL` and `STRIPE_CHECKOUT_CANCEL_URL` belong to Quotes. Each store mapping in `src/lib/payments-service/config.ts` says where its legacy QOS Stripe checkouts return:
 

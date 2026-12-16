@@ -2716,6 +2716,51 @@ export const checkoutPaymentProviderModeEnum = qos.enum(
   ["sandbox", "fixture"],
 );
 
+export const storefrontPaymentMerchants = qos.table(
+  "storefront_payment_merchants",
+  {
+    tenantId: uuid("tenant_id").notNull(),
+    storefrontId: uuid("storefront_id").notNull(),
+    applicationId: uuid("application_id").notNull(),
+    merchantId: uuid("merchant_id").notNull(),
+    merchantKey: text("merchant_key").notNull(),
+    merchantReference: text("merchant_reference").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.tenantId, t.storefrontId] }),
+    unique().on(t.applicationId, t.merchantId),
+    unique().on(t.applicationId, t.merchantReference),
+    unique().on(t.tenantId, t.merchantKey),
+    foreignKey({ columns: [t.tenantId, t.storefrontId], foreignColumns: [storefronts.tenantId, storefronts.id] })
+      .onDelete("restrict"),
+  ],
+);
+
+export const storefrontPaymentRoutes = qos.table(
+  "storefront_payment_routes",
+  {
+    id: uuid("id").defaultRandom().primaryKey(),
+    tenantId: uuid("tenant_id").notNull(),
+    storefrontId: uuid("storefront_id").notNull(),
+    routeVersion: integer("route_version").notNull(),
+    providerAccountId: uuid("provider_account_id").notNull(),
+    bindingVersion: integer("binding_version").notNull(),
+    processingOwner: text("processing_owner").$type<"payments_service" | "legacy_qos">().notNull(),
+    policy: jsonb("policy").notNull(),
+    publishedBy: text("published_by").notNull(),
+    publishedAt: timestamp("published_at", { withTimezone: true }).defaultNow().notNull(),
+  },
+  (t) => [
+    unique().on(t.tenantId, t.storefrontId, t.routeVersion),
+    unique().on(t.tenantId, t.id, t.processingOwner),
+    unique().on(t.tenantId, t.id, t.providerAccountId),
+    foreignKey({
+      columns: [t.tenantId, t.storefrontId],
+      foreignColumns: [storefrontPaymentMerchants.tenantId, storefrontPaymentMerchants.storefrontId],
+    }).onDelete("restrict"),
+  ],
+);
+
 export const storefrontCheckoutPaymentAttempts = qos.table(
   "storefront_checkout_payment_attempts",
   {
@@ -2745,6 +2790,9 @@ export const storefrontCheckoutPaymentAttempts = qos.table(
       .$type<"legacy_qos" | "payments_service">()
       .notNull()
       .default("legacy_qos"),
+    paymentRouteId: uuid("payment_route_id"),
+    configVersion: integer("config_version"),
+    providerAccountId: uuid("provider_account_id"),
     businessPaymentKey: text("business_payment_key"),
     paymentsMerchantKey: text("payments_merchant_key"),
     paymentsMerchantReference: text("payments_merchant_reference"),
@@ -2761,6 +2809,16 @@ export const storefrontCheckoutPaymentAttempts = qos.table(
       .defaultNow(),
   },
   (table) => [
+    foreignKey({
+      name: "payment_route_attempt_scope",
+      columns: [table.tenantId, table.paymentRouteId, table.processingOwner],
+      foreignColumns: [storefrontPaymentRoutes.tenantId, storefrontPaymentRoutes.id, storefrontPaymentRoutes.processingOwner],
+    }).onDelete("restrict"),
+    foreignKey({
+      name: "payment_route_attempt_account",
+      columns: [table.tenantId, table.paymentRouteId, table.providerAccountId],
+      foreignColumns: [storefrontPaymentRoutes.tenantId, storefrontPaymentRoutes.id, storefrontPaymentRoutes.providerAccountId],
+    }).onDelete("restrict"),
     foreignKey({
       columns: [table.tenantId, table.quoteId],
       foreignColumns: [storefrontCheckoutQuotes.tenantId, storefrontCheckoutQuotes.id],
@@ -5494,6 +5552,8 @@ export const schema = {
   storefrontBasketMergeOperations,
   storefrontCheckoutQuotes,
   storefrontCheckoutQuoteOperations,
+  storefrontPaymentMerchants,
+  storefrontPaymentRoutes,
   storefrontCheckoutPaymentAttempts,
   storefrontCheckoutPaymentOperations,
   storefrontCheckoutProviderEvents,
