@@ -133,6 +133,7 @@ export function PaymentReadinessExample({
           value={active}
           onChange={(id) => setActive(id as PaymentReadinessDemoId)}
           tabs={PAYMENT_READINESS_DEMO_IDS.map((id) => ({ id, label: demoLabel(id) }))}
+          style={{ flexWrap: "wrap", overflowX: "visible", rowGap: "var(--space-2)" }}
         />
       </nav>
       {description ? (

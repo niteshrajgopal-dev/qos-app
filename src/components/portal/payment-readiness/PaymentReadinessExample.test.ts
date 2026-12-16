@@ -84,6 +84,7 @@ describe("PaymentReadinessExample", () => {
     expect(mobile).toContain("max-width:100%");
     expect(mobile).toContain("min-width:0");
     expect(mobile).toContain("padding-inline:var(--space-4)");
+    expect(mobile).toContain("flex-wrap:wrap");
 
     const arabic = renderExample("azur", "ar");
     expect(arabic).toContain('dir="rtl"');
