@@ -28,7 +28,7 @@ import {
   type TenantPaymentSettings,
   type TenantPaymentSettingsDocument,
 } from "@/lib/payments-settings/contract";
-import { resolveOperatorPaymentBinding } from "@/lib/payments-settings/operator-binding";
+import { readOperatorBinding } from "@/lib/payments-settings/routing";
 import { requireActiveStaffMembership, requireAdministratorMembership } from "@/lib/staff/auth";
 import {
   assertCallerStorefrontMatchesDeploymentBinding,
@@ -196,7 +196,7 @@ async function buildAdminView(
   scope: StorefrontScope,
   env: EnvSource,
 ): Promise<StorefrontPaymentSettingsAdminView> {
-  const binding = resolveOperatorPaymentBinding(scope, env);
+  const binding = await readOperatorBinding(tx, tenantId, scope, env);
   const rows = await loadSettingsRows(tx, tenantId, scope.storefrontId);
   const current = buildDocument(binding, scope, rows.published);
   const context = await loadPublicContext(tx, tenantId, scope);
@@ -266,7 +266,7 @@ export async function saveStorefrontPaymentSettingsDraftAsAdministrator(
 
   return withTenantContext(db, tenantId, async (tx) => {
     const scope = await loadStorefrontScope(tx, tenantId, storefrontPublicId, true);
-    const binding = resolveOperatorPaymentBinding(scope, env);
+    const binding = await readOperatorBinding(tx, tenantId, scope, env);
     const tenantSettings = validateTenantPaymentSettings(input.tenant, binding.operator.capabilities);
     const rows = await loadSettingsRows(tx, tenantId, scope.storefrontId);
 
@@ -347,7 +347,7 @@ export async function publishStorefrontPaymentSettingsAsAdministrator(
 
   return withTenantContext(db, tenantId, async (tx) => {
     const scope = await loadStorefrontScope(tx, tenantId, storefrontPublicId, true);
-    const binding = resolveOperatorPaymentBinding(scope, env);
+    const binding = await readOperatorBinding(tx, tenantId, scope, env);
     const { draft } = await loadSettingsRows(tx, tenantId, scope.storefrontId);
 
     if (
@@ -452,11 +452,12 @@ export async function resolvePublicStorefrontPaymentSettings(
     assertCallerStorefrontMatchesDeploymentBinding(storefrontPublicId, deployment);
   }
 
-  const [storefront] = await db
+  const matches = await db
     .select({ tenantId: storefronts.tenantId, status: storefronts.status })
     .from(storefronts)
     .where(eq(storefronts.publicId, storefrontPublicId))
-    .limit(1);
+    .limit(2);
+  const storefront = matches.length === 1 ? matches[0] : null;
 
   if (!storefront || storefront.status === "archived") {
     throw new StorefrontError("Storefront not found.", 404);
@@ -465,7 +466,7 @@ export async function resolvePublicStorefrontPaymentSettings(
   return withTenantContext(db, storefront.tenantId, async (tx) => {
     await assertTenantActive(tx, storefront.tenantId);
     const scope = await loadStorefrontScope(tx, storefront.tenantId, storefrontPublicId);
-    const binding = resolveOperatorPaymentBinding(scope, env);
+    const binding = await readOperatorBinding(tx, storefront.tenantId, scope, env);
     const { published } = await loadSettingsRows(tx, storefront.tenantId, scope.storefrontId);
     const context = await loadPublicContext(tx, storefront.tenantId, scope);
     return toPublicStorefrontPaymentSettings(buildDocument(binding, scope, published), context);

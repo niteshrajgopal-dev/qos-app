@@ -9,6 +9,7 @@ import type { CheckoutPaymentOutcomeStatus } from "@/lib/checkout/checkout-payme
 import {
   createPaymentsServiceClient,
   findPaymentsIntentMismatch,
+  isRedirectAllowed,
   formatAmountMinor,
   type PaymentsCallResult,
   type PaymentsIntent,
@@ -20,10 +21,8 @@ import {
   readServiceRefunds,
   type RefundRead,
 } from "@/lib/payments-service/refund-sync";
-import {
-  readPaymentsServiceApiConfig,
-  type PaymentsMerchantKey,
-} from "@/lib/payments-service/config";
+import { readPaymentsServiceApiConfig } from "@/lib/payments-service/config";
+import { pinnedServicePolicy } from "@/lib/payments-settings/routing";
 import {
   isTerminalCheckoutStatus,
   mapPaymentsStatusToCheckoutStatus,
@@ -169,7 +168,7 @@ export async function applyServiceStatus(
 async function linkUnmatchedEvents(
   tx: TenantDbExecutor,
   attempt: AttemptRow,
-  merchantKey: PaymentsMerchantKey,
+  merchantKey: string,
 ) {
   if (!attempt.paymentsPaymentId) {
     return 0;
@@ -233,6 +232,7 @@ export async function applyVerifiedPaymentRead(
         ),
       )
       .limit(1);
+    if (row?.paymentRouteId && !await pinnedServicePolicy(tx, row)) return null;
     return row ?? null;
   });
 
@@ -258,7 +258,9 @@ export async function applyVerifiedPaymentRead(
   }
 
   const intent = read.value;
-  let mismatch: string | null = findPaymentsIntentMismatch(intent, expectedIntent(attempt));
+  let mismatch: string | null = attempt.currency !== "AED" ? "currency_mismatch"
+    : intent.id !== attempt.paymentsPaymentId ? "payment_id_mismatch"
+    : findPaymentsIntentMismatch(intent, expectedIntent(attempt));
   let refundReads: RefundRead[] = [];
   if (!mismatch) {
     const refunds = await readServiceRefunds(
@@ -418,7 +420,7 @@ async function recordCorrelation(
     const linkedEvents = await linkUnmatchedEvents(
       tx,
       correlated,
-      locked.paymentsMerchantKey as PaymentsMerchantKey,
+      locked.paymentsMerchantKey!,
     );
 
     return {
@@ -437,6 +439,12 @@ async function correlateAndSettle(
   intent: PaymentsIntent,
   deps: PaymentsServiceDeps,
 ): Promise<ServiceSubmissionResult> {
+  // The shared API allowlist may contain other providers. V1 publications
+  // permit only the Stripe sandbox host, even after a rollback or replay.
+  if (attempt.paymentRouteId && intent.redirectUrl && !isRedirectAllowed(intent.redirectUrl, ["checkout.stripe.com"])) {
+    await markUnlinkedCreate(db, attempt, { status: "unknown" });
+    return { kind: "unknown", reason: "redirect_mismatch" };
+  }
   const correlated = await recordCorrelation(db, attempt, intent);
   if (correlated.kind !== "handoff" || !correlated.needsVerifiedRead) {
     return correlated.kind === "handoff"
@@ -486,6 +494,7 @@ function expectedIntent(attempt: AttemptRow) {
 }
 
 async function callCreate(
+  db: DbClient,
   attempt: AttemptRow,
   client: PaymentsServiceClient,
 ): Promise<PaymentsCallResult<PaymentsIntent>> {
@@ -493,6 +502,10 @@ async function callCreate(
     return { kind: "rejected", reason: "unsupported_currency" };
   }
 
+  if (attempt.paymentRouteId &&
+      !await withTenantContext(db, attempt.tenantId, tx => pinnedServicePolicy(tx, attempt))) {
+    return { kind: "unknown", reason: "route_mismatch" };
+  }
   return client.createPaymentIntent({
     ...expectedIntent(attempt),
     idempotencyKey: attempt.paymentsIdempotencyKey!,
@@ -521,7 +534,7 @@ export async function submitServiceAttempt(
     result = { kind: "rejected", reason: "client_unavailable" };
   } else {
     try {
-      result = await callCreate(attempt, client);
+      result = await callCreate(db, attempt, client);
     } catch {
       result = { kind: "unknown", reason: "client_error" };
     }
@@ -582,7 +595,7 @@ export async function reconcileServiceAttempt(
       return;
     }
 
-    const replay = await callCreate(attempt, client);
+    const replay = await callCreate(db, attempt, client);
     if (replay.kind === "ok") {
       try {
         await correlateAndSettle(db, attempt, replay.value, deps);

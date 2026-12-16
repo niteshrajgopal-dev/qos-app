@@ -6,6 +6,7 @@ import type { DbClient } from "@/db/client";
 import {
   storefrontCheckoutPaymentAttempts,
   storefrontCheckoutProviderEvents,
+  storefrontPaymentMerchants,
 } from "@/db/schema";
 import { isPaymentsUuid, PAYMENTS_STATUSES, type PaymentsStatus } from "@/lib/payments-service/client";
 import {
@@ -135,6 +136,44 @@ async function resolveTenantId(db: DbClient, tenantPublicId: string) {
   return (rows as unknown as Array<{ id: string | null }>)[0]?.id ?? null;
 }
 
+async function resolveEventDestination(db: DbClient, parsed: PaymentEventBody, source: EnvSource) {
+  const [configured] = await db.execute<{ tenant_id: string; merchant_key: string }>(
+    sql`select * from qos.resolve_payment_merchant(${parsed.applicationId}::uuid, ${parsed.merchantId}::uuid)`,
+  );
+  if (configured) {
+    return { tenantId: configured.tenant_id, merchantKey: configured.merchant_key };
+  }
+
+  // The environment remains authoritative only for stores that have never
+  // adopted the directory. A changed env UUID cannot add a second inbox.
+  let merchantKey: PaymentsMerchantKey | null;
+  try {
+    merchantKey = findMerchantKeyByEventMerchantId(parsed.merchantId, source);
+  } catch (error) {
+    if (error instanceof PaymentsServiceConfigError) {
+      throw new PaymentsEventError("Payments event receiver is not configured.", 503);
+    }
+    throw error;
+  }
+  if (!merchantKey) {
+    throw new PaymentsEventError("Payments event merchant is not mapped to a QOS store.", 403);
+  }
+  const mapping = PAYMENTS_MERCHANT_MAPPINGS[merchantKey];
+
+  const tenantId = await resolveTenantId(db, mapping.tenantPublicId);
+  if (!tenantId) {
+    throw new PaymentsEventError("Payments event tenant is not provisioned.", 503);
+  }
+
+  const adopted = await withTenantContext(db, tenantId, async tx =>
+    tx.select({ merchantId: storefrontPaymentMerchants.merchantId }).from(storefrontPaymentMerchants)
+      .where(and(eq(storefrontPaymentMerchants.tenantId, tenantId),
+        eq(storefrontPaymentMerchants.merchantKey, mapping.key))).limit(1),
+  );
+  if (adopted.length) throw new PaymentsEventError("Payments event merchant is not mapped to a QOS store.", 403);
+  return { tenantId, merchantKey };
+}
+
 /**
  * Receives one signed `payment.status_changed` delivery at the single QOS
  * Payments inbox. Order matters: the signature over the exact bytes, then the
@@ -185,25 +224,7 @@ export async function processPaymentsServiceEvent(
     return { outcome: "ignored", reason: `unsupported_event:${parsed.unsupported}` };
   }
 
-  let merchantKey: PaymentsMerchantKey | null;
-  try {
-    merchantKey = findMerchantKeyByEventMerchantId(parsed.merchantId, source);
-  } catch (error) {
-    if (error instanceof PaymentsServiceConfigError) {
-      throw new PaymentsEventError("Payments event receiver is not configured.", 503);
-    }
-    throw error;
-  }
-  if (!merchantKey) {
-    throw new PaymentsEventError("Payments event merchant is not mapped to a QOS store.", 403);
-  }
-  const mapping = PAYMENTS_MERCHANT_MAPPINGS[merchantKey];
-
-  const tenantId = await resolveTenantId(db, mapping.tenantPublicId);
-  if (!tenantId) {
-    throw new PaymentsEventError("Payments event tenant is not provisioned.", 503);
-  }
-
+  const { tenantId, merchantKey } = await resolveEventDestination(db, parsed, source);
   const bodySha256 = createHash("sha256").update(input.rawBody).digest("hex");
 
   const receipt = await withTenantContext(db, tenantId, async (tx) => {

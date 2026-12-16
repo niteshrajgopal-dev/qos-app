@@ -1,0 +1,62 @@
+{
+  "action": "adopt",
+  "applicationId": "00000000-0000-4000-8000-0000000000a0",
+  "quotes": {
+    "merchantId": "00000000-0000-4000-8000-000000000001",
+    "merchantReference": "example-quotes-merchant-reference",
+    "providerAccountId": "00000000-0000-4000-8000-0000000000b1",
+    "bindingVersion": 4,
+    "state": "published",
+    "mode": "sandbox",
+    "provider": "stripe",
+    "returnUrl": "https://quotes.dev.qosapp.com/checkout/success",
+    "cancelUrl": "https://quotes.dev.qosapp.com/checkout/cancelled",
+    "operations": [
+      "initiate",
+      "authenticate_callback",
+      "retrieve",
+      "reconcile",
+      "refund"
+    ],
+    "currencies": [
+      "AED"
+    ],
+    "methods": [
+      "card"
+    ],
+    "capabilities": [
+      "hosted_redirect",
+      "partial_refund",
+      "multiple_refunds"
+    ]
+  },
+  "azur": {
+    "merchantId": "00000000-0000-4000-8000-000000000002",
+    "merchantReference": "example-azur-merchant-reference",
+    "providerAccountId": "00000000-0000-4000-8000-0000000000b2",
+    "bindingVersion": 4,
+    "state": "published",
+    "mode": "sandbox",
+    "provider": "stripe",
+    "returnUrl": "https://azur.dev.qosapp.com/checkout/success",
+    "cancelUrl": "https://azur.dev.qosapp.com/checkout/cancelled",
+    "operations": [
+      "initiate",
+      "authenticate_callback",
+      "retrieve",
+      "reconcile",
+      "refund"
+    ],
+    "currencies": [
+      "AED"
+    ],
+    "methods": [
+      "card"
+    ],
+    "capabilities": [
+      "hosted_redirect",
+      "partial_refund",
+      "multiple_refunds"
+    ]
+  }
+}

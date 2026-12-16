@@ -1,6 +1,6 @@
 import { randomBytes, randomUUID } from "node:crypto";
 
-import { and, desc, eq } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import Stripe from "stripe";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -15,6 +15,8 @@ import { GET as latestReturnGET } from "@/app/api/public/checkout/payment-return
 import { GET as providerSessionOutcomeGET } from "@/app/api/public/checkout/provider-sessions/[providerReference]/outcome/route";
 import {
   customerAuthUsers,
+  locations, storefrontDomains, storefrontLocations,
+  storefrontPaymentMerchants, storefrontPaymentRoutes, storefrontPaymentSettings,
   staffIdentities,
   staffLocationScopes,
   staffMemberships,
@@ -63,6 +65,12 @@ import {
   publishStorefrontRelease,
   registerStorefrontDomain,
 } from "@/lib/storefront/storefronts";
+import { defaultTenantPaymentSettings, findPublicPaymentSettingsLeaks } from "@/lib/payments-settings/contract";
+import { migratePilotRoutes } from "@/lib/payments-settings/pilot-import";
+import { resolvePublicStorefrontPaymentSettings } from "@/lib/payments-settings/repository";
+import { quotesLocationFixtures } from "@/lib/seed/fixtures/quotes-locations";
+import { setTenantContext } from "@/lib/tenant/context";
+import routeExample from "../../../fixtures/storefront-payments/sandbox-routes.example.json";
 import { quotesTenantFixture } from "@/lib/tenant/fixtures";
 import { createTenantHierarchy } from "@/lib/tenant/repository";
 
@@ -471,6 +479,17 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
       timestamp: String(timestamp),
       signature,
       rawBody: body,
+    };
+  }
+
+  function sandboxSession(id: string): stripeProvider.StripeCheckoutSessionResult {
+    return {
+      providerMode: "sandbox",
+      providerReference: id,
+      handoff: {
+        kind: "hosted_checkout_url", sessionId: id, isLabelledFixture: false,
+        url: `https://checkout.stripe.com/c/pay/${id}`,
+      },
     };
   }
 
@@ -1948,17 +1967,6 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
 
       // Simulate the provider's network boundary. The real webhook verifier,
       // payment routes, tenant transactions and refund dispatch run below.
-      function sandboxSession(id: string): stripeProvider.StripeCheckoutSessionResult {
-        return {
-          providerMode: "sandbox",
-          providerReference: id,
-          handoff: {
-            kind: "hosted_checkout_url", sessionId: id, isLabelledFixture: false,
-            url: `https://checkout.stripe.com/c/pay/${id}`,
-          },
-        };
-      }
-
       function completedSession(input: stripeProvider.StripeCheckoutSessionInput, id: string, expectedStatus = 200) {
         const payload = JSON.stringify({
           id: `evt_${randomUUID()}`, type: "checkout.session.completed", livemode: false,
@@ -3125,5 +3133,243 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
         },
       );
     });
+  });
+
+  describe("QOS-246 versioned payment routing", () => {
+    const adoption = {
+      ...routeExample, applicationId: TEST_PAYMENTS_API_CONFIG.applicationId,
+      quotes: { ...routeExample.quotes, merchantId: EVENT_MERCHANT_IDS.quotes, merchantReference: "quotes-sandbox" },
+      azur: { ...routeExample.azur, merchantId: EVENT_MERCHANT_IDS.azur, merchantReference: "azur-sandbox" },
+    };
+    const source = {
+      ...PILOT_ENV, PAYMENTS_PILOT_QUOTES_ENABLED: "true", PAYMENTS_PILOT_AZUR_ENABLED: "true",
+      PAYMENTS_QUOTES_CANCEL_URL: adoption.quotes.cancelUrl,
+      PAYMENTS_AZUR_RETURN_URL: adoption.azur.returnUrl, PAYMENTS_AZUR_CANCEL_URL: adoption.azur.cancelUrl,
+      STRIPE_CHECKOUT_SUCCESS_URL: adoption.quotes.returnUrl + "?session_id={CHECKOUT_SESSION_ID}",
+      STRIPE_CHECKOUT_CANCEL_URL: adoption.quotes.cancelUrl,
+    };
+    const publish = async (request: unknown) => {
+      const preview = await migratePilotRoutes(db, request, source);
+      expect(preview.stores.flatMap(store => store.issues)).toEqual([]);
+      return migratePilotRoutes(db, request, source, { digest: preview.digest!, actor: "test-operator" });
+    };
+    const settings = (store: SeededStore) => resolvePublicStorefrontPaymentSettings(db, store.storefrontPublicId, "1");
+    let storefrontId: string;
+    let previous: Awaited<ReturnType<typeof startServicePayment>>;
+
+    beforeAll(async () => {
+      for (const store of [quotes, azur]) {
+        await registerStorefrontDomain(db, store.tenantId, store.storefrontPublicId, {
+          hostname: new URL(adoption[store.key as PaymentsMerchantKey].returnUrl).hostname,
+          domainType: "platform_subdomain", lifecycleStatus: "active", verificationStatus: "verified",
+        });
+      }
+      const [store] = await db.select().from(storefronts).where(eq(storefronts.publicId, quotes.storefrontPublicId));
+      storefrontId = store.id;
+      const preview = await migratePilotRoutes(db, adoption, source);
+      expect(preview.stores[0].issues).toEqual(["missing loc_quotes_al_ain_zoo", "missing loc_quotes_hct"]);
+      expect(preview.digest).toBeNull();
+      await expect(migratePilotRoutes(db, adoption, source, { digest: "0".repeat(64), actor: "test" }))
+        .rejects.toThrow(/blocked/i);
+      expect(await db.select().from(storefrontPaymentMerchants)).toHaveLength(0);
+      for (const branch of quotesLocationFixtures.filter(b => b.publicId !== quotes.locationPublicId)) {
+        const [location] = await db.insert(locations).values({
+          tenantId: store.tenantId, brandId: store.brandId, publicId: branch.publicId,
+          name: branch.name, slug: branch.slug, timezone: branch.timezone,
+        }).returning();
+        await db.insert(storefrontLocations).values({ tenantId: store.tenantId, storefrontId, locationId: location.id });
+      }
+      previous = await startServicePayment(quotes, newFake());
+      const proposal = await migratePilotRoutes(db, adoption, source);
+      expect(proposal.counts).toEqual({ stores: 2, branches: 4, proposed: 2, written: 0 });
+      expect(JSON.stringify(proposal)).not.toContain(adoption.azur.providerAccountId);
+      expect(await db.select().from(storefrontPaymentRoutes)).toHaveLength(0);
+      const changed = { ...adoption, azur: { ...adoption.azur, bindingVersion: 5 } };
+      await expect(migratePilotRoutes(db, changed, source, { digest: proposal.digest!, actor: "test" }))
+        .rejects.toThrow(/stale/);
+      expect(await db.select().from(storefrontPaymentMerchants)).toHaveLength(0);
+      expect((await publish(adoption)).counts.written).toBe(2);
+      expect((await publish(adoption)).counts.written).toBe(0);
+      await db.insert(storefrontPaymentSettings).values({
+        tenantId: quotes.tenantId, storefrontId, state: "published", configVersion: 3,
+        savedBySubject: "test", publishedBySubject: "test", publishedAt: new Date(), settings: defaultTenantPaymentSettings(),
+      });
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+    });
+
+    it("preserves old attempts and scopes the read-only directory and immutable publications", async () => {
+      expect(await loadAttempt(previous.row.publicId)).toEqual(previous.row);
+      expect(previous.row.paymentRouteId).toBeNull();
+      await db.transaction(async tx => {
+        await tx.execute(sql`set local role qos_app`);
+        await setTenantContext(tx, quotes.tenantId);
+        expect((await tx.select().from(storefrontPaymentMerchants)).map(r => r.merchantKey)).toEqual(["quotes"]);
+        expect(await tx.select().from(storefrontPaymentRoutes)).toHaveLength(1);
+        const [privileges] = await tx.execute(sql`
+          select has_table_privilege('qos.storefront_payment_routes', 'INSERT, UPDATE, DELETE') as writable`);
+        expect(privileges.writable).toBe(false);
+        const [dest] = await tx.execute(sql`select * from qos.resolve_payment_merchant(
+          ${adoption.applicationId}::uuid, ${adoption.azur.merchantId}::uuid)`);
+        expect(dest.tenant_id).toBe(azur.tenantId);
+      });
+      await expect(db.update(storefrontPaymentRoutes).set({ bindingVersion: 99 })).rejects.toThrow();
+      await expect(db.delete(storefrontPaymentMerchants)).rejects.toThrow();
+      const publicSettings = await settings(quotes);
+      expect(findPublicPaymentSettingsLeaks(publicSettings)).toEqual([]);
+      expect(publicSettings.locations).toHaveLength(3);
+      expect(publicSettings.locations.every(l => l.checkoutAvailable && l.processingOwner === "payments_service")).toBe(true);
+    });
+
+    it("rejects foreign merchant, owner, account, capability and redirect drift with zero writes", async () => {
+      const checks = [
+        { ...adoption.azur, merchantReference: "different" },
+        { ...adoption.azur, providerAccountId: randomUUID() },
+        { ...adoption.azur, currencies: ["USD"] }, { ...adoption.azur, methods: [] },
+        { ...adoption.azur, returnUrl: adoption.quotes.returnUrl },
+        { ...adoption.azur, cancelUrl: adoption.azur.cancelUrl + "#fragment" },
+      ];
+      for (const candidate of checks) {
+        const plan = await migratePilotRoutes(db, { ...adoption, azur: candidate }, source);
+        expect(plan).toMatchObject({ ready: false, digest: null, counts: { written: 0 } });
+      }
+      expect((await migratePilotRoutes(db, adoption, { ...source, PAYMENTS_PILOT_QUOTES_ENABLED: "false" })).ready)
+        .toBe(false);
+      expect(await db.select().from(storefrontPaymentRoutes)).toHaveLength(2);
+    });
+
+    it("rejects a now unlisted branch and a disabled host before either provider call", async () => {
+      const fake = newFake();
+      const count = stripeMocks.sessions.length;
+      const checkout = await startCheckout(quotes);
+      const [location] = await db.select().from(locations).where(eq(locations.publicId, quotes.locationPublicId));
+      await db.update(locations).set({ status: "suspended" }).where(eq(locations.id, location.id));
+      try {
+        expect((await settings(quotes)).locations.find(l => l.locationPublicId === quotes.locationPublicId))
+          .toMatchObject({ checkoutAvailable: false });
+        await expect(pay(checkout, randomUUID(), paymentsClient(fake))).rejects.toThrow();
+      } finally {
+        await db.update(locations).set({ status: "active" }).where(eq(locations.id, location.id));
+      }
+      const host = eq(storefrontDomains.hostname, "quotes.dev.qosapp.com");
+      await db.update(storefrontDomains).set({ lifecycleStatus: "inactive" }).where(host);
+      try {
+        expect((await settings(quotes)).locations.every(l => !l.checkoutAvailable)).toBe(true);
+        await expect(pay(checkout, randomUUID(), paymentsClient(fake))).rejects.toMatchObject({ statusCode: 503 });
+      } finally {
+        await db.update(storefrontDomains).set({ lifecycleStatus: "active" }).where(host);
+      }
+      expect(fake.requests).toHaveLength(0);
+      expect(stripeMocks.sessions).toHaveLength(count);
+    });
+
+    it("keeps the merchant and event identity through early delivery, timeout, retry and duplicate", async () => {
+      const eventId = randomUUID();
+      const occurredAt = new Date().toISOString();
+      let earlyStatus = 0;
+      const redeliver = (paymentId: string) => deliverEvent("quotes", { paymentId, eventId, occurredAt, status: "succeeded" });
+      const fake = newFake({ onCreate: async intent => {
+        fake.setStatus(intent.id, "succeeded");
+        earlyStatus = (await redeliver(intent.id)).status;
+        fake.setReadBehaviour("timeout");
+      } });
+      const staleMerchant = randomUUID();
+      vi.stubEnv("PAYMENTS_QUOTES_EVENT_MERCHANT_ID", staleMerchant);
+      vi.stubEnv("PAYMENTS_QUOTES_MERCHANT_REFERENCE", "other-store");
+      const { row } = await startServicePayment(quotes, fake);
+      expect(row).toMatchObject({
+        configVersion: 3, providerAccountId: adoption.quotes.providerAccountId,
+        paymentsMerchantReference: "quotes-sandbox", status: "pending",
+      });
+      expect(earlyStatus).toBe(503);
+      expect((await redeliver(row.paymentsPaymentId!)).status).toBe(503);
+      expect((await deliverEvent("quotes", {
+        merchantId: staleMerchant, paymentId: row.paymentsPaymentId!, status: "succeeded",
+      })).status).toBe(403);
+      expect((await deliverEvent("azur", { paymentId: row.paymentsPaymentId!, status: "succeeded" })).status).toBe(503);
+      expect((await loadAttempt(row.publicId)).status).toBe("pending");
+      fake.setReadBehaviour("ok");
+      expect((await redeliver(row.paymentsPaymentId!)).body.outcome).toBe("applied");
+      expect((await redeliver(row.paymentsPaymentId!)).body.outcome).toBe("duplicate");
+      expect((await loadAttempt(row.publicId)).status).toBe("succeeded");
+    });
+
+    it("does not replay a lost create against a changed application, then recovers the original key", async () => {
+      const fake = newFake();
+      fake.queueCreate("timeout_after_accept");
+      const { checkout, row } = await startServicePayment(quotes, fake);
+      expect(row.status).toBe("unknown");
+      const retry = () => pay(checkout, randomUUID(), paymentsClient(fake));
+      vi.stubEnv("PAYMENTS_SERVICE_APPLICATION_ID", randomUUID());
+      expect((await settings(quotes)).locations.every(l => !l.checkoutAvailable)).toBe(true);
+      expect((await retry()).paymentAttemptPublicId).toBe(row.publicId);
+      expect(fake.requests.filter(r => r.method === "POST")).toHaveLength(1);
+      vi.stubEnv("PAYMENTS_SERVICE_APPLICATION_ID", TEST_PAYMENTS_API_CONFIG.applicationId);
+      expect((await retry()).paymentAttemptPublicId).toBe(row.publicId);
+      expect(fake.requests.filter(r => r.method === "POST").map(r => r.headers["idempotency-key"]))
+        .toEqual([row.paymentsIdempotencyKey, row.paymentsIdempotencyKey]);
+      expect(fake.intents.size).toBe(1);
+    });
+
+    it("never trusts a different host accepted by the application-wide allowlist", async () => {
+      const fake = newFake();
+      vi.stubEnv("PAYMENTS_SERVICE_ALLOWED_REDIRECT_HOSTS", "checkout.stripe.com,pay.example.test");
+      fake.queueCreate("foreign_redirect");
+      const checkout = await startCheckout(quotes);
+      const response = await pay(checkout, randomUUID());
+      expect(response.status).toBe("unknown");
+      expect(response.handoff.url).toBe(adoption.quotes.returnUrl);
+      expect(fake.intents.size).toBe(1);
+    });
+
+    it.each(["quotes", "azur"] as const)("rolls back only %s while recovery and refund retain the original payment", async key => {
+      const store = key === "quotes" ? quotes : azur;
+      const other = store === quotes ? azur : quotes;
+      const fake = newFake();
+      const { row, checkout, operationId } = await startServicePayment(store, fake);
+      expect(row.providerAccountId).toBe(adoption[key].providerAccountId);
+      const rollback = { action: "switch", store: key, owner: "legacy_qos" };
+      expect((await publish(rollback)).counts.written).toBe(1);
+      try {
+        expect((await publish(rollback)).counts.written).toBe(0);
+        expect((await settings(store)).locations.every(l => !l.checkoutAvailable && l.processingOwner === "legacy_qos"))
+          .toBe(true);
+        await expect(pay(await startCheckout(store), randomUUID(), paymentsClient(fake))).rejects.toMatchObject({ statusCode: 503 });
+        vi.stubEnv("STRIPE_SECRET_KEY", "sk_test_" + randomUUID());
+        vi.stubEnv("STRIPE_WEBHOOK_SECRET", randomUUID());
+        vi.spyOn(stripeProvider, "createStripeCheckoutSession").mockResolvedValue(sandboxSession("cs_test_" + randomUUID()));
+        expect((await settings(store)).locations.every(l => l.checkoutAvailable)).toBe(true);
+        expect((await pay(checkout, operationId, paymentsClient(fake))).paymentAttemptPublicId).toBe(row.publicId);
+        expect((await pay(checkout, randomUUID(), paymentsClient(fake))).paymentAttemptPublicId).toBe(row.publicId);
+        expect(fake.intents.size).toBe(1);
+        const legacy = await pay(await startCheckout(store), randomUUID(), paymentsClient(fake));
+        const legacyRow = await loadAttempt(legacy.paymentAttemptPublicId);
+        expect(legacyRow).toMatchObject({
+          processingOwner: "legacy_qos", providerAccountId: null,
+          returnUrl: adoption[key].returnUrl + "?session_id={CHECKOUT_SESSION_ID}", cancelUrl: adoption[key].cancelUrl,
+        });
+        const control = await pay(await startCheckout(other), randomUUID(), paymentsClient(fake));
+        expect(control.processingOwner).toBe("payments_service");
+        expect((await paymentsStatusEvent(key, row.paymentsPaymentId!, "succeeded")).body.outcome).toBe("applied");
+        const refund = () => requestCheckoutPaymentRefund(db, {
+          tenantId: store.tenantId, actorSubject: store.adminSubject, paymentAttemptPublicId: row.publicId,
+          body: { operationId: "route-refund-" + key, amountMinor: 1000 },
+        }, { paymentsClient: paymentsClient(fake) });
+        expect(await refund()).toMatchObject({ processingOwner: "payments_service", status: "submitted" });
+        await refund();
+        expect(fake.requests.filter(r => r.path.endsWith("/refunds")).map(r => r.path))
+          .toEqual(["/v1/payment-intents/" + row.paymentsPaymentId + "/refunds"]);
+        const final = await loadAttempt(row.publicId);
+        expect(final.paymentRouteId).toBe(row.paymentRouteId);
+        expect(final.providerAccountId).toBe(row.providerAccountId);
+        await expect(db.update(storefrontCheckoutPaymentAttempts).set({ configVersion: 101 })
+          .where(eq(storefrontCheckoutPaymentAttempts.id, row.id))).rejects.toThrow();
+      } finally {
+        await publish({ ...rollback, owner: "payments_service" });
+      }
+    }, 20_000);
   });
 });

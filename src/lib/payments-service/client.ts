@@ -151,7 +151,7 @@ export function createManagedIdentityTokenProvider(
   };
 }
 
-function isRedirectAllowed(value: unknown, allowedHosts: readonly string[]) {
+export function isRedirectAllowed(value: unknown, allowedHosts: readonly string[]) {
   if (typeof value !== "string") {
     return false;
   }
@@ -162,6 +162,7 @@ function isRedirectAllowed(value: unknown, allowedHosts: readonly string[]) {
       url.protocol === "https:" &&
       !url.username &&
       !url.password &&
+      !url.port &&
       allowedHosts.includes(url.hostname.toLowerCase())
     );
   } catch {

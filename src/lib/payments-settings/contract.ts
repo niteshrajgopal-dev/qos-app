@@ -3,7 +3,6 @@ import { z } from "zod";
 import { buildOutcomeMessaging } from "@/lib/checkout/checkout-payment-outcome";
 import { UNREGISTERED_STOREFRONT_CHECKOUT_MESSAGE } from "@/lib/checkout/storefront-registration";
 import type { CheckoutPaymentOutcomeStatus } from "@/lib/checkout/checkout-payment-outcome-contract";
-import type { PaymentsMerchantKey } from "@/lib/payments-service/config";
 import {
   contrastRatio,
   type StorefrontThemeDraft,
@@ -59,13 +58,13 @@ export type PaymentCapabilities = {
 
 /**
  * Operator-owned section. Tenant administrators can read it but never write
- * it: it decides which Payments merchant receives the money. Values come from
- * the server-side mapping and the API container's settings, never from a
- * request.
+ * it. Published routes supersede the deployment mapping for that store.
  */
 export type OperatorPaymentSettings = {
   registration: "registered" | "unregistered";
-  bindingKey: PaymentsMerchantKey | null;
+  bindingKey: string | null;
+  /** Present only on operator publications. Unlisted branches must be unavailable. */
+  routeVersion?: number;
   environment: PaymentsEnvironment;
   currency: { code: "AED"; exponent: 2 };
   /** Owner of new attempts at authorized branches. Other branches stay `legacy_qos`. */
@@ -75,7 +74,7 @@ export type OperatorPaymentSettings = {
   /** Payments event merchant UUID (`merchant_id`). */
   merchantId: string | null;
   provider: "stripe";
-  /** Payments-side provider account ID. Not known to QOS yet. */
+  /** Payments-owned account UUID, absent on the original environment mapping. */
   providerAccountId: string | null;
   returnUrl: string | null;
   cancelUrl: string | null;
@@ -606,6 +605,7 @@ export function toPublicStorefrontPaymentSettings(
         processingOwner,
         checkoutAvailable:
           !operator.newCheckoutsBlocked &&
+          (operator.routeVersion === undefined || isBranchAuthorized(scope, locationPublicId)) &&
           (processingOwner === "legacy_qos"
             ? operator.legacyCheckoutReturn.ready
             : operator.configurationComplete),

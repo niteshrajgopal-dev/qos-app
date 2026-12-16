@@ -33,6 +33,7 @@ import {
 import {
   LegacyRedirectUnavailableError,
   resolveLegacyCheckoutRedirect,
+  withStripeSessionPlaceholder,
 } from "@/lib/checkout/legacy-redirect";
 import { createStripeCheckoutSession } from "@/lib/checkout/stripe-provider";
 import {
@@ -55,6 +56,12 @@ import {
   submitServiceAttempt,
   type PaymentsServiceDeps,
 } from "@/lib/payments-service/service-attempt";
+import {
+  configuredBinding,
+  lockRouting,
+  publishedConfigVersion,
+} from "@/lib/payments-settings/routing";
+import { isRedirectAllowed } from "@/lib/payments-service/client";
 import { withTenantContext } from "@/lib/tenant/context";
 
 const FORBIDDEN_CLIENT_FIELDS = [
@@ -63,6 +70,12 @@ const FORBIDDEN_CLIENT_FIELDS = [
   "liveMode",
   "stripeAccountId",
   "providerAccountId",
+  "paymentRouteId",
+  "merchantReference",
+  "merchantId",
+  "processingOwner",
+  "configVersion",
+  "routeVersion",
   "providerMode",
   "provider",
 ] as const;
@@ -460,19 +473,6 @@ export async function createAuthenticatedPaymentAttempt(
         .where(eq(tenants.id, accountContext.tenantId))
         .limit(1);
 
-      if (
-        isUnregisteredStorefrontCheckoutBlocked(
-          { tenantPublicId: tenant?.publicId, storefrontPublicId: storefront.publicId },
-          paymentConfig,
-        )
-      ) {
-        throw new CheckoutPaymentError(
-          UNREGISTERED_STOREFRONT_CHECKOUT_MESSAGE,
-          403,
-          "storefrontPublicId",
-        );
-      }
-
       // A status read is only a snapshot. Recheck under the common basket
       // lock, including after settlement and before reporting quote expiry.
       const conflictingAttempt = await findBlockingPayment(
@@ -544,20 +544,48 @@ export async function createAuthenticatedPaymentAttempt(
         quote,
       );
 
-      const pilotMerchant = tenant
-        ? selectPilotMerchantForCheckout(
-            {
-              tenantPublicId: tenant.publicId,
-              storefrontPublicId: storefront.publicId,
-              locationPublicId: location.publicId,
-            },
-            env,
-          )
+      // Existing attempts above always drain under their original owner.
+      // Only a genuinely new obligation consults the current publication.
+      await lockRouting(tx, basket.storefrontId, false);
+      const configured = tenant ? await configuredBinding(tx, accountContext.tenantId, {
+        tenantPublicId: tenant.publicId, storefrontPublicId: storefront.publicId, storefrontId: basket.storefrontId,
+      }, env) : null;
+      if (configured) {
+        if (!configured.route || configured.binding.operator.newCheckoutsBlocked) {
+          throw new CheckoutPaymentError("Payments are temporarily unavailable for this storefront.", 503);
+        }
+        if (!configured.locationPublicIds.includes(location.publicId)) {
+          throw new CheckoutPaymentError("Checkout is unavailable at this location.", 403, "locationPublicId");
+        }
+      }
+      if (
+        !configured && isUnregisteredStorefrontCheckoutBlocked(
+          { tenantPublicId: tenant?.publicId, storefrontPublicId: storefront.publicId },
+          paymentConfig,
+        )
+      ) {
+        throw new CheckoutPaymentError(
+          UNREGISTERED_STOREFRONT_CHECKOUT_MESSAGE,
+          403,
+          "storefrontPublicId",
+        );
+      }
+
+      const pins = configured?.route ? {
+        paymentRouteId: configured.route.id,
+        configVersion: await publishedConfigVersion(tx, accountContext.tenantId, basket.storefrontId),
+        providerAccountId: configured.route.processingOwner === PAYMENTS_SERVICE_OWNER
+          ? configured.route.providerAccountId : null,
+      } : {};
+      const pilotMerchant = !configured && tenant
+        ? selectPilotMerchantForCheckout({
+            tenantPublicId: tenant.publicId, storefrontPublicId: storefront.publicId, locationPublicId: location.publicId,
+          }, env)
         : null;
 
       const paymentAttemptPublicId = generatePaymentAttemptPublicId();
 
-      if (pilotMerchant && tenant) {
+      if (tenant && (pilotMerchant || configured?.route?.processingOwner === PAYMENTS_SERVICE_OWNER)) {
         if (quote.currency !== "AED") {
           throw new CheckoutConflictError(
             "unsupported_currency",
@@ -569,7 +597,11 @@ export async function createAuthenticatedPaymentAttempt(
         let merchantRuntime;
         try {
           readPaymentsServiceApiConfig(env);
-          merchantRuntime = readPaymentsMerchantRuntime(pilotMerchant.key, env);
+          merchantRuntime = configured ? {
+            merchantReference: configured.merchant.merchantReference,
+            returnUrl: configured.binding.operator.returnUrl!,
+            cancelUrl: configured.binding.operator.cancelUrl!,
+          } : readPaymentsMerchantRuntime(pilotMerchant!.key, env);
         } catch (error) {
           if (error instanceof PaymentsServiceConfigError) {
             throw new CheckoutPaymentError(
@@ -600,7 +632,8 @@ export async function createAuthenticatedPaymentAttempt(
             cancelUrl: merchantRuntime.cancelUrl,
             processingOwner: PAYMENTS_SERVICE_OWNER,
             businessPaymentKey: keys.businessPaymentKey,
-            paymentsMerchantKey: pilotMerchant.key,
+            ...pins,
+            paymentsMerchantKey: configured?.merchant.merchantKey ?? pilotMerchant!.key,
             paymentsMerchantReference: merchantRuntime.merchantReference,
             paymentsIdempotencyKey: keys.idempotencyKey,
           })
@@ -617,7 +650,10 @@ export async function createAuthenticatedPaymentAttempt(
 
       let legacyRedirect;
       try {
-        legacyRedirect = resolveLegacyCheckoutRedirect(
+        legacyRedirect = configured ? {
+          returnUrl: withStripeSessionPlaceholder(configured.binding.operator.returnUrl!),
+          cancelUrl: configured.binding.operator.cancelUrl!,
+        } : resolveLegacyCheckoutRedirect(
           { tenantPublicId: tenant?.publicId, storefrontPublicId: storefront.publicId },
           { returnUrl, cancelUrl },
           env,
@@ -652,6 +688,7 @@ export async function createAuthenticatedPaymentAttempt(
           returnUrl: legacyRedirect.returnUrl,
           cancelUrl: legacyRedirect.cancelUrl,
           processingOwner: LEGACY_QOS_OWNER,
+          ...pins,
           businessPaymentKey: buildLegacyBusinessPaymentKey(paymentAttemptPublicId),
         })
         .returning({
@@ -666,6 +703,7 @@ export async function createAuthenticatedPaymentAttempt(
         quote,
         providerIdempotencyKey,
         legacyRedirect,
+        redirectAllowlist: configured?.binding.operator.redirectAllowlist,
       };
     },
   );
@@ -744,6 +782,10 @@ export async function createAuthenticatedPaymentAttempt(
       cancelUrl: pendingAttempt.legacyRedirect.cancelUrl,
       idempotencyKey: pendingAttempt.providerIdempotencyKey,
     });
+    if (pendingAttempt.redirectAllowlist && providerResult.providerMode === "sandbox" &&
+        !isRedirectAllowed(providerResult.handoff.url, pendingAttempt.redirectAllowlist)) {
+      throw new Error("Unexpected checkout host");
+    }
   } catch {
     await withTenantContext(db, accountContext.tenantId, async (tx) => {
       await tx

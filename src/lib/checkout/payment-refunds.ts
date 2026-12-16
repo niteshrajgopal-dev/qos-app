@@ -14,6 +14,7 @@ import {
   readCheckoutPaymentConfig,
 } from "@/lib/checkout/payment-config";
 import { formatAmountMinor, type PaymentsCallResult } from "@/lib/payments-service/client";
+import { pinnedServicePolicy } from "@/lib/payments-settings/routing";
 import { findMerchantMappingByTenant } from "@/lib/payments-service/config";
 import {
   LEGACY_QOS_OWNER,
@@ -232,14 +233,20 @@ export async function requestCheckoutPaymentRefund(
     }
 
     const tenantPublicId = await loadTenantPublicId(tx, input.tenantId);
-    if (attempt.processingOwner === PAYMENTS_SERVICE_OWNER) {
+    const amountMinor = request.amountMinor ?? attempt.amountMinor;
+    if (attempt.processingOwner === PAYMENTS_SERVICE_OWNER && attempt.paymentRouteId) {
+      const policy = await pinnedServicePolicy(tx, attempt);
+      if (!policy) throw new CheckoutRefundError("Payment route is unavailable.", 503);
+      if (!policy.refunds || (amountMinor < attempt.amountMinor && !policy.partialRefunds)) {
+        throw new CheckoutRefundError("This payment does not support the requested refund.", 409);
+      }
+    } else if (attempt.processingOwner === PAYMENTS_SERVICE_OWNER) {
       const mapping = tenantPublicId ? findMerchantMappingByTenant(tenantPublicId) : null;
       if (!mapping || mapping.key !== attempt.paymentsMerchantKey) {
         throw new CheckoutRefundError("Payment attempt not found.", 404);
       }
     }
 
-    const amountMinor = request.amountMinor ?? attempt.amountMinor;
     const requestHash = hashRefundRequest(attempt.publicId, amountMinor);
 
     const [existing] = await tx
