@@ -5,8 +5,11 @@ import { findPublicPaymentSettingsLeaks } from "@/lib/payments-settings/contract
 import {
   fixturePayload,
   fixtureSelection,
+  incompleteAzurPayload,
+  inconsistentAzurPayload,
   publishedManifestNotReadyPayload,
   readStorefrontPaymentFixture,
+  rollbackPayload,
 } from "./fixtures";
 import { isProviderReady, resolvePaymentReadinessView, toApprovedPublicSummary } from "./resolve-view";
 import type { PaymentReadinessPanelProps } from "./types";
@@ -40,12 +43,127 @@ describe("resolvePaymentReadinessView", () => {
     expect(view.locations).toEqual(
       fixture.public.withPaymentsService.locations.map((location) => ({
         locationPublicId: location.locationPublicId,
+        processingOwner: location.processingOwner,
         checkoutAvailable: location.checkoutAvailable,
+        authorized:
+          fixture.tenantAdmin.read.current.scope.authorizedBranches.mode === "any_bound_branch" ||
+          fixture.tenantAdmin.read.current.scope.authorizedBranches.locationPublicIds.includes(
+            location.locationPublicId,
+          ),
       })),
     );
     expect(view.providerReady).toBe(true);
+    expect(view.legacyCheckoutAvailable).toBe(store === "azur");
     expect(view.tenantSettingsState).toBe("default");
     expect(view.configVersion).toBe(0);
+    expect(view.methods.every((method) => method.method !== "apple_pay" && method.method !== "google_pay")).toBe(true);
+  });
+
+  it("does not treat Azur's unauthorized legacy branch as Payments ready", () => {
+    const view = resolvePaymentReadinessView(authorized("azur"));
+    expect(view.kind).toBe("summary");
+    if (view.kind !== "summary") {
+      return;
+    }
+    const unauthorized = view.locations.find((location) => location.locationPublicId === "loc_example_unauthorized");
+    expect(unauthorized).toMatchObject({
+      processingOwner: "legacy_qos",
+      checkoutAvailable: true,
+      authorized: false,
+    });
+    expect(view.providerReady).toBe(true);
+    expect(view.legacyCheckoutAvailable).toBe(true);
+    const paymentsLocations = view.locations.filter((location) => location.processingOwner === "payments_service");
+    expect(paymentsLocations.every((location) => location.authorized)).toBe(true);
+  });
+
+  it("does not treat a rollback to legacy checkout as Payments ready", () => {
+    for (const store of ["quotes", "azur"] as const) {
+      const payload = rollbackPayload(store);
+      expect(payload.publicSummary.locations.every((location) => location.processingOwner === "legacy_qos")).toBe(true);
+      expect(payload.publicSummary.locations.every((location) => location.checkoutAvailable)).toBe(true);
+      expect(isProviderReady(payload)).toBe(false);
+      const view = resolvePaymentReadinessView({
+        selection: fixtureSelection(store),
+        requestStatus: "authorized",
+        payload,
+      });
+      expect(view.kind).toBe("summary");
+      if (view.kind !== "summary") {
+        continue;
+      }
+      expect(view.providerReady).toBe(false);
+      expect(view.legacyCheckoutAvailable).toBe(true);
+    }
+  });
+
+  it("does not treat an unavailable authorized Azur branch as Payments ready", () => {
+    const payload = incompleteAzurPayload();
+    const authorizedBranch = payload.publicSummary.locations.find(
+      (location) => location.locationPublicId === "loc_al-warqaa_a8e66638",
+    );
+    expect(authorizedBranch).toMatchObject({
+      processingOwner: "payments_service",
+      checkoutAvailable: false,
+    });
+    expect(isProviderReady(payload)).toBe(false);
+    const view = resolvePaymentReadinessView({
+      selection: fixtureSelection("azur"),
+      requestStatus: "authorized",
+      payload,
+    });
+    expect(view.kind).toBe("summary");
+    if (view.kind !== "summary") {
+      return;
+    }
+    expect(view.providerReady).toBe(false);
+  });
+
+  it("does not treat inconsistent Azur settings as Payments ready", () => {
+    const payload = inconsistentAzurPayload();
+    expect(payload.document.operator.configurationComplete).toBe(false);
+    expect(
+      payload.publicSummary.locations.some(
+        (location) => location.processingOwner === "payments_service" && location.checkoutAvailable,
+      ),
+    ).toBe(true);
+    expect(isProviderReady(payload)).toBe(false);
+    const view = resolvePaymentReadinessView({
+      selection: fixtureSelection("azur"),
+      requestStatus: "authorized",
+      payload,
+    });
+    expect(view.kind).toBe("summary");
+    if (view.kind !== "summary") {
+      return;
+    }
+    expect(view.providerReady).toBe(false);
+  });
+
+  it("replaces Azur env names with safe administrator messages", () => {
+    const payload = incompleteAzurPayload();
+    expect(payload.document.operator.missingConfiguration).toEqual([
+      "PAYMENTS_AZUR_MERCHANT_REFERENCE",
+      "PAYMENTS_AZUR_EVENT_MERCHANT_ID",
+      "PAYMENTS_AZUR_RETURN_URL",
+      "PAYMENTS_AZUR_CANCEL_URL",
+    ]);
+    const view = resolvePaymentReadinessView({
+      selection: fixtureSelection("azur"),
+      requestStatus: "authorized",
+      payload,
+    });
+    expect(view.kind).toBe("summary");
+    if (view.kind !== "summary") {
+      return;
+    }
+    expect(view.missingConfiguration).toEqual([
+      "Merchant reference is missing.",
+      "Merchant id is missing.",
+      "Return URL is missing.",
+      "Cancel URL is missing.",
+    ]);
+    expect(JSON.stringify(view.missingConfiguration)).not.toMatch(/PAYMENTS_|STRIPE_|CHECKOUT_/);
   });
 
   it("shows the unregistered fixture as not ready with blocked checkouts", () => {
@@ -131,7 +249,11 @@ describe("toApprovedPublicSummary", () => {
         environment: approved.environment,
         isTest: approved.isTest,
         currency: approved.currency,
-        locations: approved.locations,
+        locations: approved.locations.map(({ locationPublicId, processingOwner, checkoutAvailable }) => ({
+          locationPublicId,
+          processingOwner,
+          checkoutAvailable,
+        })),
         paymentMethods: approved.paymentMethods,
         configVersion: approved.configVersion,
       });

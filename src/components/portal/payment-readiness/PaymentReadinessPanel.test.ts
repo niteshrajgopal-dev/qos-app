@@ -10,8 +10,11 @@ import { PAYMENT_READINESS_TRANSLATION_GAPS, paymentReadinessCopy } from "./copy
 import {
   fixturePayload,
   fixtureSelection,
+  incompleteAzurPayload,
+  inconsistentAzurPayload,
   publishedManifestNotReadyPayload,
   readStorefrontPaymentFixture,
+  rollbackPayload,
 } from "./fixtures";
 import { PaymentReadinessPanel } from "./PaymentReadinessPanel";
 import type { PaymentReadinessPanelProps } from "./types";
@@ -53,9 +56,20 @@ describe("PaymentReadinessPanel", () => {
     expect(html).toContain("AED");
     expect(html).toContain("card");
     expect(html).toContain('data-provider-ready="true"');
-    expect(html).toContain(QOS_STATES.verified.label);
+    expect(html).toContain(copy.paymentsReady);
+    expect(html).not.toContain(QOS_STATES.verified.label);
     for (const location of publicSummary.locations) {
       expect(html).toContain(location.locationPublicId);
+    }
+    if (store === "azur") {
+      expect(html).toContain('data-location="loc_example_unauthorized"');
+      expect(html).toContain('data-processing-owner="legacy_qos"');
+      expect(html).toContain('data-branch-authorized="false"');
+      expect(html).toContain(copy.legacyCheckoutAvailable);
+      expect(html).toContain(copy.unauthorizedBranch);
+      expect(html).toMatch(/data-location="loc_example_unauthorized"[^>]*data-payments-ready="false"/);
+    } else {
+      expect(html).toContain('data-legacy-checkout-available="false"');
     }
     expect(html).toContain('data-section="public-summary"');
     expect(html).toContain('dir="ltr"');
@@ -66,6 +80,7 @@ describe("PaymentReadinessPanel", () => {
     const fixture = readStorefrontPaymentFixture("unregistered");
     expect(html).toContain(fixture.public.withPaymentsService.storefrontPublicId);
     expect(html).toContain('data-provider-ready="false"');
+    expect(html).toContain(paymentReadinessCopy("en").paymentsNotReady);
     expect(html).toContain(QOS_STATES.inactive.label);
     expect(html).toContain(paymentReadinessCopy("en").unregisteredCheckout);
     expect(html).not.toContain('data-provider-ready="true"');
@@ -128,6 +143,54 @@ describe("PaymentReadinessPanel", () => {
     expect(html).toContain("Published payment route unavailable");
     expect(html).not.toContain('data-provider-ready="true"');
     expect(html).not.toContain(QOS_STATES.verified.label);
+    expect(html).not.toContain(paymentReadinessCopy("en").paymentsReady);
+  });
+
+  it("renders rollback as legacy checkout without Payments ready", () => {
+    const html = renderPanel({
+      selection: fixtureSelection("azur"),
+      requestStatus: "authorized",
+      payload: rollbackPayload("azur"),
+    });
+    const copy = paymentReadinessCopy("en");
+    expect(html).toContain('data-provider-ready="false"');
+    expect(html).toContain('data-legacy-checkout-available="true"');
+    expect(html).toContain(copy.legacyCheckoutAvailable);
+    expect(html).not.toContain('data-provider-ready="true"');
+    expect(html).not.toContain(copy.paymentsReady);
+  });
+
+  it("renders incomplete Azur missing configuration as safe messages, not env names", () => {
+    const html = renderPanel({
+      selection: fixtureSelection("azur"),
+      requestStatus: "authorized",
+      payload: incompleteAzurPayload(),
+    });
+    const copy = paymentReadinessCopy("en");
+    expect(html).toContain('data-provider-ready="false"');
+    expect(html).toContain('data-location="loc_al-warqaa_a8e66638"');
+    expect(html).toContain(copy.paymentsNotReady);
+    expect(html).toContain("Merchant reference is missing.");
+    expect(html).toContain("Merchant id is missing.");
+    expect(html).toContain("Return URL is missing.");
+    expect(html).toContain("Cancel URL is missing.");
+    expect(html).not.toContain("PAYMENTS_AZUR_MERCHANT_REFERENCE");
+    expect(html).not.toContain("PAYMENTS_AZUR_EVENT_MERCHANT_ID");
+    expect(html).not.toContain("PAYMENTS_AZUR_RETURN_URL");
+    expect(html).not.toContain("PAYMENTS_AZUR_CANCEL_URL");
+    expect(html).not.toMatch(/PAYMENTS_|STRIPE_|CHECKOUT_/);
+    expect(html).not.toContain('data-provider-ready="true"');
+  });
+
+  it("renders inconsistent Azur settings as not Payments ready", () => {
+    const html = renderPanel({
+      selection: fixtureSelection("azur"),
+      requestStatus: "authorized",
+      payload: inconsistentAzurPayload(),
+    });
+    expect(html).toContain('data-provider-ready="false"');
+    expect(html).not.toContain('data-provider-ready="true"');
+    expect(html).not.toMatch(/PAYMENTS_AZUR_/);
   });
 
   it("renders only approved public summary fields and no secrets, vault values or extra ids", () => {
@@ -160,6 +223,12 @@ describe("PaymentReadinessPanel", () => {
     expect(ar).toContain(STAFF_UI_COPY.ar.store);
     expect(ar).toContain(STAFF_UI_COPY.ar.reviewContextBranches);
     expect(ar).toContain(PAYMENT_READINESS_TRANSLATION_GAPS[0]);
+    expect(ar).toMatch(/lang="en"[^>]*>Payment readiness/);
+    const arAzur = renderPanel({ ...authorized("azur"), locale: "ar" });
+    expect(arAzur).toContain('dir="ltr"');
+    expect(arAzur).toContain(paymentReadinessCopy("en").paymentsReady);
+    expect(arAzur).toContain(paymentReadinessCopy("en").legacyCheckoutAvailable);
+    expect(arAzur).toContain(paymentReadinessCopy("en").unauthorizedBranch);
     expect(en).not.toMatch(/text-transform:\s*uppercase/);
     expect(en).toContain("minmax(0, 1fr)");
     expect(en).toContain("max-width:100%");

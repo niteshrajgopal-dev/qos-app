@@ -10,8 +10,10 @@ import { PaymentReadinessPanel } from "./PaymentReadinessPanel";
 import {
   fixturePayload,
   fixtureSelection,
+  incompleteAzurPayload,
   publishedManifestNotReadyPayload,
   readStorefrontPaymentFixture,
+  rollbackPayload,
 } from "./fixtures";
 import type { PaymentReadinessDemoId, PaymentReadinessPanelProps } from "./types";
 
@@ -25,6 +27,8 @@ export const PAYMENT_READINESS_DEMO_IDS: PaymentReadinessDemoId[] = [
   "unavailable",
   "unauthorized",
   "manifest-not-ready",
+  "rollback",
+  "incomplete-azur",
 ];
 
 export function paymentReadinessDemoProps(demo: PaymentReadinessDemoId): PaymentReadinessPanelProps {
@@ -82,6 +86,18 @@ export function paymentReadinessDemoProps(demo: PaymentReadinessDemoId): Payment
         selection: fixtureSelection("quotes"),
         requestStatus: "authorized",
         payload: publishedManifestNotReadyPayload(),
+      };
+    case "rollback":
+      return {
+        selection: fixtureSelection("azur"),
+        requestStatus: "authorized",
+        payload: rollbackPayload("azur"),
+      };
+    case "incomplete-azur":
+      return {
+        selection: fixtureSelection("azur"),
+        requestStatus: "authorized",
+        payload: incompleteAzurPayload(),
       };
   }
 }

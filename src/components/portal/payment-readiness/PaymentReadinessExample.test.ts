@@ -26,6 +26,8 @@ describe("PaymentReadinessExample", () => {
       "unavailable",
       "unauthorized",
       "manifest-not-ready",
+      "rollback",
+      "incomplete-azur",
     ]);
 
     const quotes = renderExample("quotes");
@@ -36,6 +38,9 @@ describe("PaymentReadinessExample", () => {
     const azur = renderExample("azur");
     expect(azur).toContain("stf_azur_08f83237");
     expect(azur).toContain("loc_al-warqaa_a8e66638");
+    expect(azur).toContain("loc_example_unauthorized");
+    expect(azur).toContain('data-payments-ready="false"');
+    expect(azur).toContain(paymentReadinessCopy("en").legacyCheckoutAvailable);
     expect(azur).not.toContain("stf_quotes_e748d7fc");
 
     const unregistered = renderExample("unregistered");
@@ -56,6 +61,16 @@ describe("PaymentReadinessExample", () => {
     expect(published).toContain('data-provider-ready="false"');
     expect(published).toContain(QOS_STATES.config_required.label);
     expect(published).not.toContain(QOS_STATES.verified.label);
+
+    const rollback = renderExample("rollback");
+    expect(rollback).toContain('data-provider-ready="false"');
+    expect(rollback).toContain(paymentReadinessCopy("en").legacyCheckoutAvailable);
+    expect(rollback).not.toContain('data-provider-ready="true"');
+
+    const incomplete = renderExample("incomplete-azur");
+    expect(incomplete).toContain("Merchant reference is missing.");
+    expect(incomplete).not.toContain("PAYMENTS_AZUR_MERCHANT_REFERENCE");
+    expect(incomplete).toContain('data-provider-ready="false"');
   });
 
   it("discards the previous store when the demonstration selection changes", () => {

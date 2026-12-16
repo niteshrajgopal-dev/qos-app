@@ -1,5 +1,4 @@
-import { findPublicPaymentSettingsLeaks } from "@/lib/payments-settings/contract";
-
+import { safeMissingConfigurationMessage } from "./copy";
 import type {
   PaymentReadinessAuthorizedPayload,
   PaymentReadinessPanelProps,
@@ -19,6 +18,50 @@ const APPROVED_PUBLIC_SUMMARY_KEYS = [
   "configVersion",
 ] as const;
 
+const FORBIDDEN_PUBLIC_KEY =
+  /merchant|provideraccount|application|secret|token|password|vault|credential|signing|apikey|webhook|pilot|missing|bindingkey|tenantid|tenantpublicid|idempotency|operator/i;
+
+const FORBIDDEN_PUBLIC_VALUES: Array<{ pattern: RegExp; label: string }> = [
+  { pattern: /\b(sk|rk|pk)_(test|live)_/i, label: "Stripe key" },
+  { pattern: /\bwhsec_/i, label: "webhook signing secret" },
+  { pattern: /\bkv-[a-z0-9-]+\//i, label: "Key Vault reference" },
+  { pattern: /@Microsoft\.KeyVault/i, label: "Key Vault reference" },
+  { pattern: /vault\.azure\.net/i, label: "Key Vault URI" },
+  { pattern: /\b(PAYMENTS|STRIPE|CHECKOUT)_[A-Z0-9_]{3,}\b/, label: "setting name" },
+  {
+    pattern: /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/i,
+    label: "internal UUID",
+  },
+];
+
+export function findApprovedSummaryLeaks(value: unknown, path = "$"): string[] {
+  if (typeof value === "string") {
+    return FORBIDDEN_PUBLIC_VALUES.filter(({ pattern }) => pattern.test(value)).map(
+      ({ label }) => `${path}: ${label}`,
+    );
+  }
+  if (Array.isArray(value)) {
+    return value.flatMap((entry, index) => findApprovedSummaryLeaks(entry, `${path}[${index}]`));
+  }
+  if (value && typeof value === "object") {
+    return Object.entries(value).flatMap(([key, nested]) => [
+      ...(FORBIDDEN_PUBLIC_KEY.test(key) ? [`${path}.${key}: operator-only field`] : []),
+      ...findApprovedSummaryLeaks(nested, `${path}.${key}`),
+    ]);
+  }
+  return [];
+}
+
+export function isBranchAuthorized(
+  scope: PaymentReadinessAuthorizedPayload["document"]["scope"],
+  locationPublicId: string,
+): boolean {
+  return (
+    scope.authorizedBranches.mode === "any_bound_branch" ||
+    scope.authorizedBranches.locationPublicIds.includes(locationPublicId)
+  );
+}
+
 function scopeMatches(props: PaymentReadinessPanelProps, payload: PaymentReadinessAuthorizedPayload) {
   const { selection } = props;
   const { document, publicSummary } = payload;
@@ -30,43 +73,96 @@ function scopeMatches(props: PaymentReadinessPanelProps, payload: PaymentReadine
 }
 
 function approvedPublicLocations(
-  locations: PaymentReadinessAuthorizedPayload["publicSummary"]["locations"],
+  payload: PaymentReadinessAuthorizedPayload,
 ): PaymentReadinessPublicLocation[] {
-  return locations.map((location) => ({
+  return payload.publicSummary.locations.map((location) => ({
     locationPublicId: location.locationPublicId,
+    processingOwner: location.processingOwner,
     checkoutAvailable: location.checkoutAvailable,
+    authorized: isBranchAuthorized(payload.document.scope, location.locationPublicId),
   }));
 }
 
+function hasAvailablePaymentMethod(payload: PaymentReadinessAuthorizedPayload): boolean {
+  return payload.publicSummary.paymentMethods.available.length > 0;
+}
+
+function settingsAreInconsistent(payload: PaymentReadinessAuthorizedPayload): boolean {
+  const { document, publicSummary } = payload;
+  const operator = document.operator;
+  if (operator.configurationComplete && operator.missingConfiguration.length > 0) {
+    return true;
+  }
+  if (
+    !operator.configurationComplete &&
+    publicSummary.locations.some(
+      (location) => location.processingOwner === "payments_service" && location.checkoutAvailable,
+    )
+  ) {
+    return true;
+  }
+  if (
+    publicSummary.locations.some(
+      (location) =>
+        location.processingOwner === "payments_service" &&
+        !isBranchAuthorized(document.scope, location.locationPublicId),
+    )
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
- * Provider readiness requires the operator and the public checkout flags.
- * A published tenant manifest (`state` / `configVersion`) is never enough.
+ * Payments Platform readiness. Legacy checkout availability is a separate
+ * signal and must never make this true. A published tenant manifest is never enough.
  */
 export function isProviderReady(payload: PaymentReadinessAuthorizedPayload): boolean {
   const { document, publicSummary } = payload;
   const operator = document.operator;
-  const operatorReady =
-    operator.registration === "registered" &&
-    operator.configurationComplete &&
-    !operator.newCheckoutsBlocked;
-  const publicReady = publicSummary.locations.some((location) => location.checkoutAvailable);
-  return operatorReady && publicReady;
+  if (settingsAreInconsistent(payload)) {
+    return false;
+  }
+  if (operator.registration !== "registered") {
+    return false;
+  }
+  if (operator.processingOwner !== "payments_service") {
+    return false;
+  }
+  if (!operator.configurationComplete || operator.missingConfiguration.length > 0) {
+    return false;
+  }
+  if (operator.newCheckoutsBlocked) {
+    return false;
+  }
+  if (!hasAvailablePaymentMethod(payload)) {
+    return false;
+  }
+  return publicSummary.locations.some((location) => {
+    const authorized = isBranchAuthorized(document.scope, location.locationPublicId);
+    return authorized && location.processingOwner === "payments_service" && location.checkoutAvailable;
+  });
+}
+
+export function isLegacyCheckoutAvailable(payload: PaymentReadinessAuthorizedPayload): boolean {
+  return payload.publicSummary.locations.some(
+    (location) => location.processingOwner === "legacy_qos" && location.checkoutAvailable,
+  );
 }
 
 export function toApprovedPublicSummary(payload: PaymentReadinessAuthorizedPayload) {
   const { publicSummary, document } = payload;
-  const approved = {
+  return {
     storefrontPublicId: publicSummary.storefrontPublicId,
     registration: publicSummary.registration,
     environment: publicSummary.environment,
     isTest: publicSummary.isTest,
     currency: publicSummary.currency,
-    locations: approvedPublicLocations(publicSummary.locations),
+    locations: approvedPublicLocations(payload),
     paymentMethods: publicSummary.paymentMethods,
     configVersion: publicSummary.configVersion,
     branchScope: document.scope.authorizedBranches,
   };
-  return approved;
 }
 
 export function resolvePaymentReadinessView(props: PaymentReadinessPanelProps): PaymentReadinessView {
@@ -92,13 +188,17 @@ export function resolvePaymentReadinessView(props: PaymentReadinessPanelProps): 
   }
 
   const approved = toApprovedPublicSummary(payload);
-  const leaks = findPublicPaymentSettingsLeaks({
+  const leaks = findApprovedSummaryLeaks({
     storefrontPublicId: approved.storefrontPublicId,
     registration: approved.registration,
     environment: approved.environment,
     isTest: approved.isTest,
     currency: approved.currency,
-    locations: approved.locations,
+    locations: approved.locations.map(({ locationPublicId, processingOwner, checkoutAvailable }) => ({
+      locationPublicId,
+      processingOwner,
+      checkoutAvailable,
+    })),
     paymentMethods: approved.paymentMethods,
     configVersion: approved.configVersion,
   });
@@ -117,9 +217,10 @@ export function resolvePaymentReadinessView(props: PaymentReadinessPanelProps): 
     methods: approved.paymentMethods.available,
     currencyCode: approved.currency.code,
     providerReady: isProviderReady(payload),
+    legacyCheckoutAvailable: isLegacyCheckoutAvailable(payload),
     tenantSettingsState: payload.document.state,
     configVersion: approved.configVersion,
-    missingConfiguration: [...payload.document.operator.missingConfiguration],
+    missingConfiguration: payload.document.operator.missingConfiguration.map(safeMissingConfigurationMessage),
     newCheckoutsBlocked: payload.document.operator.newCheckoutsBlocked,
   };
   return summary;

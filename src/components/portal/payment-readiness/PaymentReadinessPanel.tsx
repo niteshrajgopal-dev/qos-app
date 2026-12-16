@@ -5,7 +5,12 @@ import { staffDocumentDirection, type StaffLocale } from "@/lib/staff/locale";
 
 import { paymentReadinessCopy } from "./copy";
 import { resolvePaymentReadinessView } from "./resolve-view";
-import type { PaymentReadinessPanelProps, PaymentReadinessSummary, PaymentReadinessView } from "./types";
+import type {
+  PaymentReadinessPanelProps,
+  PaymentReadinessPublicLocation,
+  PaymentReadinessSummary,
+  PaymentReadinessView,
+} from "./types";
 
 const dlStyle = {
   display: "grid",
@@ -34,7 +39,15 @@ const valueStyle = {
   minWidth: 0,
 } as const;
 
-function Definition({ label, children }: { label: string; children: ReactNode }) {
+function EnglishFallback({ children }: { children: ReactNode }) {
+  return (
+    <span dir="ltr" lang="en">
+      {children}
+    </span>
+  );
+}
+
+function Definition({ label, children }: { label: ReactNode; children: ReactNode }) {
   return (
     <div style={rowStyle}>
       <dt style={labelStyle}>{label}</dt>
@@ -50,12 +63,65 @@ function panelCopy(locale: StaffLocale) {
 function ReadinessBadge({ summary, locale }: { summary: PaymentReadinessSummary; locale: StaffLocale }) {
   const copy = panelCopy(locale);
   if (summary.providerReady) {
-    return <StatusBadge state="verified" label={copy.verified} />;
+    return (
+      <EnglishFallback>
+        <StatusBadge state="verified" label={copy.paymentsReady} />
+      </EnglishFallback>
+    );
   }
   if (summary.registration === "unregistered" || summary.newCheckoutsBlocked) {
-    return <StatusBadge state="inactive" label={copy.checkoutUnavailable} />;
+    return (
+      <EnglishFallback>
+        <StatusBadge state="inactive" label={copy.paymentsNotReady} />
+      </EnglishFallback>
+    );
   }
   return <StatusBadge state="config_required" label={copy.configurationRequired} />;
+}
+
+function LocationRow({ location, locale }: { location: PaymentReadinessPublicLocation; locale: StaffLocale }) {
+  const copy = panelCopy(locale);
+  const paymentsReady = location.authorized && location.processingOwner === "payments_service" && location.checkoutAvailable;
+  const legacyAvailable = location.processingOwner === "legacy_qos" && location.checkoutAvailable;
+  const ownerLabel = location.processingOwner === "payments_service" ? copy.paymentsOwner : copy.legacyCheckout;
+  const availabilityLabel = paymentsReady
+    ? copy.paymentsReady
+    : legacyAvailable
+      ? copy.legacyCheckoutAvailable
+      : location.processingOwner === "payments_service"
+        ? copy.paymentsNotReady
+        : copy.checkoutUnavailable;
+  return (
+    <li
+      data-location={location.locationPublicId}
+      data-processing-owner={location.processingOwner}
+      data-branch-authorized={location.authorized ? "true" : "false"}
+      data-payments-ready={paymentsReady ? "true" : "false"}
+      data-legacy-checkout-available={legacyAvailable ? "true" : "false"}
+      style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", alignItems: "center", minWidth: 0 }}
+    >
+      <span dir="ltr" lang="en" style={valueStyle}>
+        {location.locationPublicId}
+      </span>
+      <EnglishFallback>
+        <StatusBadge
+          state={location.processingOwner === "payments_service" ? "connected" : "info"}
+          label={ownerLabel}
+        />
+      </EnglishFallback>
+      <EnglishFallback>
+        <StatusBadge
+          state={paymentsReady ? "verified" : legacyAvailable ? "available" : "inactive"}
+          label={availabilityLabel}
+        />
+      </EnglishFallback>
+      {location.authorized ? null : (
+        <EnglishFallback>
+          <StatusBadge state="inactive" label={copy.unauthorizedBranch} />
+        </EnglishFallback>
+      )}
+    </li>
+  );
 }
 
 function SummaryBody({ summary, locale }: { summary: PaymentReadinessSummary; locale: StaffLocale }) {
@@ -69,10 +135,16 @@ function SummaryBody({ summary, locale }: { summary: PaymentReadinessSummary; lo
       <div
         data-section="readiness"
         data-provider-ready={summary.providerReady ? "true" : "false"}
+        data-legacy-checkout-available={summary.legacyCheckoutAvailable ? "true" : "false"}
         style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", alignItems: "center" }}
       >
         <span style={labelStyle}>{copy.status}</span>
         <ReadinessBadge summary={summary} locale={locale} />
+        {summary.legacyCheckoutAvailable ? (
+          <EnglishFallback>
+            <StatusBadge state="available" label={copy.legacyCheckoutAvailable} />
+          </EnglishFallback>
+        ) : null}
         {summary.tenantSettingsState === "published" ? <StatusBadge state="published" label={copy.published} /> : null}
       </div>
       <dl data-section="public-summary" style={{ ...dlStyle, marginTop: "var(--space-4)" }}>
@@ -83,23 +155,18 @@ function SummaryBody({ summary, locale }: { summary: PaymentReadinessSummary; lo
           <span dir="ltr">{branchScope}</span>
           <ul style={{ listStyle: "none", margin: "var(--space-2) 0 0", padding: 0, display: "grid", gap: "var(--space-2)" }}>
             {summary.locations.map((location) => (
-              <li
-                key={location.locationPublicId}
-                style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", alignItems: "center", minWidth: 0 }}
-              >
-                <span dir="ltr" style={valueStyle}>
-                  {location.locationPublicId}
-                </span>
-                <StatusBadge
-                  state={location.checkoutAvailable ? "available" : "inactive"}
-                  label={location.checkoutAvailable ? copy.checkoutAvailable : copy.checkoutUnavailable}
-                />
-              </li>
+              <LocationRow key={location.locationPublicId} location={location} locale={locale} />
             ))}
           </ul>
         </Definition>
         <Definition label={copy.sandbox}>{summary.environment}</Definition>
-        <Definition label={copy.availableMethods}>
+        <Definition
+          label={
+            <EnglishFallback>
+              {copy.availableMethods}
+            </EnglishFallback>
+          }
+        >
           {summary.methods.length === 0
             ? copy.checkoutUnavailable
             : summary.methods.map((method) => method.method).join(", ")}
@@ -111,7 +178,7 @@ function SummaryBody({ summary, locale }: { summary: PaymentReadinessSummary; lo
           <Alert tone="warning" title={copy.configurationRequired}>
             <ul style={{ margin: 0, paddingInlineStart: "var(--space-5)", overflowWrap: "anywhere" }}>
               {summary.missingConfiguration.map((item) => (
-                <li key={item} dir="ltr">
+                <li key={item} dir="ltr" lang="en">
                   {item}
                 </li>
               ))}
@@ -119,7 +186,7 @@ function SummaryBody({ summary, locale }: { summary: PaymentReadinessSummary; lo
           </Alert>
         ) : summary.registration === "unregistered" ? (
           <Alert tone="warning" title={copy.configurationRequired}>
-            {copy.unregisteredCheckout}
+            <EnglishFallback>{copy.unregisteredCheckout}</EnglishFallback>
           </Alert>
         ) : null}
       </div>
@@ -162,7 +229,7 @@ function PanelState({ view, locale }: { view: PaymentReadinessView; locale: Staf
     return (
       <div data-panel-state="mismatch">
         <Alert tone="warning" title={copy.mismatchTitle}>
-          {copy.mismatchBody}
+          <EnglishFallback>{copy.mismatchBody}</EnglishFallback>
         </Alert>
       </div>
     );
@@ -195,7 +262,7 @@ export function PaymentReadinessPanel({
       <Card
         header={
           <h2 id="qos-payment-readiness-title" style={{ margin: 0, font: "inherit" }}>
-            {copy.title}
+            <EnglishFallback>{copy.title}</EnglishFallback>
           </h2>
         }
         style={{ minWidth: 0, maxWidth: "100%" }}

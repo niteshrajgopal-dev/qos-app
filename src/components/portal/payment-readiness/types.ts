@@ -36,9 +36,13 @@ export type PaymentReadinessBranchScope =
   | { mode: "any_bound_branch" }
   | { mode: "listed"; locationPublicIds: string[] };
 
+export type PaymentReadinessProcessingOwner = "legacy_qos" | "payments_service";
+
 export type PaymentReadinessPublicLocation = {
   locationPublicId: string;
+  processingOwner: PaymentReadinessProcessingOwner;
   checkoutAvailable: boolean;
+  authorized: boolean;
 };
 
 export type PaymentReadinessSummary = {
@@ -51,8 +55,10 @@ export type PaymentReadinessSummary = {
   isTest: true;
   methods: Array<{ method: PaymentMethod; isDefault: boolean }>;
   currencyCode: "AED";
-  /** Operator + public checkout agreement. Never derived from a published manifest alone. */
+  /** Payments Platform readiness. Never derived from a published manifest or from legacy checkout. */
   providerReady: boolean;
+  /** Separate from Payments readiness. */
+  legacyCheckoutAvailable: boolean;
   tenantSettingsState: PaymentSettingsState;
   configVersion: number;
   missingConfiguration: string[];
@@ -76,4 +82,6 @@ export type PaymentReadinessDemoId =
   | "unknown"
   | "unavailable"
   | "unauthorized"
-  | "manifest-not-ready";
+  | "manifest-not-ready"
+  | "rollback"
+  | "incomplete-azur";
