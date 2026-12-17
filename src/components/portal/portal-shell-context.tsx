@@ -23,6 +23,7 @@ export type PortalBranchState = {
 
 export type PortalShellState = {
   tenantId: string;
+  tenantPublicId: string | null;
   tenantName: string;
   personName: string;
   roleLabel: string;

@@ -28,7 +28,8 @@ import {
   type TenantPaymentSettings,
   type TenantPaymentSettingsDocument,
 } from "@/lib/payments-settings/contract";
-import { readOperatorBinding } from "@/lib/payments-settings/routing";
+import { boundBranches, lockRouting, readOperatorBinding } from "@/lib/payments-settings/routing";
+import { assertSetupBasis, setupBasis } from "./setup-policy";
 import { requireActiveStaffMembership, requireAdministratorMembership } from "@/lib/staff/auth";
 import {
   assertCallerStorefrontMatchesDeploymentBinding,
@@ -66,11 +67,11 @@ export type StorefrontPaymentSettingsAdminView = {
   publicPreview: PublicStorefrontPaymentSettings;
 };
 
-async function loadStorefrontScope(
+export async function loadStorefrontScope(
   tx: DbTransaction,
   tenantId: string,
   storefrontPublicId: string,
-  lock = false,
+  lock: boolean | "share" = false,
 ): Promise<StorefrontScope> {
   const [tenant] = await tx
     .select({ publicId: tenants.publicId })
@@ -87,7 +88,7 @@ async function loadStorefrontScope(
     .from(storefronts)
     .where(and(eq(storefronts.tenantId, tenantId), eq(storefronts.publicId, storefrontPublicId)))
     .limit(1);
-  const [storefront] = lock ? await query.for("update") : await query;
+  const [storefront] = lock ? await query.for(lock === "share" ? "share" : "update") : await query;
 
   if (!tenant || !storefront) {
     throw new StorefrontError("Storefront not found.", 404);
@@ -101,7 +102,7 @@ async function loadStorefrontScope(
   };
 }
 
-async function loadSettingsRows(tx: DbTransaction, tenantId: string, storefrontId: string) {
+export async function loadSettingsRows(tx: DbTransaction, tenantId: string, storefrontId: string) {
   const [published] = await tx
     .select()
     .from(storefrontPaymentSettings)
@@ -130,7 +131,7 @@ async function loadSettingsRows(tx: DbTransaction, tenantId: string, storefrontI
   return { published: published ?? null, draft: draft ?? null };
 }
 
-async function loadPublicContext(tx: DbTransaction, tenantId: string, scope: StorefrontScope) {
+export async function loadPublicContext(tx: DbTransaction, tenantId: string, scope: StorefrontScope) {
   const bound = await tx
     .select({ publicId: locations.publicId })
     .from(storefrontLocations)
@@ -190,16 +191,20 @@ function toDraftView(row: SettingsRow, document: TenantPaymentSettingsDocument):
   };
 }
 
-async function buildAdminView(
+export async function buildAdminView(
   tx: DbTransaction,
   tenantId: string,
   scope: StorefrontScope,
   env: EnvSource,
+  snapshot?: {
+    rows: Awaited<ReturnType<typeof loadSettingsRows>>;
+    context: Awaited<ReturnType<typeof loadPublicContext>>;
+  },
 ): Promise<StorefrontPaymentSettingsAdminView> {
   const binding = await readOperatorBinding(tx, tenantId, scope, env);
-  const rows = await loadSettingsRows(tx, tenantId, scope.storefrontId);
+  const rows = snapshot?.rows ?? await loadSettingsRows(tx, tenantId, scope.storefrontId);
   const current = buildDocument(binding, scope, rows.published);
-  const context = await loadPublicContext(tx, tenantId, scope);
+  const context = snapshot?.context ?? await loadPublicContext(tx, tenantId, scope);
 
   return {
     storefrontPublicId: scope.storefrontPublicId,
@@ -239,6 +244,8 @@ function parseStrictBody<T extends z.ZodRawShape>(shape: T, body: unknown, messa
 }
 
 const saveDraftShape = {
+  // Additive for existing v1 clients. The setup screen always supplies all three pins.
+  basis: setupBasis.optional(),
   expectedDraftRevision: z.number().int().min(0),
   tenant: z.unknown(),
 };
@@ -262,14 +269,20 @@ export async function saveStorefrontPaymentSettingsDraftAsAdministrator(
   env: EnvSource = process.env,
 ) {
   await requireAdministratorMembership(db, tenantId, subject);
-  const input = parseStrictBody(saveDraftShape, body, "Send expectedDraftRevision and tenant only.");
+  const input = parseStrictBody(saveDraftShape, body, "Send the draft revision, tenant settings and optional setup basis.");
 
   return withTenantContext(db, tenantId, async (tx) => {
     const scope = await loadStorefrontScope(tx, tenantId, storefrontPublicId, true);
+    if (input.basis) await lockRouting(tx, scope.storefrontId, false);
     const binding = await readOperatorBinding(tx, tenantId, scope, env);
-    const tenantSettings = validateTenantPaymentSettings(input.tenant, binding.operator.capabilities);
     const rows = await loadSettingsRows(tx, tenantId, scope.storefrontId);
 
+    if (input.basis) {
+      assertSetupBasis(input.basis, binding.scope, binding.operator,
+        rows.published?.configVersion ?? DEFAULT_CONFIG_VERSION,
+        await boundBranches(tx, tenantId, scope.storefrontId));
+    }
+    const tenantSettings = validateTenantPaymentSettings(input.tenant, binding.operator.capabilities);
     const currentRevision = rows.draft?.draftRevision ?? 0;
     if (input.expectedDraftRevision !== currentRevision) {
       throw new StorefrontConflictError(
