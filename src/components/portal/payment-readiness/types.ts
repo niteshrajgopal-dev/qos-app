@@ -43,6 +43,8 @@ export type PaymentReadinessPublicLocation = {
   processingOwner: PaymentReadinessProcessingOwner;
   checkoutAvailable: boolean;
   authorized: boolean;
+  /** Payments Platform ready at this branch. Never true without store-wide methods. */
+  paymentsReady: boolean;
 };
 
 export type PaymentReadinessSummary = {

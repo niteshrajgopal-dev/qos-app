@@ -81,7 +81,7 @@ function ReadinessBadge({ summary, locale }: { summary: PaymentReadinessSummary;
 
 function LocationRow({ location, locale }: { location: PaymentReadinessPublicLocation; locale: StaffLocale }) {
   const copy = panelCopy(locale);
-  const paymentsReady = location.authorized && location.processingOwner === "payments_service" && location.checkoutAvailable;
+  const paymentsReady = location.paymentsReady;
   const legacyAvailable = location.processingOwner === "legacy_qos" && location.checkoutAvailable;
   const ownerLabel = location.processingOwner === "payments_service" ? copy.paymentsOwner : copy.legacyCheckout;
   const availabilityLabel = paymentsReady

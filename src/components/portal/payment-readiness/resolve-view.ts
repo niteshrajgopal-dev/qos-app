@@ -72,24 +72,22 @@ function scopeMatches(props: PaymentReadinessPanelProps, payload: PaymentReadine
   );
 }
 
-function approvedPublicLocations(
-  payload: PaymentReadinessAuthorizedPayload,
-): PaymentReadinessPublicLocation[] {
-  return payload.publicSummary.locations.map((location) => ({
-    locationPublicId: location.locationPublicId,
-    processingOwner: location.processingOwner,
-    checkoutAvailable: location.checkoutAvailable,
-    authorized: isBranchAuthorized(payload.document.scope, location.locationPublicId),
-  }));
-}
-
 function hasAvailablePaymentMethod(payload: PaymentReadinessAuthorizedPayload): boolean {
-  return payload.publicSummary.paymentMethods.available.length > 0;
+  return (
+    payload.publicSummary.paymentMethods.available.length > 0 &&
+    payload.document.tenant.paymentMethods.enabled.length > 0
+  );
 }
 
 function settingsAreInconsistent(payload: PaymentReadinessAuthorizedPayload): boolean {
   const { document, publicSummary } = payload;
   const operator = document.operator;
+  if (operator.registration !== publicSummary.registration) {
+    return true;
+  }
+  if (document.configVersion !== publicSummary.configVersion) {
+    return true;
+  }
   if (operator.configurationComplete && operator.missingConfiguration.length > 0) {
     return true;
   }
@@ -113,6 +111,32 @@ function settingsAreInconsistent(payload: PaymentReadinessAuthorizedPayload): bo
   return false;
 }
 
+function locationIsPaymentsReady(
+  payload: PaymentReadinessAuthorizedPayload,
+  location: PaymentReadinessAuthorizedPayload["publicSummary"]["locations"][number],
+): boolean {
+  if (!isProviderReady(payload)) {
+    return false;
+  }
+  return (
+    isBranchAuthorized(payload.document.scope, location.locationPublicId) &&
+    location.processingOwner === "payments_service" &&
+    location.checkoutAvailable
+  );
+}
+
+function approvedPublicLocations(
+  payload: PaymentReadinessAuthorizedPayload,
+): PaymentReadinessPublicLocation[] {
+  return payload.publicSummary.locations.map((location) => ({
+    locationPublicId: location.locationPublicId,
+    processingOwner: location.processingOwner,
+    checkoutAvailable: location.checkoutAvailable,
+    authorized: isBranchAuthorized(payload.document.scope, location.locationPublicId),
+    paymentsReady: locationIsPaymentsReady(payload, location),
+  }));
+}
+
 /**
  * Payments Platform readiness. Legacy checkout availability is a separate
  * signal and must never make this true. A published tenant manifest is never enough.
@@ -123,7 +147,7 @@ export function isProviderReady(payload: PaymentReadinessAuthorizedPayload): boo
   if (settingsAreInconsistent(payload)) {
     return false;
   }
-  if (operator.registration !== "registered") {
+  if (operator.registration !== "registered" || publicSummary.registration !== "registered") {
     return false;
   }
   if (operator.processingOwner !== "payments_service") {
