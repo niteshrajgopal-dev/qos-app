@@ -1,10 +1,11 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { CheckCircle2, RefreshCw } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 
 import { usePortalShell } from "@/components/portal/portal-shell-context";
 import { PortalBadge, PortalField, PortalNotice, PortalPanel } from "@/components/portal/workspace/PortalWorkspace";
 import { useUnsavedWork } from "@/components/staff/branch-change-guard";
 import type { PaymentPreview, PaymentSetup } from "@/lib/payments-settings/setup";
+import { paymentReadinessCopy } from "../payment-readiness/copy";
 import { CheckoutDesign } from "./CheckoutDesign";
 import { Changes, ownerLabel, RouteDetails } from "./RouteDetails";
 import { checkDesign, draftRequest, errorState, saveDesign, SetupError, type Selection, type Store } from "./setup-client";
@@ -165,9 +166,11 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
           <h2 className="qosp-panel-title">{result.action === "check" ? "Sandbox configuration" :
             result.action === "rollback" ? "Rollback preview" : "Activation preview"}</h2>
           {result.issues.length ? <ul>{result.issues.map(issue => <li key={issue}>{issue}</li>)}</ul>
-            : <span className={styles.method}><CheckCircle2 size={17} aria-hidden /> Local checks passed for {selected?.name}.</span>}
+            : <span className={styles.method}>Local checks passed for {selected?.name}.</span>}
+          <p dir="ltr" lang="en">{paymentReadinessCopy("en").providerAccessNotVerified}</p>
           <p>New orders for {store.internalName} · {ownerLabel(result.currentOwner)} → {ownerLabel(result.proposedOwner)}</p>
           {result.action !== "check" && <p>All branches authorized for this storefront are included.</p>}
+          <p className={styles.hint} dir="ltr" lang="en">{paymentReadinessCopy("en").nextCheckHint}</p>
           <p className={styles.hint}>Preview only. No provider call, payment or route change. Existing attempts keep their original owner.</p>
         </div>
         <details><summary>Proposed public design · v{result.manifest.configVersion}</summary>

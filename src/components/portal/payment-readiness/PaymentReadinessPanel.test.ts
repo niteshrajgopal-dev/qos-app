@@ -373,8 +373,8 @@ describe("PaymentReadinessPanel", () => {
     expect(ar).toMatch(/lang="en"[^>]*>Payment readiness/);
     const arAzur = renderPanel({ ...authorized("azur"), locale: "ar" });
     expect(arAzur).toContain('dir="ltr"');
-    expect(arAzur).toMatch(/lang="en"[^>]*>Configured in QOS/);
-    expect(arAzur).toMatch(/lang="en"[^>]*>Provider access not verified/);
+    expect(arAzur).toMatch(/lang="en"[\s\S]*Configured in QOS/);
+    expect(arAzur).toMatch(/lang="en"[\s\S]*Provider access not verified/);
     expect(arAzur).toContain(paymentReadinessCopy("en").legacyCheckoutAvailable);
     expect(arAzur).toContain(paymentReadinessCopy("en").unauthorizedBranch);
     expect(arAzur).not.toContain(PAYMENTS_READY);

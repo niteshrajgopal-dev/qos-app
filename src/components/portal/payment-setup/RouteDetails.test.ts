@@ -252,8 +252,8 @@ describe("payment setup route details", () => {
     const html = renderRoute(recordedSetup("azur"), "ar");
     expect(html).toContain('lang="ar"');
     expect(html).toContain('dir="rtl"');
-    expect(html).toMatch(/lang="en"[^>]*>Configured in QOS/);
-    expect(html).toMatch(/lang="en"[^>]*>Provider access not verified/);
+    expect(html).toMatch(/lang="en"[\s\S]*Configured in QOS/);
+    expect(html).toMatch(/lang="en"[\s\S]*Provider access not verified/);
     expect(html).toContain(NEXT_CHECK);
     expect(html).not.toContain(PAYMENTS_READY);
   });

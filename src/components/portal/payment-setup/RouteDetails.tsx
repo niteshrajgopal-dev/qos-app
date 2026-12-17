@@ -77,7 +77,7 @@ export function RouteDetails({ selection, data, urls, update, review, canReview 
       <div className={styles.stack}>
         {op.registration === "registered" && op.processingOwner === "payments_service" &&
           (!connection.inboxConfigured || !connection.applicationMatches || !op.providerAccountId)
-          ? <PortalNotice tone="warning">Payments readiness is unconfirmed. Review the connection details for this store.</PortalNotice>
+          ? <PortalNotice tone="warning">Provider access not verified. Payments readiness is unconfirmed. Review the connection details for this store.</PortalNotice>
           : <PaymentReadinessPanel selection={selection} requestStatus="authorized" locale={locale}
               payload={{ document: current, publicSummary: publicPreview }} />}
       </div>

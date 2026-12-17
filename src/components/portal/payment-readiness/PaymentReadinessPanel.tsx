@@ -60,12 +60,12 @@ function panelCopy(locale: StaffLocale) {
   return paymentReadinessCopy(locale);
 }
 
-function ReadinessBadge({ summary, locale }: { summary: PaymentReadinessSummary; locale: StaffLocale }) {
+function LocalConfigurationBadge({ summary, locale }: { summary: PaymentReadinessSummary; locale: StaffLocale }) {
   const copy = panelCopy(locale);
   if (summary.providerReady) {
     return (
       <EnglishFallback>
-        <StatusBadge state="verified" label={copy.paymentsReady} />
+        <StatusBadge state="info" label={copy.configuredInQos} />
       </EnglishFallback>
     );
   }
@@ -79,24 +79,35 @@ function ReadinessBadge({ summary, locale }: { summary: PaymentReadinessSummary;
   return <StatusBadge state="config_required" label={copy.configurationRequired} />;
 }
 
+function ProviderAccessBadge({ locale }: { locale: StaffLocale }) {
+  const copy = panelCopy(locale);
+  return (
+    <EnglishFallback>
+      <StatusBadge state="pending" label={copy.providerAccessNotVerified} />
+    </EnglishFallback>
+  );
+}
+
 function LocationRow({ location, locale }: { location: PaymentReadinessPublicLocation; locale: StaffLocale }) {
   const copy = panelCopy(locale);
-  const paymentsReady = location.paymentsReady;
+  const qosConfigured = location.paymentsReady;
   const legacyAvailable = location.processingOwner === "legacy_qos" && location.checkoutAvailable;
   const ownerLabel = location.processingOwner === "payments_service" ? copy.paymentsOwner : copy.legacyCheckout;
-  const availabilityLabel = paymentsReady
-    ? copy.paymentsReady
-    : legacyAvailable
+  const checkoutLabel = location.checkoutAvailable
+    ? legacyAvailable
       ? copy.legacyCheckoutAvailable
-      : location.processingOwner === "payments_service"
-        ? copy.paymentsNotReady
-        : copy.checkoutUnavailable;
+      : copy.checkoutAvailable
+    : location.processingOwner === "payments_service"
+      ? copy.paymentsNotReady
+      : copy.checkoutUnavailable;
   return (
     <li
       data-location={location.locationPublicId}
       data-processing-owner={location.processingOwner}
       data-branch-authorized={location.authorized ? "true" : "false"}
-      data-payments-ready={paymentsReady ? "true" : "false"}
+      data-qos-configured={qosConfigured ? "true" : "false"}
+      data-checkout-available={location.checkoutAvailable ? "true" : "false"}
+      data-provider-access-verified="false"
       data-legacy-checkout-available={legacyAvailable ? "true" : "false"}
       style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", alignItems: "center", minWidth: 0 }}
     >
@@ -109,12 +120,24 @@ function LocationRow({ location, locale }: { location: PaymentReadinessPublicLoc
           label={ownerLabel}
         />
       </EnglishFallback>
-      <EnglishFallback>
-        <StatusBadge
-          state={paymentsReady ? "verified" : legacyAvailable ? "available" : "inactive"}
-          label={availabilityLabel}
-        />
-      </EnglishFallback>
+      {qosConfigured ? (
+        <span data-signal="qos-configuration">
+          <EnglishFallback>
+            <StatusBadge state="info" label={copy.configuredInQos} />
+          </EnglishFallback>
+        </span>
+      ) : null}
+      <span data-signal="checkout-availability">
+        <EnglishFallback>
+          <StatusBadge
+            state={location.checkoutAvailable ? "available" : "inactive"}
+            label={checkoutLabel}
+          />
+        </EnglishFallback>
+      </span>
+      <span data-signal="provider-access">
+        <ProviderAccessBadge locale={locale} />
+      </span>
       {location.authorized ? null : (
         <EnglishFallback>
           <StatusBadge state="inactive" label={copy.unauthorizedBranch} />
@@ -130,23 +153,44 @@ function SummaryBody({ summary, locale }: { summary: PaymentReadinessSummary; lo
     summary.branchScope.mode === "any_bound_branch"
       ? copy.allBranches
       : summary.branchScope.locationPublicIds.join(", ");
+  const checkoutAvailable = summary.locations.some((location) => location.checkoutAvailable);
+  const paymentsCheckoutAvailable = summary.locations.some(
+    (location) => location.processingOwner === "payments_service" && location.checkoutAvailable,
+  );
   return (
     <>
       <div
         data-section="readiness"
-        data-provider-ready={summary.providerReady ? "true" : "false"}
+        data-qos-configured={summary.providerReady ? "true" : "false"}
+        data-provider-access-verified="false"
+        data-checkout-available={checkoutAvailable ? "true" : "false"}
         data-legacy-checkout-available={summary.legacyCheckoutAvailable ? "true" : "false"}
         style={{ display: "flex", flexWrap: "wrap", gap: "var(--space-2)", alignItems: "center" }}
       >
         <span style={labelStyle}>{copy.status}</span>
-        <ReadinessBadge summary={summary} locale={locale} />
+        <span data-signal="qos-configuration">
+          <LocalConfigurationBadge summary={summary} locale={locale} />
+        </span>
+        {paymentsCheckoutAvailable ? (
+          <span data-signal="checkout-availability">
+            <EnglishFallback>
+              <StatusBadge state="available" label={copy.checkoutAvailable} />
+            </EnglishFallback>
+          </span>
+        ) : null}
         {summary.legacyCheckoutAvailable ? (
           <EnglishFallback>
             <StatusBadge state="available" label={copy.legacyCheckoutAvailable} />
           </EnglishFallback>
         ) : null}
+        <span data-signal="provider-access">
+          <ProviderAccessBadge locale={locale} />
+        </span>
         {summary.tenantSettingsState === "published" ? <StatusBadge state="published" label={copy.published} /> : null}
       </div>
+      <p data-signal="next-check" dir="ltr" lang="en" style={{ ...labelStyle, margin: "var(--space-3) 0 0" }}>
+        {copy.nextCheckHint}
+      </p>
       <dl data-section="public-summary" style={{ ...dlStyle, marginTop: "var(--space-4)" }}>
         <Definition label={copy.selectedStore}>
           <span dir="ltr">{summary.storefrontPublicId}</span>

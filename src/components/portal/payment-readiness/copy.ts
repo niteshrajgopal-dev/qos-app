@@ -10,7 +10,9 @@ export const PAYMENT_READINESS_TRANSLATION_GAPS = [
   "Available methods",
   "Store data does not match the selected store.",
   "Payments",
-  "Payments ready",
+  "Configured in QOS",
+  "Provider access not verified",
+  "Confirm live authorization, webhook delivery and provider availability in Payments Studio. A local preview cannot establish those.",
   "Payments not ready",
   "Legacy checkout",
   "Legacy checkout available",
@@ -89,7 +91,9 @@ export type PaymentReadinessCopy = {
   published: string;
   draft: string;
   paymentsOwner: string;
-  paymentsReady: string;
+  configuredInQos: string;
+  providerAccessNotVerified: string;
+  nextCheckHint: string;
   paymentsNotReady: string;
   legacyCheckout: string;
   legacyCheckoutAvailable: string;
@@ -122,7 +126,10 @@ export function paymentReadinessCopy(locale: StaffLocale): PaymentReadinessCopy 
     published: QOS_STATES.published.label,
     draft: QOS_STATES.draft.label,
     paymentsOwner: "Payments",
-    paymentsReady: "Payments ready",
+    configuredInQos: "Configured in QOS",
+    providerAccessNotVerified: "Provider access not verified",
+    nextCheckHint:
+      "Confirm live authorization, webhook delivery and provider availability in Payments Studio. A local preview cannot establish those.",
     paymentsNotReady: "Payments not ready",
     legacyCheckout: "Legacy checkout",
     legacyCheckoutAvailable: "Legacy checkout available",
