@@ -63,16 +63,22 @@ async function walkthrough(key, width, locale) {
   const otherKey = key === "quotes" ? "azur" : "quotes";
   const other = alignedFixture(otherKey, scope.tenantPublicId);
   const staff = { tenantId, tenantPublicId: scope.tenantPublicId, tenantName: name, role: "administrator" };
-  const branches = data.publicPreview.locations.map(({ locationPublicId }, i) => ({
-    publicId: locationPublicId, name: key === "azur" ? (i ? "Outside scope" : "Al Warqaa") : ["Al Ain Zoo", "HBZ", "HCT"][i],
-    currency: "AED", status: "active", timezone: "Asia/Dubai",
-  }));
+  const branch = (publicId, name) => ({ publicId, name, currency: "AED", status: "active", timezone: "Asia/Dubai" });
+  // Both fixture stores share the catalogue so a Quotes ↔ Azur switch keeps authorized branches.
+  const branches = [
+    branch("loc_quotes_al_ain_zoo", "Al Ain Zoo"),
+    branch("loc_quotes_hbz", "HBZ"),
+    branch("loc_quotes_hct", "HCT"),
+    branch("loc_al-warqaa_a8e66638", "Al Warqaa"),
+    branch("loc_example_unauthorized", "Outside scope"),
+  ];
   const alternate = "stf_second_fixture";
   const store = { internalName: name, status: "active", publicId: data.storefrontPublicId,
     primaryHostname: new URL(data.current.operator.returnUrl).hostname };
   const otherStore = { internalName: storeName(otherKey), status: "active", publicId: other.storefrontPublicId,
     primaryHostname: new URL(other.current.operator.returnUrl).hostname };
   const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: "block" });
+  page.on("dialog", dialog => dialog.accept());
   await page.addInitScript(value => localStorage.setItem("qos-staff-locale", value), locale);
   page.setDefaultTimeout(8500);
   page.on("pageerror", e => seenErrors.push(e.message));
@@ -203,16 +209,27 @@ async function walkthrough(key, width, locale) {
     await page.getByText("Provider access not verified", { exact: true }).first().waitFor();
     await fit("activation");
     assert.deepEqual(calls.map(([method]) => method), ["PUT", "POST", "POST", "POST"]);
-    await picker.selectOption(other.storefrontPublicId);
-    await page.getByText(other.storefrontPublicId).waitFor();
-    assert.equal(await page.getByText(data.storefrontPublicId).count(), 0);
-    assert.equal(await page.getByText("Pay at " + name).count(), 0);
-    assert.equal(await page.getByText(new URL(data.current.operator.returnUrl).hostname).count(), 0);
-    await page.getByText("Provider access not verified", { exact: true }).first().waitFor();
+    async function openRouteFor(target, previous, { locallyConfigured }) {
+      await picker.selectOption(target.publicId);
+      await page.getByText(target.primaryHostname).waitFor();
+      assert.equal(await picker.inputValue(), target.publicId);
+      assert.equal(await page.getByText("Pay at " + previous.internalName).count(), 0);
+      assert.equal(await page.getByText(previous.primaryHostname).count(), 0);
+      await btn("Route & readiness").waitFor();
+      await btn("Route & readiness").click();
+      await page.getByText(target.publicId).waitFor();
+      assert.equal(await page.getByText(previous.publicId).count(), 0);
+      if (locallyConfigured) {
+        await page.getByText("Configured in QOS", { exact: true }).first().waitFor();
+      } else {
+        assert.equal(await page.getByText("Configured in QOS", { exact: true }).count(), 0);
+      }
+      await page.getByText("Provider access not verified", { exact: true }).first().waitFor();
+      assert.equal(await page.getByText("Payments ready", { exact: true }).count(), 0);
+    }
+    await openRouteFor(otherStore, store, { locallyConfigured: true });
     await fit("switch-" + otherKey);
-    await picker.selectOption(store.publicId);
-    await page.getByText(data.storefrontPublicId).waitFor();
-    assert.equal(await page.getByText(other.storefrontPublicId).count(), 0);
+    await openRouteFor(store, otherStore, { locallyConfigured: false });
     await fit("switch-back");
     await btn("Checkout design").click();
     stale = true;
