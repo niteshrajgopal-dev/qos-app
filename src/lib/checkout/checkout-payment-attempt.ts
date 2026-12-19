@@ -15,7 +15,7 @@ import {
 import type { BasketContextInput } from "@/lib/basket/customer-basket";
 import {
   CustomerBasketError,
-  resolveCustomerAccountBasketContext,
+  resolveCustomerAccountScope,
 } from "@/lib/basket/customer-basket";
 import { CheckoutConflictError } from "@/lib/checkout/checkout-conflict";
 import { findBlockingPayment } from "@/lib/checkout/payment-obligations";
@@ -321,7 +321,7 @@ export async function createAuthenticatedPaymentAttempt(
     cancelUrl,
   });
 
-  const accountContext = await resolveCustomerAccountBasketContext(
+  const accountContext = await resolveCustomerAccountScope(
     db,
     request,
     contextInput,
@@ -348,7 +348,7 @@ export async function createAuthenticatedPaymentAttempt(
       );
     }
 
-    if (replay.basketId !== accountContext.basketId) {
+    if (!accountContext.basketId || replay.basketId !== accountContext.basketId) {
       throw new CheckoutPaymentError("Payment attempt not found.", 404, "quotePublicId");
     }
 

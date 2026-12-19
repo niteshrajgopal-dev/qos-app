@@ -428,6 +428,47 @@ type AccountBasketContext = {
   customerUserId: string;
 };
 
+export type CustomerAccountScope = {
+  tenantId: string;
+  customerUserId: string;
+  basketId: string | null;
+};
+
+/**
+ * Authenticate the customer and resolve storefront scope without creating or
+ * rebinding a basket. Payment attempt and outcome reads use this until the
+ * requested quote or attempt is proven to belong to the caller.
+ */
+export async function resolveCustomerAccountScope(
+  db: DbClient,
+  request: Request,
+  input: BasketContextInput,
+): Promise<CustomerAccountScope> {
+  return withCustomerBasketScope(db, request, input, async (tx, scope) => {
+    const [basket] = await tx
+      .select({
+        id: storefrontCustomerBaskets.id,
+        status: storefrontCustomerBaskets.status,
+      })
+      .from(storefrontCustomerBaskets)
+      .where(
+        and(
+          eq(storefrontCustomerBaskets.tenantId, scope.tenantId),
+          eq(storefrontCustomerBaskets.customerUserId, scope.customerUserId),
+          eq(storefrontCustomerBaskets.storefrontId, scope.binding.storefrontId),
+          eq(storefrontCustomerBaskets.locationId, scope.binding.locationId),
+        ),
+      )
+      .limit(1);
+
+    return {
+      tenantId: scope.tenantId,
+      customerUserId: scope.customerUserId,
+      basketId: basket?.status === "active" ? basket.id : null,
+    };
+  });
+}
+
 /** Authenticate and scope an account lookup without creating or rebinding a basket. */
 export async function withCustomerBasketScope<T>(
   db: DbClient,
