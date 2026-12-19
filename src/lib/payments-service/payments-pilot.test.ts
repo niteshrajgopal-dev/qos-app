@@ -14,6 +14,7 @@ import { GET as paymentObligationsGET } from "@/app/api/public/checkout/payment-
 import { GET as latestReturnGET } from "@/app/api/public/checkout/payment-returns/latest/route";
 import { GET as providerSessionOutcomeGET } from "@/app/api/public/checkout/provider-sessions/[providerReference]/outcome/route";
 import {
+  customerAuthSessions,
   customerAuthUsers,
   locations, storefrontDomains, storefrontLocations,
   storefrontPaymentMerchants, storefrontPaymentRoutes, storefrontPaymentSettings,
@@ -48,6 +49,7 @@ import { issueAuthenticatedCheckoutQuote } from "@/lib/checkout/checkout-quote";
 import { requestCheckoutPaymentRefund, type LegacyStripeRefunder } from "@/lib/checkout/payment-refunds";
 import * as stripeProvider from "@/lib/checkout/stripe-provider";
 import { getCustomerAuth } from "@/lib/customer/auth-server";
+import { getCustomerSessionFromRequest } from "@/lib/customer/session";
 import { createPaymentsServiceClient, type PaymentsStatus } from "@/lib/payments-service/client";
 import type { PaymentsMerchantKey } from "@/lib/payments-service/config";
 import { REFUND_REVERSAL_REASON } from "@/lib/payments-service/refund-sync";
@@ -3130,6 +3132,394 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
           expect(stripeMocks.sessions.map((entry) => entry.returnUrl)).toEqual([
             SHARED_REDIRECT_ENV.STRIPE_CHECKOUT_SUCCESS_URL,
           ]);
+        },
+      );
+    });
+
+    describe("customer payment isolation (QOS-251 / ZP-1144)", () => {
+      const isolationMatrix = [
+        ["quotes", "legacy_qos"],
+        ["quotes", "payments_service"],
+        ["azur", "legacy_qos"],
+        ["azur", "payments_service"],
+      ] as const;
+
+      function storeFor(key: "quotes" | "azur") {
+        return key === "quotes" ? quotes : azur;
+      }
+
+      function otherStoreFor(key: "quotes" | "azur") {
+        return key === "quotes" ? azur : quotes;
+      }
+
+      function setOwner(storeKey: "quotes" | "azur", owner: "legacy_qos" | "payments_service") {
+        const flag = storeKey === "quotes" ? "PAYMENTS_PILOT_QUOTES_ENABLED" : "PAYMENTS_PILOT_AZUR_ENABLED";
+        if (owner === "payments_service") {
+          process.env[flag] = "true";
+          return;
+        }
+        delete process.env[flag];
+      }
+
+      function asActor(target: Checkout, actor: Checkout): Checkout {
+        return { ...target, request: actor.request };
+      }
+
+      function signedOut(checkout: Checkout): Checkout {
+        return { ...checkout, request: new Request(checkout.request.url) };
+      }
+
+      async function obligationResponse(checkout: Checkout, version = 2, change?: (url: URL) => void) {
+        const request = routeRequest(checkout, "/api/public/checkout/payment-obligations", version);
+        const url = new URL(request.url);
+        url.searchParams.set("basketPublicId", checkout.quote.basketPublicId);
+        url.searchParams.set("basketVersion", String(checkout.quote.basketVersion));
+        change?.(url);
+        const response = await paymentObligationsGET(new Request(url, { headers: request.headers }));
+        return { status: response.status, body: (await response.json()) as Json, headers: response.headers };
+      }
+
+      async function attemptResponse(checkout: Checkout, paymentAttemptPublicId: string, version = 2) {
+        const response = await paymentAttemptGET(
+          routeRequest(checkout, `/api/public/checkout/payment-attempts/${paymentAttemptPublicId}`, version),
+          { params: Promise.resolve({ paymentAttemptPublicId }) },
+        );
+        return { status: response.status, body: (await response.json()) as Json, headers: response.headers };
+      }
+
+      async function latestResponse(checkout: Checkout, version = 2) {
+        const response = await latestReturnGET(
+          routeRequest(checkout, "/api/public/checkout/payment-returns/latest", version),
+        );
+        return { status: response.status, body: (await response.json()) as Json, headers: response.headers };
+      }
+
+      async function providerOutcomeResponse(checkout: Checkout, providerReference: string) {
+        const response = await providerSessionOutcomeGET(
+          routeRequest(checkout, `/api/public/checkout/provider-sessions/${providerReference}/outcome`, 1),
+          { params: Promise.resolve({ providerReference }) },
+        );
+        return { status: response.status, body: (await response.json()) as Json, headers: response.headers };
+      }
+
+      async function createWithQuote(actor: Checkout, quote: Checkout["quote"], version = 2) {
+        const response = await paymentAttemptsPOST(
+          routeRequest(actor, "/api/public/checkout/payment-attempts", version, {
+            method: "POST",
+            body: JSON.stringify({
+              operationId: `pay_iso_${randomUUID()}`,
+              quotePublicId: quote.quotePublicId,
+              expectedQuoteVersion: quote.version,
+              returnPath: "/checkout/success",
+              cancelPath: "/checkout/cancelled",
+            }),
+          }),
+        );
+        return { status: response.status, body: (await response.json()) as Json, headers: response.headers };
+      }
+
+      async function ledger() {
+        const attempts = await db
+          .select({
+            publicId: storefrontCheckoutPaymentAttempts.publicId,
+            status: storefrontCheckoutPaymentAttempts.status,
+            processingOwner: storefrontCheckoutPaymentAttempts.processingOwner,
+            providerReference: storefrontCheckoutPaymentAttempts.providerReference,
+            paymentsPaymentId: storefrontCheckoutPaymentAttempts.paymentsPaymentId,
+            needsReconciliation: storefrontCheckoutPaymentAttempts.needsReconciliation,
+          })
+          .from(storefrontCheckoutPaymentAttempts)
+          .orderBy(storefrontCheckoutPaymentAttempts.publicId);
+        const refunds = await db
+          .select({
+            publicId: storefrontCheckoutPaymentRefunds.publicId,
+            status: storefrontCheckoutPaymentRefunds.status,
+            amountMinor: storefrontCheckoutPaymentRefunds.amountMinor,
+          })
+          .from(storefrontCheckoutPaymentRefunds)
+          .orderBy(storefrontCheckoutPaymentRefunds.publicId);
+        const events = await db
+          .select({
+            providerEventId: storefrontCheckoutProviderEvents.providerEventId,
+            processingStatus: storefrontCheckoutProviderEvents.processingStatus,
+          })
+          .from(storefrontCheckoutProviderEvents)
+          .orderBy(storefrontCheckoutProviderEvents.providerEventId);
+        return { attempts, refunds, events };
+      }
+
+      function secretsFrom(
+        checkout: Checkout,
+        created: { body: Json },
+        row: Awaited<ReturnType<typeof loadAttempt>>,
+        email?: string,
+      ) {
+        const payload = (created.body.checkout ?? created.body.paymentAttempt) as Json;
+        return [
+          String(payload.paymentAttemptPublicId),
+          String(payload.quotePublicId),
+          checkout.quote.quotePublicId,
+          checkout.quote.basketPublicId,
+          row.publicId,
+          row.providerReference,
+          row.paymentsPaymentId,
+          payload.nextAction?.url,
+          email,
+        ].filter((value): value is string => Boolean(value));
+      }
+
+      function expectDenied(
+        result: { status: number; body: Json; headers: Headers },
+        secrets: string[],
+      ) {
+        expect([401, 404]).toContain(result.status);
+        expect(result.headers.get("cache-control")).toBe("private, no-store");
+        expect(result.headers.get("vary")).toBe("Cookie");
+        for (const key of [
+          "obligation",
+          "outcome",
+          "checkout",
+          "paymentAttempt",
+          "totalMinor",
+          "amountMinor",
+          "processingOwner",
+          "providerReference",
+          "receipt",
+          "paymentAttemptPublicId",
+          "quotePublicId",
+        ]) {
+          expect(result.body).not.toHaveProperty(key);
+        }
+        const rendered = `${JSON.stringify(result.body)}\n${[...result.headers.entries()]
+          .map(([name, value]) => `${name}: ${value}`)
+          .join("\n")}`;
+        for (const secret of secrets) {
+          expect(rendered).not.toContain(secret);
+        }
+        expect(rendered).not.toMatch(/signed-in customer/i);
+      }
+
+      async function settleOwnedPayment(
+        store: SeededStore,
+        owner: "legacy_qos" | "payments_service",
+        paymentAttemptPublicId: string,
+      ) {
+        if (owner === "payments_service") {
+          const row = await loadAttempt(paymentAttemptPublicId);
+          expect(row.paymentsPaymentId).toBeTruthy();
+          await paymentsStatusEvent(store.key as "quotes" | "azur", row.paymentsPaymentId!, "succeeded");
+          return;
+        }
+        await reconcileLabelledFixturePaymentOutcome(db, {
+          tenantId: store.tenantId,
+          paymentAttemptPublicId,
+          outcome: "succeeded",
+          fixtureEventId: `evt_iso_${randomUUID()}`,
+        });
+      }
+
+      it.each(isolationMatrix)(
+        "%s %s: two customers retrieve only their own attempts, receipts and obligations; denied access discloses nothing and does not charge or fulfil",
+        async (storeKey, owner) => {
+          const fake = newFake();
+          const store = storeFor(storeKey);
+          const other = otherStoreFor(storeKey);
+          setOwner(storeKey, owner);
+
+          const alice = await startCheckout(store);
+          const bob = await startCheckout(store);
+          const carol = await startCheckout(other);
+          const alicePay = await createViaRoute(alice, 2);
+          const bobPay = await createViaRoute(bob, 2);
+          expect(alicePay.status).toBe(200);
+          expect(bobPay.status).toBe(200);
+          expect(alicePay.body.checkout.processingOwner).toBe(owner);
+          expect(bobPay.body.checkout.processingOwner).toBe(owner);
+
+          const aliceId = String(alicePay.body.checkout.paymentAttemptPublicId);
+          const bobId = String(bobPay.body.checkout.paymentAttemptPublicId);
+          expect(aliceId).not.toBe(bobId);
+          const aliceRow = await loadAttempt(aliceId);
+          const bobRow = await loadAttempt(bobId);
+          const aliceSecrets = secretsFrom(alice, alicePay, aliceRow, `pilot-${storeKey}-`);
+          // Unique per-customer identifiers only: public IDs, provider refs, hosted URLs.
+          const aliceIds = [
+            aliceId,
+            alice.quote.quotePublicId,
+            alice.quote.basketPublicId,
+            aliceRow.providerReference,
+            aliceRow.paymentsPaymentId,
+            alicePay.body.checkout.nextAction?.url,
+          ].filter((value): value is string => Boolean(value));
+
+          await settleOwnedPayment(store, owner, aliceId);
+
+          const aliceAttempt = await attemptResponse(alice, aliceId);
+          const aliceLatest = await latestResponse(alice);
+          const aliceObligation = await obligationResponse(alice);
+          expect(aliceAttempt).toMatchObject({
+            status: 200,
+            body: { checkout: { paymentAttemptPublicId: aliceId, status: "succeeded", processingOwner: owner } },
+          });
+          expect(aliceLatest).toMatchObject({
+            status: 200,
+            body: { checkout: { paymentAttemptPublicId: aliceId, status: "succeeded" } },
+          });
+          expect(aliceObligation).toMatchObject({
+            status: 200,
+            body: { obligation: { state: "paid", paymentAttemptPublicId: aliceId, basketPublicId: alice.quote.basketPublicId } },
+          });
+          expect(aliceAttempt.headers.get("cache-control")).toBe("private, no-store");
+          expect(aliceLatest.headers.get("cache-control")).toBe("private, no-store");
+          expect(aliceObligation.headers.get("vary")).toBe("Cookie");
+
+          const bobAttempt = await attemptResponse(bob, bobId);
+          const bobLatest = await latestResponse(bob);
+          const bobObligation = await obligationResponse(bob);
+          expect(bobAttempt.body.checkout.paymentAttemptPublicId).toBe(bobId);
+          expect(bobLatest.body.checkout.paymentAttemptPublicId).toBe(bobId);
+          expect(bobObligation.body.obligation.paymentAttemptPublicId).toBe(bobId);
+          expect(JSON.stringify(bobLatest.body)).not.toContain(aliceId);
+          expect(JSON.stringify(bobObligation.body)).not.toContain(aliceId);
+
+          if (owner === "legacy_qos" && aliceRow.providerReference) {
+            const ownReceipt = await providerOutcomeResponse(alice, aliceRow.providerReference);
+            expect(ownReceipt).toMatchObject({
+              status: 200,
+              body: { outcome: { paymentAttemptPublicId: aliceId } },
+            });
+          }
+
+          const outboundBefore = fake.requests.length;
+          const stripeBefore = stripeMocks.sessions.length;
+          const beforeLedger = await ledger();
+
+          const stolenAttempt = await attemptResponse(asActor(alice, bob), aliceId);
+          const stolenLatest = await latestResponse(asActor(alice, bob));
+          const stolenObligation = await obligationResponse(asActor(alice, bob));
+          const stolenCreate = await createWithQuote(asActor(alice, bob), alice.quote);
+          const anonymousAttempt = await attemptResponse(signedOut(alice), aliceId);
+          const anonymousLatest = await latestResponse(signedOut(alice));
+          const anonymousObligation = await obligationResponse(signedOut(alice));
+          const anonymousCreate = await createWithQuote(signedOut(alice), alice.quote);
+          const foreignAttempt = await attemptResponse(asActor(alice, carol), aliceId);
+          const foreignObligation = await obligationResponse(asActor(alice, carol));
+          const foreignCreate = await createWithQuote(asActor(alice, carol), alice.quote);
+          const v1StolenAttempt = await attemptResponse(asActor(alice, bob), aliceId, 1);
+
+          expectDenied(stolenAttempt, aliceIds);
+          expectDenied(stolenObligation, aliceIds);
+          expectDenied(stolenCreate, aliceIds);
+          expectDenied(anonymousAttempt, aliceIds);
+          expectDenied(anonymousLatest, aliceIds);
+          expectDenied(anonymousObligation, aliceIds);
+          expectDenied(anonymousCreate, aliceIds);
+          expectDenied(foreignAttempt, aliceIds);
+          expectDenied(foreignObligation, aliceIds);
+          expectDenied(foreignCreate, aliceIds);
+          expectDenied(v1StolenAttempt, aliceIds);
+          expect(anonymousAttempt.status).toBe(401);
+          expect(anonymousLatest.status).toBe(401);
+          expect(anonymousObligation.status).toBe(401);
+          expect(anonymousCreate.status).toBe(401);
+
+          // Bob's latest on Alice's storefront still returns only Bob's receipt.
+          expect(stolenLatest).toMatchObject({
+            status: 200,
+            body: { checkout: { paymentAttemptPublicId: bobId } },
+          });
+          expect(JSON.stringify(stolenLatest.body)).not.toContain(aliceId);
+
+          if (aliceRow.providerReference) {
+            expectDenied(await providerOutcomeResponse(asActor(alice, bob), aliceRow.providerReference), aliceIds);
+            expectDenied(await providerOutcomeResponse(asActor(alice, carol), aliceRow.providerReference), aliceIds);
+            expectDenied(await providerOutcomeResponse(signedOut(alice), aliceRow.providerReference), aliceIds);
+          }
+
+          expect(fake.requests).toHaveLength(outboundBefore);
+          expect(stripeMocks.sessions).toHaveLength(stripeBefore);
+          expect(await ledger()).toEqual(beforeLedger);
+          expect(aliceSecrets.length).toBeGreaterThan(0);
+        },
+      );
+
+      it.each(isolationMatrix)(
+        "%s %s: expired, signed-out and switched sessions cannot read or act on the prior customer's payment",
+        async (storeKey, owner) => {
+          const fake = newFake();
+          const store = storeFor(storeKey);
+          setOwner(storeKey, owner);
+
+          const alice = await startCheckout(store);
+          const alicePay = await createViaRoute(alice, 2);
+          expect(alicePay.status).toBe(200);
+          const aliceId = String(alicePay.body.checkout.paymentAttemptPublicId);
+          await settleOwnedPayment(store, owner, aliceId);
+          const aliceRow = await loadAttempt(aliceId);
+          const aliceIds = [
+            aliceId,
+            alice.quote.quotePublicId,
+            alice.quote.basketPublicId,
+            aliceRow.providerReference,
+            aliceRow.paymentsPaymentId,
+            alicePay.body.checkout.nextAction?.url,
+          ].filter((value): value is string => Boolean(value));
+
+          const session = await getCustomerSessionFromRequest(alice.request);
+          expect(session?.user.id).toBeTruthy();
+          await db
+            .update(customerAuthSessions)
+            .set({ expiresAt: new Date(Date.now() - 60_000) })
+            .where(eq(customerAuthSessions.userId, session!.user.id));
+
+          const afterExpire = { outbound: fake.requests.length, ledger: await ledger() };
+          const expiredAttempt = await attemptResponse(alice, aliceId);
+          const expiredLatest = await latestResponse(alice);
+          const expiredObligation = await obligationResponse(alice);
+          const expiredCreate = await createWithQuote(alice, alice.quote);
+          expectDenied(expiredAttempt, aliceIds);
+          expectDenied(expiredLatest, aliceIds);
+          expectDenied(expiredObligation, aliceIds);
+          expectDenied(expiredCreate, aliceIds);
+          expect(expiredAttempt.status).toBe(401);
+          expect(expiredLatest.status).toBe(401);
+          expect(expiredObligation.status).toBe(401);
+          expect(fake.requests).toHaveLength(afterExpire.outbound);
+          expect(await ledger()).toEqual(afterExpire.ledger);
+
+          const live = await startCheckout(store);
+          const livePay = await createViaRoute(live, 2);
+          expect(livePay.status).toBe(200);
+          const liveId = String(livePay.body.checkout.paymentAttemptPublicId);
+          await getCustomerAuth().api.signOut({ headers: live.request.headers });
+
+          const afterSignOut = { outbound: fake.requests.length, ledger: await ledger() };
+          const signedOutAttempt = await attemptResponse(live, liveId);
+          const signedOutLatest = await latestResponse(live);
+          const signedOutObligation = await obligationResponse(live);
+          const signedOutCreate = await createWithQuote(live, live.quote);
+          const liveIds = [liveId, live.quote.quotePublicId, live.quote.basketPublicId];
+          expectDenied(signedOutAttempt, liveIds);
+          expectDenied(signedOutLatest, liveIds);
+          expectDenied(signedOutObligation, liveIds);
+          expectDenied(signedOutCreate, liveIds);
+          expect(signedOutAttempt.status).toBe(401);
+          expect(fake.requests).toHaveLength(afterSignOut.outbound);
+          expect(await ledger()).toEqual(afterSignOut.ledger);
+
+          const switched = await startCheckout(store);
+          const afterSwitch = { outbound: fake.requests.length, ledger: await ledger() };
+          const switchedAttempt = await attemptResponse(asActor(alice, switched), aliceId);
+          const switchedObligation = await obligationResponse(asActor(alice, switched));
+          const switchedCreate = await createWithQuote(asActor(alice, switched), alice.quote);
+          const switchedLatest = await latestResponse(asActor(alice, switched));
+          expectDenied(switchedAttempt, aliceIds);
+          expectDenied(switchedObligation, aliceIds);
+          expectDenied(switchedCreate, aliceIds);
+          expectDenied(switchedLatest, aliceIds);
+          expect(JSON.stringify(switchedLatest.body)).not.toContain(aliceId);
+          expect(fake.requests).toHaveLength(afterSwitch.outbound);
+          expect(await ledger()).toEqual(afterSwitch.ledger);
         },
       );
     });
