@@ -3376,11 +3376,17 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
           const bobAttempt = await attemptResponse(bob, bobId);
           const bobLatest = await latestResponse(bob);
           const bobObligation = await obligationResponse(bob);
+          const bobLatestOnAliceStorefront = await latestResponse(asActor(alice, bob));
           expect(bobAttempt.body.checkout.paymentAttemptPublicId).toBe(bobId);
           expect(bobLatest.body.checkout.paymentAttemptPublicId).toBe(bobId);
           expect(bobObligation.body.obligation.paymentAttemptPublicId).toBe(bobId);
+          expect(bobLatestOnAliceStorefront).toMatchObject({
+            status: 200,
+            body: { checkout: { paymentAttemptPublicId: bobId } },
+          });
           expect(JSON.stringify(bobLatest.body)).not.toContain(aliceId);
           expect(JSON.stringify(bobObligation.body)).not.toContain(aliceId);
+          expect(JSON.stringify(bobLatestOnAliceStorefront.body)).not.toContain(aliceId);
 
           if (owner === "legacy_qos" && aliceRow.providerReference) {
             const ownReceipt = await providerOutcomeResponse(alice, aliceRow.providerReference);
@@ -3395,7 +3401,6 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
           const beforeLedger = await ledger();
 
           const stolenAttempt = await attemptResponse(asActor(alice, bob), aliceId);
-          const stolenLatest = await latestResponse(asActor(alice, bob));
           const stolenObligation = await obligationResponse(asActor(alice, bob));
           const stolenCreate = await createWithQuote(asActor(alice, bob), alice.quote);
           const anonymousAttempt = await attemptResponse(signedOut(alice), aliceId);
@@ -3422,13 +3427,6 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
           expect(anonymousLatest.status).toBe(401);
           expect(anonymousObligation.status).toBe(401);
           expect(anonymousCreate.status).toBe(401);
-
-          // Bob's latest on Alice's storefront still returns only Bob's receipt.
-          expect(stolenLatest).toMatchObject({
-            status: 200,
-            body: { checkout: { paymentAttemptPublicId: bobId } },
-          });
-          expect(JSON.stringify(stolenLatest.body)).not.toContain(aliceId);
 
           if (aliceRow.providerReference) {
             expectDenied(await providerOutcomeResponse(asActor(alice, bob), aliceRow.providerReference), aliceIds);

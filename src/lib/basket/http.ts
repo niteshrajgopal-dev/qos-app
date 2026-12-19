@@ -8,7 +8,7 @@ import { AnonymousBasketAuthError } from "@/lib/basket/session-cookies";
 import { BasketMenuEligibilityError } from "@/lib/basket/menu-eligibility";
 import { CustomerBasketError } from "@/lib/basket/customer-basket";
 import { BasketMergeError } from "@/lib/basket/basket-merge";
-import { CustomerAuthError } from "@/lib/customer/session";
+import { CustomerAuthError, customerPrivateCacheControl } from "@/lib/customer/session";
 import { StorefrontDeploymentBindingError } from "@/lib/storefront/storefront-deployment-binding";
 import { mapTenantInactiveRouteError } from "@/lib/tenant/tenant-status";
 
@@ -97,5 +97,8 @@ export function mapBasketRouteError(error: unknown) {
 
 export function basketErrorResponse(error: unknown) {
   const mapped = mapBasketRouteError(error);
-  return NextResponse.json(mapped.body, { status: mapped.statusCode });
+  return NextResponse.json(mapped.body, {
+    status: mapped.statusCode,
+    headers: customerPrivateCacheControl(),
+  });
 }

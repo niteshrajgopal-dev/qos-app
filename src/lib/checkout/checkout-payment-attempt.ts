@@ -375,16 +375,8 @@ export async function createAuthenticatedPaymentAttempt(
         .limit(1)
         .for("update");
 
-      if (!quoteRow) {
+      if (!quoteRow || quoteRow.customerUserId !== accountContext.customerUserId) {
         throw new CheckoutPaymentError("Checkout quote not found.", 404, "quotePublicId");
-      }
-
-      if (quoteRow.customerUserId !== accountContext.customerUserId) {
-        throw new CheckoutPaymentError(
-          "Checkout quote does not belong to the signed-in customer.",
-          403,
-          "quotePublicId",
-        );
       }
 
       if (!quoteRow.isTest) {
