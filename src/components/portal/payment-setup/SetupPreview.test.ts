@@ -213,7 +213,10 @@ describe("setup preview current-route signals", () => {
     const status = previewStatus(html);
     const copy = paymentReadinessCopy("en");
     expectCurrentRouteSignals(status, copy, "payments");
-    expect(html).toContain('"checkoutAvailable":false');
+    // Proposed JSON lives in <pre> and is HTML-escaped by renderToStaticMarkup.
+    // Decode it so this still proves the preview rendered the proposed false
+    // availability without using that payload for the current-route signals.
+    expect(html.replaceAll("&quot;", '"')).toMatch(/"checkoutAvailable": false/);
     expect(status).not.toContain(copy.legacyCheckoutAvailable);
   });
 
