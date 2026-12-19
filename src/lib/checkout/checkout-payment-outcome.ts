@@ -26,7 +26,7 @@ import type {
   CheckoutPaymentOutcomeStatus,
 } from "@/lib/checkout/checkout-payment-outcome-contract";
 import { CheckoutPaymentError } from "@/lib/checkout/checkout-payment-attempt";
-import { resolveCustomerAccountBasketContext } from "@/lib/basket/customer-basket";
+import { resolveCustomerAccountScope } from "@/lib/basket/customer-basket";
 import type { BasketContextInput } from "@/lib/basket/customer-basket";
 import { reconcilePaymentAttemptFromProviderSession } from "@/lib/checkout/stripe-session-lookup";
 import { readCheckoutPaymentConfig } from "@/lib/checkout/payment-config";
@@ -821,7 +821,7 @@ export async function getAuthenticatedPaymentOutcome(
     );
   }
 
-  const accountContext = await resolveCustomerAccountBasketContext(
+  const accountContext = await resolveCustomerAccountScope(
     db,
     request,
     contextInput,
@@ -880,11 +880,16 @@ export async function getLatestAuthenticatedPaymentOutcome(
   contextInput: BasketContextInput,
   deps: PaymentsServiceDeps = {},
 ) {
-  const accountContext = await resolveCustomerAccountBasketContext(
+  const accountContext = await resolveCustomerAccountScope(
     db,
     request,
     contextInput,
   );
+
+  const basketId = accountContext.basketId;
+  if (!basketId) {
+    throw new CheckoutPaymentOutcomeError("Payment attempt not found.", 404);
+  }
 
   const attempt = await withTenantContext(db, accountContext.tenantId, async (tx) => {
     const [latest] = await tx
@@ -901,7 +906,7 @@ export async function getLatestAuthenticatedPaymentOutcome(
         and(
           eq(storefrontCheckoutPaymentAttempts.tenantId, accountContext.tenantId),
           eq(storefrontCheckoutPaymentAttempts.customerUserId, accountContext.customerUserId),
-          eq(storefrontCustomerBaskets.id, accountContext.basketId),
+          eq(storefrontCustomerBaskets.id, basketId),
           gt(
             storefrontCheckoutPaymentAttempts.createdAt,
             new Date(Date.now() - LATEST_RETURN_WINDOW_MS),
@@ -944,7 +949,7 @@ export async function getAuthenticatedPaymentOutcomeByProviderReference(
     );
   }
 
-  const accountContext = await resolveCustomerAccountBasketContext(
+  const accountContext = await resolveCustomerAccountScope(
     db,
     request,
     contextInput,
