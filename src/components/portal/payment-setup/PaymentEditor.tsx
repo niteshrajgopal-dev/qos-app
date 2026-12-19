@@ -170,6 +170,7 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
           result={result}
           storeName={store.internalName}
           branchName={selected?.name ?? ""}
+          locationPublicId={selected?.publicId}
           locale={locale}
         />
       </div>}

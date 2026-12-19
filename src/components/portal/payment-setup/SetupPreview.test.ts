@@ -263,7 +263,11 @@ describe("setup preview current-route signals", () => {
   it("keeps switch-back after simulated rollback on legacy checkout availability, not the proposed Payments route", () => {
     const quotes = withPayload(recordedSetup("quotes"), rollbackPayload("quotes"));
     const activation = previewResult(quotes, "activate", { proposedOwner: "payments_service" });
-    const html = renderPreview(quotes, activation);
+    // rolledBackToLegacy keeps loc_quotes_hbz, not the adopted Al Ain Zoo overlay.
+    const html = renderPreview(quotes, activation, {
+      locationPublicId: "loc_quotes_hbz",
+      branchName: "HBZ",
+    });
     const status = previewStatus(html);
     const copy = paymentReadinessCopy("en");
     expectCurrentRouteSignals(status, copy, "legacy");

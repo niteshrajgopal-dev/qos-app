@@ -8,10 +8,11 @@ import type { StaffLocale } from "@/lib/staff/locale";
 import { paymentReadinessCopy } from "../payment-readiness/copy";
 import { resolvePaymentReadinessView } from "../payment-readiness/resolve-view";
 import type {
+  PaymentReadinessPublicLocation,
   PaymentReadinessSelection,
-  PaymentReadinessSummary,
   PaymentReadinessView,
 } from "../payment-readiness/types";
+import { PAYMENT_CONNECTION_UNCONFIRMED_NOTICE, paymentConnectionUnconfirmed } from "./connection-guard";
 import { ownerLabel } from "./RouteDetails";
 import styles from "./setup.module.css";
 
@@ -29,6 +30,7 @@ export type SetupPreviewProps = {
   result: SetupPreviewResult;
   storeName: string;
   branchName: string;
+  locationPublicId?: string;
   locale?: StaffLocale;
 };
 
@@ -44,58 +46,51 @@ function currentSavedRoute(data: PaymentSetup) {
   return { document: data.current, publicSummary: data.publicPreview };
 }
 
-function LocalConfigurationBadge({ summary, locale }: { summary: PaymentReadinessSummary; locale: StaffLocale }) {
+function LocalConfigurationBadge({ location, locale }: { location: PaymentReadinessPublicLocation; locale: StaffLocale }) {
   const copy = paymentReadinessCopy(locale);
-  if (summary.providerReady) {
+  if (location.paymentsReady) {
     return (
       <EnglishFallback>
         <StatusBadge state="info" label={copy.configuredInQos} />
       </EnglishFallback>
     );
   }
-  if (summary.registration === "unregistered" || summary.newCheckoutsBlocked) {
-    return (
-      <EnglishFallback>
-        <StatusBadge state="inactive" label={copy.paymentsNotReady} />
-      </EnglishFallback>
-    );
+  if (!location.authorized) {
+    return null;
   }
   return <StatusBadge state="config_required" label={copy.configurationRequired} />;
 }
 
-function CurrentCheckoutAvailability({ summary, locale }: { summary: PaymentReadinessSummary; locale: StaffLocale }) {
+function CurrentCheckoutAvailability({ location, locale }: { location: PaymentReadinessPublicLocation; locale: StaffLocale }) {
   const copy = paymentReadinessCopy(locale);
-  const paymentsCheckoutAvailable = summary.locations.some(
-    (location) => location.processingOwner === "payments_service" && location.checkoutAvailable,
-  );
-  const paymentsCheckoutUnavailable = summary.locations.some(
-    (location) => location.processingOwner === "payments_service" && !location.checkoutAvailable,
-  );
-  const checkoutLabel = paymentsCheckoutAvailable
-    ? copy.checkoutAvailable
-    : paymentsCheckoutUnavailable
+  const legacyAvailable = location.processingOwner === "legacy_qos" && location.checkoutAvailable;
+  const checkoutLabel = location.checkoutAvailable
+    ? legacyAvailable
+      ? copy.legacyCheckoutAvailable
+      : copy.checkoutAvailable
+    : location.processingOwner === "payments_service"
       ? copy.paymentsNotReady
-      : summary.legacyCheckoutAvailable
-        ? copy.legacyCheckoutAvailable
-        : copy.checkoutUnavailable;
-  const checkoutState = paymentsCheckoutAvailable || (summary.legacyCheckoutAvailable && !paymentsCheckoutUnavailable)
-    ? "available"
-    : "inactive";
+      : copy.checkoutUnavailable;
   return (
     <span data-signal="checkout-availability" className={styles.method}>
       <EnglishFallback>
-        <StatusBadge state={checkoutState} label={checkoutLabel} />
+        <StatusBadge state={location.checkoutAvailable ? "available" : "inactive"} label={checkoutLabel} />
       </EnglishFallback>
-      {summary.legacyCheckoutAvailable && checkoutLabel !== copy.legacyCheckoutAvailable ? (
-        <EnglishFallback>
-          <StatusBadge state="available" label={copy.legacyCheckoutAvailable} />
-        </EnglishFallback>
-      ) : null}
     </span>
   );
 }
 
-function CurrentRouteSignals({ view, locale }: { view: PaymentReadinessView; locale: StaffLocale }) {
+function CurrentRouteSignals({
+  view,
+  locale,
+  locationPublicId,
+  unconfirmed,
+}: {
+  view: PaymentReadinessView;
+  locale: StaffLocale;
+  locationPublicId?: string;
+  unconfirmed: boolean;
+}) {
   const copy = paymentReadinessCopy(locale);
   if (view.kind !== "summary") {
     return (
@@ -109,20 +104,40 @@ function CurrentRouteSignals({ view, locale }: { view: PaymentReadinessView; loc
       </div>
     );
   }
-  const checkoutAvailable = view.locations.some((location) => location.checkoutAvailable);
+  const location = view.locations.find((entry) => entry.locationPublicId === locationPublicId);
+  if (!location) {
+    return (
+      <div className={styles.method} data-panel-state="unknown" data-provider-access-verified="false">
+        <span data-signal="provider-access">
+          <EnglishFallback>
+            <StatusBadge state="pending" label={copy.providerAccessNotVerified} />
+          </EnglishFallback>
+        </span>
+      </div>
+    );
+  }
+  const legacyAvailable = location.processingOwner === "legacy_qos" && location.checkoutAvailable;
   return (
     <div
       className={styles.method}
       data-panel-state="summary"
-      data-qos-configured={view.providerReady ? "true" : "false"}
-      data-checkout-available={checkoutAvailable ? "true" : "false"}
-      data-legacy-checkout-available={view.legacyCheckoutAvailable ? "true" : "false"}
+      data-location={location.locationPublicId}
+      data-branch-authorized={location.authorized ? "true" : "false"}
+      data-qos-configured={location.paymentsReady ? "true" : "false"}
+      data-checkout-available={location.checkoutAvailable ? "true" : "false"}
+      data-legacy-checkout-available={legacyAvailable ? "true" : "false"}
+      data-connection-unconfirmed={unconfirmed ? "true" : "false"}
       data-provider-access-verified="false"
     >
       <span data-signal="qos-configuration">
-        <LocalConfigurationBadge summary={view} locale={locale} />
+        <LocalConfigurationBadge location={location} locale={locale} />
       </span>
-      <CurrentCheckoutAvailability summary={view} locale={locale} />
+      <CurrentCheckoutAvailability location={location} locale={locale} />
+      {location.authorized ? null : (
+        <EnglishFallback>
+          <StatusBadge state="inactive" label={copy.unauthorizedBranch} />
+        </EnglishFallback>
+      )}
       <span data-signal="provider-access">
         <EnglishFallback>
           <StatusBadge state="pending" label={copy.providerAccessNotVerified} />
@@ -138,9 +153,11 @@ export function SetupPreview({
   result,
   storeName,
   branchName,
+  locationPublicId,
   locale = "en",
 }: SetupPreviewProps) {
   const copy = paymentReadinessCopy(locale);
+  const unconfirmed = paymentConnectionUnconfirmed(data);
   const view = resolvePaymentReadinessView({
     selection,
     requestStatus: "authorized",
@@ -154,7 +171,10 @@ export function SetupPreview({
           result.action === "rollback" ? "Rollback preview" : "Activation preview"}</h2>
         {result.issues.length ? <ul>{result.issues.map(issue => <li key={issue}>{issue}</li>)}</ul>
           : <span className={styles.method}>Local checks passed for {branchName}.</span>}
-        <CurrentRouteSignals view={view} locale={locale} />
+        <CurrentRouteSignals view={view} locale={locale} locationPublicId={locationPublicId} unconfirmed={unconfirmed} />
+        {unconfirmed ? (
+          <p className={styles.hint} dir="ltr" lang="en">{PAYMENT_CONNECTION_UNCONFIRMED_NOTICE}</p>
+        ) : null}
         <p>New orders for {storeName} · {ownerLabel(result.currentOwner)} → {ownerLabel(result.proposedOwner)}</p>
         {result.action !== "check" && <p>All branches authorized for this storefront are included.</p>}
         <p className={styles.hint} dir="ltr" lang="en">{copy.nextCheckHint}</p>

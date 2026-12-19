@@ -3,6 +3,7 @@ import { useStaffLocale } from "@/components/staff/StaffLocaleProvider";
 import type { PaymentSetup, PaymentPreview } from "@/lib/payments-settings/setup";
 import { PaymentReadinessPanel } from "../payment-readiness/PaymentReadinessPanel";
 import type { PaymentReadinessSelection } from "../payment-readiness/types";
+import { PAYMENT_CONNECTION_UNCONFIRMED_NOTICE, paymentConnectionUnconfirmed } from "./connection-guard";
 import styles from "./setup.module.css";
 
 export type Destinations = { returnUrl: string; cancelUrl: string };
@@ -76,8 +77,8 @@ export function RouteDetails({ selection, data, urls, update, review, canReview 
       </div>
       <div className={styles.stack}>
         {op.registration === "registered" && op.processingOwner === "payments_service" &&
-          (!connection.inboxConfigured || !connection.applicationMatches || !op.providerAccountId)
-          ? <PortalNotice tone="warning">Provider access not verified. Payments readiness is unconfirmed. Review the connection details for this store.</PortalNotice>
+          paymentConnectionUnconfirmed({ current, connection })
+          ? <PortalNotice tone="warning">{PAYMENT_CONNECTION_UNCONFIRMED_NOTICE}</PortalNotice>
           : <PaymentReadinessPanel selection={selection} requestStatus="authorized" locale={locale}
               payload={{ document: current, publicSummary: publicPreview }} />}
       </div>

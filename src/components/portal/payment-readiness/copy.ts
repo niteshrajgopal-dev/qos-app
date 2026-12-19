@@ -12,7 +12,8 @@ export const PAYMENT_READINESS_TRANSLATION_GAPS = [
   "Payments",
   "Configured in QOS",
   "Provider access not verified",
-  "Confirm live authorization, webhook delivery and provider availability in Payments Studio. A local preview cannot establish those.",
+  "Confirm provider authorization in the provider dashboard. Confirm delivery evidence in Payments Studio Event Monitor.",
+  "Provider access not verified. Payments readiness is unconfirmed. Review the connection details for this store.",
   "Payments not ready",
   "Legacy checkout",
   "Legacy checkout available",
@@ -129,7 +130,7 @@ export function paymentReadinessCopy(locale: StaffLocale): PaymentReadinessCopy 
     configuredInQos: "Configured in QOS",
     providerAccessNotVerified: "Provider access not verified",
     nextCheckHint:
-      "Confirm live authorization, webhook delivery and provider availability in Payments Studio. A local preview cannot establish those.",
+      "Confirm provider authorization in the provider dashboard. Confirm delivery evidence in Payments Studio Event Monitor.",
     paymentsNotReady: "Payments not ready",
     legacyCheckout: "Legacy checkout",
     legacyCheckoutAvailable: "Legacy checkout available",
