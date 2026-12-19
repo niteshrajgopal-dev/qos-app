@@ -23,7 +23,7 @@ const SECRET_PATTERNS = /sk_test_|sk_live_|whsec_|kv-|vault\.azure\.net|@Microso
 const CONFIGURED_IN_QOS = "Configured in QOS";
 const PROVIDER_ACCESS_NOT_VERIFIED = "Provider access not verified";
 const NEXT_CHECK =
-  "Confirm live authorization, webhook delivery and provider availability in Payments Studio. A local preview cannot establish those.";
+  "Confirm provider authorization in the provider dashboard. Confirm delivery evidence in Payments Studio Event Monitor.";
 const PAYMENTS_READY = "Payments ready";
 const QUOTES_ADOPTED_LOCATIONS = ["loc_quotes_al_ain_zoo", "loc_quotes_hbz", "loc_quotes_hct"] as const;
 

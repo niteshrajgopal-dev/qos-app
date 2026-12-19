@@ -184,6 +184,7 @@ async function walkthrough(key, width, locale) {
       else assert.equal(await preview.getByText("Configured in QOS", { exact: true }).count(), 0);
       for (const label of checkout) await preview.getByText(label, { exact: true }).waitFor();
       await preview.getByText("Provider access not verified", { exact: true }).waitFor();
+      await preview.getByText("Confirm provider authorization in the provider dashboard. Confirm delivery evidence in Payments Studio Event Monitor.", { exact: true }).waitFor();
       assert.equal(await preview.getByText("Payments ready", { exact: true }).count(), 0);
     }
     // This walkthrough's adoption simulation marks non-Payments locations

@@ -19,9 +19,13 @@ import { SetupPreview, type SetupPreviewResult } from "./SetupPreview";
 const CONFIGURED_IN_QOS = "Configured in QOS";
 const PROVIDER_ACCESS_NOT_VERIFIED = "Provider access not verified";
 const NEXT_CHECK =
-  "Confirm live authorization, webhook delivery and provider availability in Payments Studio. A local preview cannot establish those.";
+  "Confirm provider authorization in the provider dashboard. Confirm delivery evidence in Payments Studio Event Monitor.";
+const UNCONFIRMED =
+  "Provider access not verified. Payments readiness is unconfirmed. Review the connection details for this store.";
 const PAYMENTS_READY = "Payments ready";
 const QUOTES_LOCATIONS = ["loc_quotes_al_ain_zoo", "loc_quotes_hbz", "loc_quotes_hct"] as const;
+const AZUR_WARQAA = "loc_al-warqaa_a8e66638";
+const AZUR_UNAUTHORIZED = "loc_example_unauthorized";
 
 function setup(key: "azur" | "quotes" | "unregistered"): PaymentSetup {
   const { document: current, publicSummary } = structuredClone(fixturePayload(key));
@@ -105,8 +109,15 @@ function previewResult(
 function renderPreview(
   data: PaymentSetup,
   result: SetupPreviewResult,
-  options: { selection?: PaymentReadinessSelection; locale?: StaffLocale; storeName?: string; branchName?: string } = {},
+  options: {
+    selection?: PaymentReadinessSelection;
+    locale?: StaffLocale;
+    storeName?: string;
+    branchName?: string;
+    locationPublicId?: string;
+  } = {},
 ) {
+  const azur = data.storefrontPublicId.startsWith("stf_azur");
   return renderToStaticMarkup(
     createElement(SetupPreview, {
       selection: options.selection ?? {
@@ -115,11 +126,37 @@ function renderPreview(
       },
       data,
       result,
-      storeName: options.storeName ?? (data.storefrontPublicId.startsWith("stf_azur") ? "Azur Café" : "Quotes"),
-      branchName: options.branchName ?? (data.storefrontPublicId.startsWith("stf_azur") ? "Al Warqaa" : "Al Ain Zoo"),
+      storeName: options.storeName ?? (azur ? "Azur Café" : "Quotes"),
+      branchName: options.branchName ?? (azur ? "Al Warqaa" : "Al Ain Zoo"),
+      locationPublicId: options.locationPublicId ?? (azur ? AZUR_WARQAA : QUOTES_LOCATIONS[0]),
       locale: options.locale ?? "en",
     }),
   );
+}
+
+function mixedQuotesSetup() {
+  const data = recordedSetup("quotes");
+  data.publicPreview = {
+    ...data.publicPreview,
+    locations: QUOTES_LOCATIONS.map((locationPublicId) => ({
+      locationPublicId,
+      processingOwner: "payments_service" as const,
+      checkoutAvailable: locationPublicId !== "loc_quotes_hbz",
+    })),
+  };
+  return data;
+}
+
+function withConnectionGap(
+  data: PaymentSetup,
+  gap: "binding" | "provider" | "application" | "inbox",
+): PaymentSetup {
+  const next = structuredClone(data);
+  if (gap === "binding") next.connection.bindingVersion = null;
+  if (gap === "provider") next.current.operator.providerAccountId = null;
+  if (gap === "application") next.connection.applicationMatches = false;
+  if (gap === "inbox") next.connection.inboxConfigured = false;
+  return next;
 }
 
 function previewStatus(html: string) {
@@ -188,9 +225,12 @@ describe("setup preview current-route signals", () => {
       const copy = paymentReadinessCopy("en");
       expect(status).toContain(CONFIGURED_IN_QOS);
       expect(status).toContain(copy.checkoutAvailable);
-      expect(status).toContain(copy.legacyCheckoutAvailable);
+      // Al Warqaa is the selected authorized branch. Legacy availability on
+      // loc_example_unauthorized must not appear in this preview.
+      expect(status).not.toContain(copy.legacyCheckoutAvailable);
       expect(status).toContain(PROVIDER_ACCESS_NOT_VERIFIED);
       expect(status).toContain('data-signal="checkout-availability"');
+      expect(status).toContain(`data-location="${AZUR_WARQAA}"`);
       expectNoLiveCheckImplication(status);
     },
   );
@@ -304,7 +344,9 @@ describe("setup preview current-route signals", () => {
     const status = previewStatus(html);
     const copy = paymentReadinessCopy("en");
     expect(status).toContain(copy.paymentsNotReady);
-    expect(status).toContain(copy.legacyCheckoutAvailable);
+    // Incomplete Al Warqaa is payments_service with checkoutAvailable false.
+    // Do not inherit legacy availability from the unauthorized Azur location.
+    expect(status).not.toContain(copy.legacyCheckoutAvailable);
     expect(status).toContain(PROVIDER_ACCESS_NOT_VERIFIED);
     expect(status).not.toContain(CONFIGURED_IN_QOS);
     expect(status).not.toContain("PAYMENTS_AZUR_MERCHANT_REFERENCE");
@@ -318,6 +360,100 @@ describe("setup preview current-route signals", () => {
     expect(status).toMatch(/lang="en"[\s\S]*Available/);
     expect(status).toMatch(/lang="en"[\s\S]*Provider access not verified/);
     expect(status).toContain(NEXT_CHECK);
+    expect(status).toMatch(/lang="en"[\s\S]*provider dashboard/);
+    expect(status).toMatch(/lang="en"[\s\S]*Event Monitor/);
     expect(status).not.toContain(PAYMENTS_READY);
+  });
+
+  it("resolves mixed Quotes branch availability from the selected authorized location only", () => {
+    const data = mixedQuotesSetup();
+    const copy = paymentReadinessCopy("en");
+    const zoo = previewStatus(renderPreview(data, previewResult(data, "check"), {
+      locationPublicId: "loc_quotes_al_ain_zoo",
+      branchName: "Al Ain Zoo",
+    }));
+    const hbz = previewStatus(renderPreview(data, previewResult(data, "check"), {
+      locationPublicId: "loc_quotes_hbz",
+      branchName: "HBZ",
+    }));
+
+    expect(zoo).toContain(`data-location="loc_quotes_al_ain_zoo"`);
+    expectCurrentRouteSignals(zoo, copy, "payments");
+    expect(zoo).not.toContain("loc_quotes_hbz");
+
+    expect(hbz).toContain(`data-location="loc_quotes_hbz"`);
+    expect(hbz).toContain(copy.paymentsNotReady);
+    expect(hbz).toContain('data-checkout-available="false"');
+    expect(hbz).toContain('data-qos-configured="false"');
+    expect(hbz).not.toContain(`>${copy.checkoutAvailable}<`);
+    expect(hbz).not.toContain(copy.legacyCheckoutAvailable);
+    expect(hbz).toContain(PROVIDER_ACCESS_NOT_VERIFIED);
+    expectNoLiveCheckImplication(hbz);
+  });
+
+  it.each(["binding", "provider", "application", "inbox"] as const)(
+    "keeps missing %s as unconfirmed while preserving selected-branch checkout availability",
+    (gap) => {
+      const data = withConnectionGap(recordedSetup("quotes"), gap);
+      const html = renderPreview(data, previewResult(data, "check"), { locationPublicId: "loc_quotes_al_ain_zoo" });
+      const status = previewStatus(html);
+      const copy = paymentReadinessCopy("en");
+      expect(status).toContain(UNCONFIRMED);
+      expect(status).toContain('data-connection-unconfirmed="true"');
+      expect(status).toContain(copy.checkoutAvailable);
+      expect(status).toContain('data-checkout-available="true"');
+      expect(status).toContain(`data-location="loc_quotes_al_ain_zoo"`);
+      expect(status).toContain(PROVIDER_ACCESS_NOT_VERIFIED);
+      expect(status).not.toContain('data-provider-access-verified="true"');
+      expectNoLiveCheckImplication(status);
+    },
+  );
+
+  it("does not treat an unauthorized Azur location as current checkout availability", () => {
+    const data = recordedSetup("azur");
+    const html = renderPreview(data, previewResult(data, "check"), {
+      locationPublicId: AZUR_UNAUTHORIZED,
+      branchName: "Outside scope",
+    });
+    const status = previewStatus(html);
+    const copy = paymentReadinessCopy("en");
+    expect(status).toContain(copy.unauthorizedBranch);
+    expect(status).toContain(`data-location="${AZUR_UNAUTHORIZED}"`);
+    expect(status).toContain('data-branch-authorized="false"');
+    expect(status).not.toContain(CONFIGURED_IN_QOS);
+    expect(status).not.toContain(`>${copy.checkoutAvailable}<`);
+    expect(status).toContain(PROVIDER_ACCESS_NOT_VERIFIED);
+    expectNoLiveCheckImplication(status);
+  });
+
+  it("updates preview checkout availability when switching Quotes branches", () => {
+    const data = mixedQuotesSetup();
+    const copy = paymentReadinessCopy("en");
+    const zoo = previewStatus(renderPreview(data, previewResult(data, "check"), {
+      locationPublicId: "loc_quotes_al_ain_zoo",
+      branchName: "Al Ain Zoo",
+    }));
+    const hbz = previewStatus(renderPreview(data, previewResult(data, "check"), {
+      locationPublicId: "loc_quotes_hbz",
+      branchName: "HBZ",
+    }));
+    const zooAgain = previewStatus(renderPreview(data, previewResult(data, "check"), {
+      locationPublicId: "loc_quotes_al_ain_zoo",
+      branchName: "Al Ain Zoo",
+    }));
+
+    expect(zoo).toContain("Al Ain Zoo");
+    expect(zoo).toContain(`data-location="loc_quotes_al_ain_zoo"`);
+    expectCurrentRouteSignals(zoo, copy, "payments");
+
+    expect(hbz).toContain("HBZ");
+    expect(hbz).toContain(`data-location="loc_quotes_hbz"`);
+    expect(hbz).toContain(copy.paymentsNotReady);
+    expect(hbz).not.toContain("Al Ain Zoo");
+    expect(hbz).not.toContain(`data-location="loc_quotes_al_ain_zoo"`);
+
+    expect(zooAgain).toContain(`data-location="loc_quotes_al_ain_zoo"`);
+    expectCurrentRouteSignals(zooAgain, copy, "payments");
+    expect(zooAgain).not.toContain(copy.paymentsNotReady);
   });
 });

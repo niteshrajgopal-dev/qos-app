@@ -18,7 +18,9 @@ vi.mock("@/components/staff/StaffLocaleProvider", () => ({
 const CONFIGURED_IN_QOS = "Configured in QOS";
 const PROVIDER_ACCESS_NOT_VERIFIED = "Provider access not verified";
 const NEXT_CHECK =
-  "Confirm live authorization, webhook delivery and provider availability in Payments Studio. A local preview cannot establish those.";
+  "Confirm provider authorization in the provider dashboard. Confirm delivery evidence in Payments Studio Event Monitor.";
+const UNCONFIRMED =
+  "Provider access not verified. Payments readiness is unconfirmed. Review the connection details for this store.";
 const PAYMENTS_READY = "Payments ready";
 const QUOTES_LOCATIONS = ["loc_quotes_al_ain_zoo", "loc_quotes_hbz", "loc_quotes_hct"] as const;
 
@@ -76,6 +78,18 @@ function recordedSetup(key: "quotes" | "azur"): PaymentSetup {
   return data;
 }
 
+function withConnectionGap(
+  data: PaymentSetup,
+  gap: "binding" | "provider" | "application" | "inbox",
+): PaymentSetup {
+  const next = structuredClone(data);
+  if (gap === "binding") next.connection.bindingVersion = null;
+  if (gap === "provider") next.current.operator.providerAccountId = null;
+  if (gap === "application") next.connection.applicationMatches = false;
+  if (gap === "inbox") next.connection.inboxConfigured = false;
+  return next;
+}
+
 function urlsFor(data: PaymentSetup): Destinations {
   return {
     returnUrl: data.current.operator.returnUrl ?? "",
@@ -123,7 +137,7 @@ describe("payment setup route details", () => {
   it("keeps missing binding, application mismatch and inbox signing unconfirmed", () => {
     for (const key of ["quotes", "azur"] as const) {
       const html = renderRoute(setup(key));
-      expect(html).toContain("Payments readiness is unconfirmed. Review the connection details for this store.");
+      expect(html).toContain(UNCONFIRMED);
       expect(html).toContain("Microsoft Entra · access unverified");
       expect(html).toContain("This does not check the provider’s live status.");
       expect(html).toContain("Ask the operator to confirm the provider account in Payments Studio.");
@@ -257,6 +271,17 @@ describe("payment setup route details", () => {
     expect(html).toContain(NEXT_CHECK);
     expect(html).not.toContain(PAYMENTS_READY);
   });
+
+  it.each(["binding", "provider", "application", "inbox"] as const)(
+    "keeps a recorded setup with missing %s unconfirmed and hides the readiness panel",
+    (gap) => {
+      const html = renderRoute(withConnectionGap(recordedSetup("quotes"), gap));
+      expect(html).toContain(UNCONFIRMED);
+      expect(html).not.toContain('data-payment-readiness="true"');
+      expect(html).not.toContain(CONFIGURED_IN_QOS);
+      expectNoLiveCheckImplication(html);
+    },
+  );
 
   it("does not treat a recorded application id, binding version or saved key as live provider access", () => {
     const html = renderRoute(recordedSetup("quotes"));
