@@ -224,7 +224,9 @@ describe("setup preview current-route signals", () => {
     const status = previewStatus(html);
     const copy = paymentReadinessCopy("en");
     expectCurrentRouteSignals(status, copy, "legacy");
-    expect(status).not.toContain(copy.checkoutAvailable);
+    // `Available` is a substring of `Legacy checkout available`. Bound the
+    // payments badge so switch-back cannot pass on the legacy label alone.
+    expect(status).not.toContain(`>${copy.checkoutAvailable}<`);
   });
 
   it("does not leak Quotes preview signals into Azur, or the reverse, across a switch in both directions", () => {
