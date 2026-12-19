@@ -177,10 +177,19 @@ async function walkthrough(key, width, locale) {
     await page.keyboard.press("Enter");
     await page.getByText(/Design draft saved/).waitFor();
     assert.equal(await buttonText.inputValue(), "Pay at " + name);
+    async function expectPreview(title, { configured, checkout }) {
+      const preview = page.locator("[data-preview]").filter({ has: page.getByRole("heading", { name: title }) });
+      await preview.waitFor();
+      if (configured) await preview.getByText("Configured in QOS", { exact: true }).waitFor();
+      else assert.equal(await preview.getByText("Configured in QOS", { exact: true }).count(), 0);
+      for (const label of checkout) await preview.getByText(label, { exact: true }).waitFor();
+      await preview.getByText("Provider access not verified", { exact: true }).waitFor();
+      assert.equal(await preview.getByText("Payments ready", { exact: true }).count(), 0);
+    }
+    const paymentsCheckout = key === "azur" ? ["Available", "Legacy checkout available"] : ["Available"];
     await btn("Check sandbox setup").click();
     await page.getByText(/Local checks passed/).waitFor();
-    await page.getByText("Provider access not verified", { exact: true }).waitFor();
-    assert.equal(await page.getByText("Payments ready", { exact: true }).count(), 0);
+    await expectPreview("Sandbox configuration", { configured: true, checkout: paymentsCheckout });
     await btn("Route & readiness").click();
     await page.getByRole("heading", { name: "Payment readiness" }).waitFor();
     await page.getByText("Configured in QOS", { exact: true }).first().waitFor();
@@ -197,6 +206,7 @@ async function walkthrough(key, width, locale) {
     await page.getByRole("heading", { name: "Rollback preview" }).waitFor();
     assert.ok(await page.getByRole("heading", { name: "Rollback preview" })
       .evaluate(el => document.activeElement.contains(el)));
+    await expectPreview("Rollback preview", { configured: true, checkout: paymentsCheckout });
     await fit("route");
     assert.deepEqual(calls.map(([method]) => method), ["PUT", "POST", "POST"]);
     // Supply a separate recorded rollback fixture. There is no mutation endpoint in this screen.
@@ -206,7 +216,7 @@ async function walkthrough(key, width, locale) {
     await btn("Preview activation").click();
     await page.getByRole("heading", { name: "Activation preview" }).waitFor();
     assert.match(await page.locator('[role="status"]').filter({ hasText: "Activation preview" }).innerText(), /Legacy QOS → Payments/);
-    await page.getByText("Provider access not verified", { exact: true }).first().waitFor();
+    await expectPreview("Activation preview", { configured: false, checkout: ["Legacy checkout available"] });
     await fit("activation");
     assert.deepEqual(calls.map(([method]) => method), ["PUT", "POST", "POST", "POST"]);
     async function openRouteFor(target, previous, { locallyConfigured }) {
@@ -221,8 +231,10 @@ async function walkthrough(key, width, locale) {
       assert.equal(await page.getByText(previous.publicId).count(), 0);
       if (locallyConfigured) {
         await page.getByText("Configured in QOS", { exact: true }).first().waitFor();
+        await page.getByText("Available", { exact: true }).first().waitFor();
       } else {
         assert.equal(await page.getByText("Configured in QOS", { exact: true }).count(), 0);
+        await page.getByText("Legacy checkout available", { exact: true }).first().waitFor();
       }
       await page.getByText("Provider access not verified", { exact: true }).first().waitFor();
       assert.equal(await page.getByText("Payments ready", { exact: true }).count(), 0);
@@ -230,6 +242,8 @@ async function walkthrough(key, width, locale) {
     await openRouteFor(otherStore, store, { locallyConfigured: true });
     await fit("switch-" + otherKey);
     await openRouteFor(store, otherStore, { locallyConfigured: false });
+    await btn("Preview activation").click();
+    await expectPreview("Activation preview", { configured: false, checkout: ["Legacy checkout available"] });
     await fit("switch-back");
     await btn("Checkout design").click();
     stale = true;
