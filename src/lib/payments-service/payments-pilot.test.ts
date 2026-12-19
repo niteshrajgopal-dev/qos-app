@@ -3340,7 +3340,6 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
           const bobId = String(bobPay.body.checkout.paymentAttemptPublicId);
           expect(aliceId).not.toBe(bobId);
           const aliceRow = await loadAttempt(aliceId);
-          const bobRow = await loadAttempt(bobId);
           const aliceSecrets = secretsFrom(alice, alicePay, aliceRow, `pilot-${storeKey}-`);
           // Unique per-customer identifiers only: public IDs, provider refs, hosted URLs.
           const aliceIds = [
