@@ -21,11 +21,13 @@ import {
   staffIdentities,
   staffLocationScopes,
   staffMemberships,
+  catalogueMenus,
   storefrontCheckoutPaymentAttempts,
   storefrontCheckoutPaymentOperations,
   storefrontCheckoutPaymentRefunds,
   storefrontCheckoutProviderEvents,
   storefrontCheckoutQuotes,
+  storefrontCustomerBasketLines,
   storefrontCustomerBaskets,
   storefronts,
 } from "@/db/schema";
@@ -3245,7 +3247,125 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
           })
           .from(storefrontCheckoutProviderEvents)
           .orderBy(storefrontCheckoutProviderEvents.providerEventId);
-        return { attempts, refunds, events };
+        const operations = await db
+          .select({
+            operationId: storefrontCheckoutPaymentOperations.operationId,
+            customerUserId: storefrontCheckoutPaymentOperations.customerUserId,
+            paymentAttemptId: storefrontCheckoutPaymentOperations.paymentAttemptId,
+            requestHash: storefrontCheckoutPaymentOperations.requestHash,
+          })
+          .from(storefrontCheckoutPaymentOperations)
+          .orderBy(storefrontCheckoutPaymentOperations.operationId);
+        return { attempts, refunds, events, operations };
+      }
+
+      async function commerceState() {
+        const baskets = await db
+          .select({
+            publicId: storefrontCustomerBaskets.publicId,
+            customerUserId: storefrontCustomerBaskets.customerUserId,
+            menuId: storefrontCustomerBaskets.menuId,
+            version: storefrontCustomerBaskets.version,
+            status: storefrontCustomerBaskets.status,
+            updatedAt: storefrontCustomerBaskets.updatedAt,
+          })
+          .from(storefrontCustomerBaskets)
+          .orderBy(storefrontCustomerBaskets.publicId);
+        const lines = await db
+          .select({
+            publicId: storefrontCustomerBasketLines.publicId,
+            basketId: storefrontCustomerBasketLines.basketId,
+            productPublicId: storefrontCustomerBasketLines.productPublicId,
+            quantity: storefrontCustomerBasketLines.quantity,
+            unitAmountMinor: storefrontCustomerBasketLines.unitAmountMinor,
+            updatedAt: storefrontCustomerBasketLines.updatedAt,
+          })
+          .from(storefrontCustomerBasketLines)
+          .orderBy(storefrontCustomerBasketLines.publicId);
+        const quotes = await db
+          .select({
+            publicId: storefrontCheckoutQuotes.publicId,
+            customerUserId: storefrontCheckoutQuotes.customerUserId,
+            basketId: storefrontCheckoutQuotes.basketId,
+            version: storefrontCheckoutQuotes.version,
+            basketVersion: storefrontCheckoutQuotes.basketVersion,
+            expiresAt: storefrontCheckoutQuotes.expiresAt,
+          })
+          .from(storefrontCheckoutQuotes)
+          .orderBy(storefrontCheckoutQuotes.publicId);
+        return { baskets, lines, quotes, ...(await ledger()) };
+      }
+
+      function providerState(fake: ReturnType<typeof newFake>) {
+        return {
+          paymentsRequests: fake.requests.map((entry) => ({
+            method: entry.method,
+            path: entry.path,
+            body: entry.body,
+          })),
+          paymentsIntents: [...fake.intents.keys()].sort(),
+          stripeSessions: stripeMocks.sessions.map((entry) => ({ ...entry })),
+        };
+      }
+
+      async function denialSnapshot(fake: ReturnType<typeof newFake>) {
+        return { commerce: await commerceState(), providers: providerState(fake) };
+      }
+
+      async function signInPilotCustomer(store: SeededStore) {
+        customerCounter += 1;
+        const email = `pilot-${store.key}-${customerCounter}@example.com`;
+        const auth = getCustomerAuth();
+        await auth.api.signUpEmail({ body: { email, password: "Password123!", name: "Pilot customer" } });
+        await db.update(customerAuthUsers).set({ emailVerified: true }).where(eq(customerAuthUsers.email, email));
+        const signIn = await auth.api.signInEmail({
+          body: { email, password: "Password123!", rememberMe: true },
+          asResponse: true,
+        });
+        const request = new Request("http://localhost/api/public/checkout/payment-attempts", {
+          headers: { Cookie: extractSessionCookie(signIn.headers.get("set-cookie")) },
+        });
+        const session = await getCustomerSessionFromRequest(request);
+        expect(session?.user.id).toBeTruthy();
+        return { request, email, userId: session!.user.id };
+      }
+
+      async function pointBasketAtOtherMenu(basketPublicId: string, store: SeededStore) {
+        const [basket] = await db
+          .select()
+          .from(storefrontCustomerBaskets)
+          .where(eq(storefrontCustomerBaskets.publicId, basketPublicId))
+          .limit(1);
+        expect(basket).toBeDefined();
+        const [published] = await db
+          .select()
+          .from(catalogueMenus)
+          .where(eq(catalogueMenus.publicId, store.menuPublicId))
+          .limit(1);
+        expect(published).toBeDefined();
+        const [otherMenu] = await db
+          .insert(catalogueMenus)
+          .values({
+            tenantId: published!.tenantId,
+            brandId: published!.brandId,
+            publicId: `men_iso_alt_${randomUUID().slice(0, 8)}`,
+            internalName: `iso-alt-${randomUUID().slice(0, 8)}`,
+            status: "draft",
+            provenance: "operator_entered",
+          })
+          .returning();
+        expect(otherMenu.id).not.toBe(basket!.menuId);
+        await db
+          .update(storefrontCustomerBaskets)
+          .set({ menuId: otherMenu.id })
+          .where(eq(storefrontCustomerBaskets.id, basket!.id));
+        const [stale] = await db
+          .select()
+          .from(storefrontCustomerBaskets)
+          .where(eq(storefrontCustomerBaskets.id, basket!.id))
+          .limit(1);
+        expect(stale.menuId).toBe(otherMenu.id);
+        return { basketId: basket!.id, originalMenuId: basket!.menuId, staleMenuId: otherMenu.id };
       }
 
       function secretsFrom(
@@ -3341,15 +3461,6 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
           expect(aliceId).not.toBe(bobId);
           const aliceRow = await loadAttempt(aliceId);
           const aliceSecrets = secretsFrom(alice, alicePay, aliceRow, `pilot-${storeKey}-`);
-          // Unique per-customer identifiers only: public IDs, provider refs, hosted URLs.
-          const aliceIds = [
-            aliceId,
-            alice.quote.quotePublicId,
-            alice.quote.basketPublicId,
-            aliceRow.providerReference,
-            aliceRow.paymentsPaymentId,
-            alicePay.body.checkout.nextAction?.url,
-          ].filter((value): value is string => Boolean(value));
 
           await settleOwnedPayment(store, owner, aliceId);
 
@@ -3395,13 +3506,16 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
             });
           }
 
-          const outboundBefore = fake.requests.length;
-          const stripeBefore = stripeMocks.sessions.length;
-          const beforeLedger = await ledger();
+          const beforeDenial = await denialSnapshot(fake);
+          const missingQuote = {
+            ...alice.quote,
+            quotePublicId: `qt_missing_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+          };
 
           const stolenAttempt = await attemptResponse(asActor(alice, bob), aliceId);
           const stolenObligation = await obligationResponse(asActor(alice, bob));
           const stolenCreate = await createWithQuote(asActor(alice, bob), alice.quote);
+          const missingCreate = await createWithQuote(asActor(alice, bob), missingQuote);
           const anonymousAttempt = await attemptResponse(signedOut(alice), aliceId);
           const anonymousLatest = await latestResponse(signedOut(alice));
           const anonymousObligation = await obligationResponse(signedOut(alice));
@@ -3411,32 +3525,35 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
           const foreignCreate = await createWithQuote(asActor(alice, carol), alice.quote);
           const v1StolenAttempt = await attemptResponse(asActor(alice, bob), aliceId, 1);
 
-          expectDenied(stolenAttempt, aliceIds);
-          expectDenied(stolenObligation, aliceIds);
-          expectDenied(stolenCreate, aliceIds);
-          expectDenied(anonymousAttempt, aliceIds);
-          expectDenied(anonymousLatest, aliceIds);
-          expectDenied(anonymousObligation, aliceIds);
-          expectDenied(anonymousCreate, aliceIds);
-          expectDenied(foreignAttempt, aliceIds);
-          expectDenied(foreignObligation, aliceIds);
-          expectDenied(foreignCreate, aliceIds);
-          expectDenied(v1StolenAttempt, aliceIds);
+          expectDenied(stolenAttempt, aliceSecrets);
+          expectDenied(stolenObligation, aliceSecrets);
+          expectDenied(stolenCreate, aliceSecrets);
+          expectDenied(missingCreate, aliceSecrets);
+          expectDenied(anonymousAttempt, aliceSecrets);
+          expectDenied(anonymousLatest, aliceSecrets);
+          expectDenied(anonymousObligation, aliceSecrets);
+          expectDenied(anonymousCreate, aliceSecrets);
+          expectDenied(foreignAttempt, aliceSecrets);
+          expectDenied(foreignObligation, aliceSecrets);
+          expectDenied(foreignCreate, aliceSecrets);
+          expectDenied(v1StolenAttempt, aliceSecrets);
           expect(anonymousAttempt.status).toBe(401);
           expect(anonymousLatest.status).toBe(401);
           expect(anonymousObligation.status).toBe(401);
           expect(anonymousCreate.status).toBe(401);
+          expect(stolenCreate.status).toBe(404);
+          expect(stolenCreate.status).toBe(missingCreate.status);
+          expect(stolenCreate.body).toEqual(missingCreate.body);
+          expect(foreignCreate.status).toBe(missingCreate.status);
+          expect(foreignCreate.body).toEqual(missingCreate.body);
 
           if (aliceRow.providerReference) {
-            expectDenied(await providerOutcomeResponse(asActor(alice, bob), aliceRow.providerReference), aliceIds);
-            expectDenied(await providerOutcomeResponse(asActor(alice, carol), aliceRow.providerReference), aliceIds);
-            expectDenied(await providerOutcomeResponse(signedOut(alice), aliceRow.providerReference), aliceIds);
+            expectDenied(await providerOutcomeResponse(asActor(alice, bob), aliceRow.providerReference), aliceSecrets);
+            expectDenied(await providerOutcomeResponse(asActor(alice, carol), aliceRow.providerReference), aliceSecrets);
+            expectDenied(await providerOutcomeResponse(signedOut(alice), aliceRow.providerReference), aliceSecrets);
           }
 
-          expect(fake.requests).toHaveLength(outboundBefore);
-          expect(stripeMocks.sessions).toHaveLength(stripeBefore);
-          expect(await ledger()).toEqual(beforeLedger);
-          expect(aliceSecrets.length).toBeGreaterThan(0);
+          expect(await denialSnapshot(fake)).toEqual(beforeDenial);
         },
       );
 
@@ -3453,14 +3570,7 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
           const aliceId = String(alicePay.body.checkout.paymentAttemptPublicId);
           await settleOwnedPayment(store, owner, aliceId);
           const aliceRow = await loadAttempt(aliceId);
-          const aliceIds = [
-            aliceId,
-            alice.quote.quotePublicId,
-            alice.quote.basketPublicId,
-            aliceRow.providerReference,
-            aliceRow.paymentsPaymentId,
-            alicePay.body.checkout.nextAction?.url,
-          ].filter((value): value is string => Boolean(value));
+          const aliceSecrets = secretsFrom(alice, alicePay, aliceRow, `pilot-${storeKey}-`);
 
           const session = await getCustomerSessionFromRequest(alice.request);
           expect(session?.user.id).toBeTruthy();
@@ -3469,54 +3579,161 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
             .set({ expiresAt: new Date(Date.now() - 60_000) })
             .where(eq(customerAuthSessions.userId, session!.user.id));
 
-          const afterExpire = { outbound: fake.requests.length, ledger: await ledger() };
+          const afterExpire = await denialSnapshot(fake);
           const expiredAttempt = await attemptResponse(alice, aliceId);
           const expiredLatest = await latestResponse(alice);
           const expiredObligation = await obligationResponse(alice);
           const expiredCreate = await createWithQuote(alice, alice.quote);
-          expectDenied(expiredAttempt, aliceIds);
-          expectDenied(expiredLatest, aliceIds);
-          expectDenied(expiredObligation, aliceIds);
-          expectDenied(expiredCreate, aliceIds);
+          expectDenied(expiredAttempt, aliceSecrets);
+          expectDenied(expiredLatest, aliceSecrets);
+          expectDenied(expiredObligation, aliceSecrets);
+          expectDenied(expiredCreate, aliceSecrets);
           expect(expiredAttempt.status).toBe(401);
           expect(expiredLatest.status).toBe(401);
           expect(expiredObligation.status).toBe(401);
-          expect(fake.requests).toHaveLength(afterExpire.outbound);
-          expect(await ledger()).toEqual(afterExpire.ledger);
+          expect(await denialSnapshot(fake)).toEqual(afterExpire);
 
           const live = await startCheckout(store);
           const livePay = await createViaRoute(live, 2);
           expect(livePay.status).toBe(200);
           const liveId = String(livePay.body.checkout.paymentAttemptPublicId);
+          const liveRow = await loadAttempt(liveId);
+          const liveSecrets = secretsFrom(live, livePay, liveRow, `pilot-${storeKey}-`);
           await getCustomerAuth().api.signOut({ headers: live.request.headers });
 
-          const afterSignOut = { outbound: fake.requests.length, ledger: await ledger() };
+          const afterSignOut = await denialSnapshot(fake);
           const signedOutAttempt = await attemptResponse(live, liveId);
           const signedOutLatest = await latestResponse(live);
           const signedOutObligation = await obligationResponse(live);
           const signedOutCreate = await createWithQuote(live, live.quote);
-          const liveIds = [liveId, live.quote.quotePublicId, live.quote.basketPublicId];
-          expectDenied(signedOutAttempt, liveIds);
-          expectDenied(signedOutLatest, liveIds);
-          expectDenied(signedOutObligation, liveIds);
-          expectDenied(signedOutCreate, liveIds);
+          expectDenied(signedOutAttempt, liveSecrets);
+          expectDenied(signedOutLatest, liveSecrets);
+          expectDenied(signedOutObligation, liveSecrets);
+          expectDenied(signedOutCreate, liveSecrets);
           expect(signedOutAttempt.status).toBe(401);
-          expect(fake.requests).toHaveLength(afterSignOut.outbound);
-          expect(await ledger()).toEqual(afterSignOut.ledger);
+          expect(await denialSnapshot(fake)).toEqual(afterSignOut);
 
           const switched = await startCheckout(store);
-          const afterSwitch = { outbound: fake.requests.length, ledger: await ledger() };
+          const afterSwitch = await denialSnapshot(fake);
           const switchedAttempt = await attemptResponse(asActor(alice, switched), aliceId);
           const switchedObligation = await obligationResponse(asActor(alice, switched));
           const switchedCreate = await createWithQuote(asActor(alice, switched), alice.quote);
           const switchedLatest = await latestResponse(asActor(alice, switched));
-          expectDenied(switchedAttempt, aliceIds);
-          expectDenied(switchedObligation, aliceIds);
-          expectDenied(switchedCreate, aliceIds);
-          expectDenied(switchedLatest, aliceIds);
+          const switchedMissing = await createWithQuote(asActor(alice, switched), {
+            ...alice.quote,
+            quotePublicId: `qt_missing_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+          });
+          expectDenied(switchedAttempt, aliceSecrets);
+          expectDenied(switchedObligation, aliceSecrets);
+          expectDenied(switchedCreate, aliceSecrets);
+          expectDenied(switchedLatest, aliceSecrets);
           expect(JSON.stringify(switchedLatest.body)).not.toContain(aliceId);
-          expect(fake.requests).toHaveLength(afterSwitch.outbound);
-          expect(await ledger()).toEqual(afterSwitch.ledger);
+          expect(switchedCreate.status).toBe(404);
+          expect(switchedCreate.status).toBe(switchedMissing.status);
+          expect(switchedCreate.body).toEqual(switchedMissing.body);
+          expect(await denialSnapshot(fake)).toEqual(afterSwitch);
+        },
+      );
+
+      it.each(isolationMatrix)(
+        "%s %s: foreign customer without a basket cannot create one by submitting another customer's quote",
+        async (storeKey, owner) => {
+          const fake = newFake();
+          const store = storeFor(storeKey);
+          setOwner(storeKey, owner);
+
+          const alice = await startCheckout(store);
+          const alicePay = await createViaRoute(alice, 2);
+          expect(alicePay.status).toBe(200);
+          const aliceId = String(alicePay.body.checkout.paymentAttemptPublicId);
+          const aliceRow = await loadAttempt(aliceId);
+          const aliceSecrets = secretsFrom(alice, alicePay, aliceRow, `pilot-${storeKey}-`);
+
+          const stranger = await signInPilotCustomer(store);
+          const strangerActor = { ...alice, request: stranger.request };
+          expect(
+            await db
+              .select({ id: storefrontCustomerBaskets.id })
+              .from(storefrontCustomerBaskets)
+              .where(eq(storefrontCustomerBaskets.customerUserId, stranger.userId)),
+          ).toEqual([]);
+
+          const beforeDenial = await denialSnapshot(fake);
+          const missingQuote = {
+            ...alice.quote,
+            quotePublicId: `qt_missing_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+          };
+          const stolenCreate = await createWithQuote(strangerActor, alice.quote);
+          const missingCreate = await createWithQuote(strangerActor, missingQuote);
+          const stolenAttempt = await attemptResponse(strangerActor, aliceId);
+          const stolenLatest = await latestResponse(strangerActor);
+          const stolenObligation = await obligationResponse(strangerActor);
+
+          expectDenied(stolenCreate, aliceSecrets);
+          expectDenied(missingCreate, aliceSecrets);
+          expectDenied(stolenAttempt, aliceSecrets);
+          expectDenied(stolenLatest, aliceSecrets);
+          expectDenied(stolenObligation, aliceSecrets);
+          expect(stolenCreate.status).toBe(404);
+          expect(stolenCreate.status).toBe(missingCreate.status);
+          expect(stolenCreate.body).toEqual(missingCreate.body);
+          expect(await denialSnapshot(fake)).toEqual(beforeDenial);
+          expect(
+            await db
+              .select({ id: storefrontCustomerBaskets.id })
+              .from(storefrontCustomerBaskets)
+              .where(eq(storefrontCustomerBaskets.customerUserId, stranger.userId)),
+          ).toEqual([]);
+        },
+      );
+
+      it.each(isolationMatrix)(
+        "%s %s: foreign customer needing menu rebinding cannot mutate their basket by submitting another customer's quote",
+        async (storeKey, owner) => {
+          const fake = newFake();
+          const store = storeFor(storeKey);
+          setOwner(storeKey, owner);
+
+          const alice = await startCheckout(store);
+          const peer = await startCheckout(store);
+          const alicePay = await createViaRoute(alice, 2);
+          expect(alicePay.status).toBe(200);
+          const aliceId = String(alicePay.body.checkout.paymentAttemptPublicId);
+          const aliceRow = await loadAttempt(aliceId);
+          const aliceSecrets = secretsFrom(alice, alicePay, aliceRow, `pilot-${storeKey}-`);
+
+          const rebound = await pointBasketAtOtherMenu(peer.quote.basketPublicId, store);
+          const beforeDenial = await denialSnapshot(fake);
+          const missingQuote = {
+            ...alice.quote,
+            quotePublicId: `qt_missing_${randomUUID().replace(/-/g, "").slice(0, 12)}`,
+          };
+          const stolenCreate = await createWithQuote(asActor(alice, peer), alice.quote);
+          const missingCreate = await createWithQuote(asActor(alice, peer), missingQuote);
+          const stolenAttempt = await attemptResponse(asActor(alice, peer), aliceId);
+          const stolenLatest = await latestResponse(asActor(alice, peer));
+          const stolenObligation = await obligationResponse(asActor(alice, peer));
+
+          expectDenied(stolenCreate, aliceSecrets);
+          expectDenied(missingCreate, aliceSecrets);
+          expectDenied(stolenAttempt, aliceSecrets);
+          expectDenied(stolenLatest, aliceSecrets);
+          expectDenied(stolenObligation, aliceSecrets);
+          expect(stolenCreate.status).toBe(404);
+          expect(stolenCreate.status).toBe(missingCreate.status);
+          expect(stolenCreate.body).toEqual(missingCreate.body);
+          expect(await denialSnapshot(fake)).toEqual(beforeDenial);
+
+          const [peerBasket] = await db
+            .select({
+              menuId: storefrontCustomerBaskets.menuId,
+              version: storefrontCustomerBaskets.version,
+            })
+            .from(storefrontCustomerBaskets)
+            .where(eq(storefrontCustomerBaskets.id, rebound.basketId))
+            .limit(1);
+          expect(peerBasket.menuId).toBe(rebound.staleMenuId);
+          expect(peerBasket.menuId).not.toBe(rebound.originalMenuId);
         },
       );
     });
