@@ -186,7 +186,10 @@ async function walkthrough(key, width, locale) {
       await preview.getByText("Provider access not verified", { exact: true }).waitFor();
       assert.equal(await preview.getByText("Payments ready", { exact: true }).count(), 0);
     }
-    const paymentsCheckout = key === "azur" ? ["Available", "Legacy checkout available"] : ["Available"];
+    // This walkthrough's adoption simulation marks non-Payments locations
+    // unavailable, so current Azur checkout is Payments Available only. Legacy
+    // checkout availability is asserted after simulated rollback / switch-back.
+    const paymentsCheckout = ["Available"];
     await btn("Check sandbox setup").click();
     await page.getByText(/Local checks passed/).waitFor();
     await expectPreview("Sandbox configuration", { configured: true, checkout: paymentsCheckout });
