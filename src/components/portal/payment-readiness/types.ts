@@ -43,7 +43,7 @@ export type PaymentReadinessPublicLocation = {
   processingOwner: PaymentReadinessProcessingOwner;
   checkoutAvailable: boolean;
   authorized: boolean;
-  /** Payments Platform ready at this branch. Never true without store-wide methods. */
+  /** Local QOS Payments configuration at this branch. Never a live provider check. */
   paymentsReady: boolean;
 };
 
@@ -57,7 +57,7 @@ export type PaymentReadinessSummary = {
   isTest: true;
   methods: Array<{ method: PaymentMethod; isDefault: boolean }>;
   currencyCode: "AED";
-  /** Payments Platform readiness. Never derived from a published manifest or from legacy checkout. */
+  /** Local QOS Payments configuration. Never a live authorization, webhook or provider check. */
   providerReady: boolean;
   /** Separate from Payments readiness. */
   legacyCheckoutAvailable: boolean;

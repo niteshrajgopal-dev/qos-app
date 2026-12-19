@@ -1,12 +1,14 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import { CheckCircle2, RefreshCw } from "lucide-react";
+import { RefreshCw } from "lucide-react";
 
 import { usePortalShell } from "@/components/portal/portal-shell-context";
-import { PortalBadge, PortalField, PortalNotice, PortalPanel } from "@/components/portal/workspace/PortalWorkspace";
+import { PortalBadge, PortalField, PortalNotice } from "@/components/portal/workspace/PortalWorkspace";
 import { useUnsavedWork } from "@/components/staff/branch-change-guard";
+import { useStaffLocale } from "@/components/staff/StaffLocaleProvider";
 import type { PaymentPreview, PaymentSetup } from "@/lib/payments-settings/setup";
 import { CheckoutDesign } from "./CheckoutDesign";
-import { Changes, ownerLabel, RouteDetails } from "./RouteDetails";
+import { Changes, RouteDetails } from "./RouteDetails";
+import { SetupPreview } from "./SetupPreview";
 import { checkDesign, draftRequest, errorState, saveDesign, SetupError, type Selection, type Store } from "./setup-client";
 import styles from "./setup.module.css";
 
@@ -23,6 +25,7 @@ type EditorProps = {
 };
 
 export function PaymentEditor({ selection, data, store, onDirty, onDenied, reload, saved }: EditorProps) {
+  const { locale } = useStaffLocale();
   const { branch } = usePortalShell();
   const { current, draft, publicPreview } = data;
   const { operator, scope } = current;
@@ -160,20 +163,17 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
       {pathsChanged && <PortalNotice>URL changes are for checks only. Restore the approved URLs before saving a design.</PortalNotice>}
       {busy && <PortalNotice>{busy === "save" ? "Saving design…" : "Checking sandbox configuration…"}</PortalNotice>}
       {problem && <div ref={feedback} tabIndex={-1} role="alert"><PortalNotice tone="error">{problem.message}</PortalNotice></div>}
-      {result && <PortalPanel className={styles.card}>
-        <div ref={feedback} tabIndex={-1} role="status" className={styles.stack}>
-          <h2 className="qosp-panel-title">{result.action === "check" ? "Sandbox configuration" :
-            result.action === "rollback" ? "Rollback preview" : "Activation preview"}</h2>
-          {result.issues.length ? <ul>{result.issues.map(issue => <li key={issue}>{issue}</li>)}</ul>
-            : <span className={styles.method}><CheckCircle2 size={17} aria-hidden /> Local checks passed for {selected?.name}.</span>}
-          <p>New orders for {store.internalName} · {ownerLabel(result.currentOwner)} → {ownerLabel(result.proposedOwner)}</p>
-          {result.action !== "check" && <p>All branches authorized for this storefront are included.</p>}
-          <p className={styles.hint}>Preview only. No provider call, payment or route change. Existing attempts keep their original owner.</p>
-        </div>
-        <details><summary>Proposed public design · v{result.manifest.configVersion}</summary>
-          <pre dir="ltr">{JSON.stringify(result.manifest, null, 2)}</pre>
-        </details>
-      </PortalPanel>}
+      {result && <div ref={feedback} tabIndex={-1}>
+        <SetupPreview
+          selection={selection}
+          data={data}
+          result={result}
+          storeName={store.internalName}
+          branchName={selected?.name ?? ""}
+          locationPublicId={selected?.publicId}
+          locale={locale}
+        />
+      </div>}
       <Changes data={data} />
     </>
   );

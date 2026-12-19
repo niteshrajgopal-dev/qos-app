@@ -138,8 +138,9 @@ function approvedPublicLocations(
 }
 
 /**
- * Payments Platform readiness. Legacy checkout availability is a separate
- * signal and must never make this true. A published tenant manifest is never enough.
+ * Local QOS Payments configuration. Legacy checkout availability is a separate
+ * signal and must never make this true. A published tenant manifest, saved key,
+ * application ID or local preview is never live provider access.
  */
 export function isProviderReady(payload: PaymentReadinessAuthorizedPayload): boolean {
   const { document, publicSummary } = payload;
