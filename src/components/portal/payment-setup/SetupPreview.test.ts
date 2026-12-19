@@ -404,6 +404,10 @@ describe("setup preview current-route signals", () => {
       const copy = paymentReadinessCopy("en");
       expect(status).toContain(UNCONFIRMED);
       expect(status).toContain('data-connection-unconfirmed="true"');
+      // Unconfirmed connection is not local QOS configuration.
+      expect(status).not.toContain(CONFIGURED_IN_QOS);
+      expect(status).not.toContain('data-qos-configured="true"');
+      expect(status).toContain('data-qos-configured="false"');
       expect(status).toContain(copy.checkoutAvailable);
       expect(status).toContain('data-checkout-available="true"');
       expect(status).toContain(`data-location="loc_quotes_al_ain_zoo"`);
@@ -425,7 +429,11 @@ describe("setup preview current-route signals", () => {
     expect(status).toContain(`data-location="${AZUR_UNAUTHORIZED}"`);
     expect(status).toContain('data-branch-authorized="false"');
     expect(status).not.toContain(CONFIGURED_IN_QOS);
+    // Unauthorized selection must not inherit Payments or legacy checkout.
     expect(status).not.toContain(`>${copy.checkoutAvailable}<`);
+    expect(status).not.toContain(copy.legacyCheckoutAvailable);
+    expect(status).not.toContain('data-checkout-available="true"');
+    expect(status).not.toContain('data-legacy-checkout-available="true"');
     expect(status).toContain(PROVIDER_ACCESS_NOT_VERIFIED);
     expectNoLiveCheckImplication(status);
   });
