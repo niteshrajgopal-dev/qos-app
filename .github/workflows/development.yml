@@ -1,0 +1,158 @@
+name: Development release
+run-name: Development ${{ github.event_name == 'push' && 'push' || format('{0} {1}', inputs.mode, inputs.target) }}
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      mode:
+        type: choice
+        options: [verify, deploy, rollback]
+        default: verify
+        required: true
+      target:
+        type: choice
+        options: [all, api, video-worker, ai-worker]
+        default: all
+        required: true
+      revision:
+        description: Previous full revision name for a single-app rollback
+        type: string
+      schema_ready:
+        description: I confirmed required migrations are applied for a manual deploy
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+concurrency:
+  group: development-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      targets: ${{ steps.select.outputs.targets }}
+      mode: ${{ steps.select.outputs.mode }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: |
+          python3 .github/release_plan.py test
+          python3 -m py_compile .github/deploy_dev.py
+      - id: select
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.repository == 'niteshrajgopal-dev/qos-app'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.before }}
+          TARGET: ${{ inputs.target }}
+          MODE: ${{ inputs.mode }}
+          SCHEMA_READY: ${{ inputs.schema_ready }}
+        run: |
+          set -euo pipefail
+          if [[ "$MODE" == deploy && "$SCHEMA_READY" != true ]]; then
+            echo "::error::Check the database prerequisites first."
+            exit 1
+          fi
+          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+            # Include changes from failed or superseded main runs.
+            previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/development.yml/runs?branch=main&status=success&per_page=100" --jq '[.workflow_runs[] | select(.event == "push" or (.event == "workflow_dispatch" and .display_title == "Development deploy all"))][0].head_sha // empty')
+            export BASE="${previous:-$BASE}"
+            git merge-base --is-ancestor "$BASE" HEAD
+          fi
+          python3 .github/release_plan.py >> "$GITHUB_OUTPUT"
+
+  quality:
+    needs: plan
+    if: needs.plan.outputs.mode != '' && needs.plan.outputs.mode != 'rollback'
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    needs: [plan, quality]
+    if: needs.plan.outputs.mode == 'deploy' || needs.plan.outputs.mode == 'verify'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      id-token: write
+    outputs:
+      images: ${{ steps.push.outputs.images }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906
+        with:
+          client-id: 20ad0b20-2b53-46a4-a004-e0859d0d37c9
+          tenant-id: d7dc744c-6025-4b23-9b77-12bdf2779a80
+          subscription-id: 164f1f74-6340-4704-ab96-3224a3552606
+      - id: push
+        env:
+          TARGETS: ${{ needs.plan.outputs.targets }}
+        run: |
+          set -euo pipefail
+          az acr login --name qosdevacr
+          if [[ "${{ needs.plan.outputs.mode }}" == verify ]]; then exit 0; fi
+          images='{}'
+          for target in $TARGETS; do
+            case "$target" in
+              api) repo=qos-api; stage=runner ;;
+              video-worker) repo=qos-video-worker; stage=worker ;;
+              ai-worker) repo=qos-ai-worker; stage=ai-worker ;;
+              *) exit 1 ;;
+            esac
+            if jq -e --arg key "$repo" 'has($key)' <<< "$images" >/dev/null; then continue; fi
+            image="qosdevacr.azurecr.io/$repo"
+            meta="$RUNNER_TEMP/metadata.json"
+            docker buildx build --pull --platform linux/amd64 --target "$stage" --build-arg QOS_BUILD_SHA="$GITHUB_SHA" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --tag "$image:sha-$GITHUB_SHA-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" --metadata-file "$meta" --push .
+            digest=$(jq -er '."containerimage.digest"' "$meta")
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            docker buildx imagetools inspect "$image@$digest" > /dev/null
+            images=$(jq -c --arg k "$repo" --arg v "$image@$digest" '.[$k]=$v' <<< "$images")
+          done
+          echo "images=$images" >> "$GITHUB_OUTPUT"
+
+  release:
+    needs: [plan, quality, publish]
+    if: >-
+      always() && !cancelled() && github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request' && github.repository == 'niteshrajgopal-dev/qos-app' &&
+      needs.plan.result == 'success' &&
+      (needs.plan.outputs.mode == 'rollback' ||
+      (needs.quality.result == 'success' &&
+      needs.publish.result == 'success'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Refuse a superseded release
+        if: needs.plan.outputs.mode != 'rollback'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: test "$(gh api "repos/$GITHUB_REPOSITORY/commits/main" --jq .sha)" = "$GITHUB_SHA"
+      - uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906
+        with:
+          client-id: 20ad0b20-2b53-46a4-a004-e0859d0d37c9
+          tenant-id: d7dc744c-6025-4b23-9b77-12bdf2779a80
+          subscription-id: 164f1f74-6340-4704-ab96-3224a3552606
+      - name: Check revisions and apply Development plan
+        env:
+          MODE: ${{ needs.plan.outputs.mode }}
+          TARGETS: ${{ needs.plan.outputs.targets }}
+          REVISION: ${{ inputs.revision }}
+          IMAGES: ${{ needs.publish.outputs.images }}
+        run: python3 .github/deploy_dev.py
