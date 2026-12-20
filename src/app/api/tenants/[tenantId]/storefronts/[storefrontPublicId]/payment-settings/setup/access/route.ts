@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 
 import { db } from "@/db";
 import { paymentSettingsErrorResponse } from "@/lib/payments-settings/http";
-import { checkMerchantCard, checkSandboxManifest } from "@/lib/payments-service/client";
+import { checkMerchantCard, checkSandboxManifest, checkStripeSandboxRead } from "@/lib/payments-service/client";
 import { readPaymentsServiceApiConfig } from "@/lib/payments-service/config";
 import { getPaymentSetup } from "@/lib/payments-settings/setup";
 import { requireStaffIdentity } from "@/lib/staff/auth";
@@ -27,9 +27,13 @@ export async function POST(request: Request, context: Context) {
     // Only the authorized server-side binding supplies the reference.
     const merchantCard = config && access === "supported"
       ? await checkMerchantCard(config, operator.merchantReference) : "unavailable";
+    const probe = request.headers.get("X-QOS-Stripe-Read");
+    const stripeRead = probe === null ? undefined :
+      config && merchantCard === "enabled" && operator.routeVersion != null && probe === String(operator.routeVersion)
+        ? await checkStripeSandboxRead(config, operator) : "unavailable";
     return NextResponse.json({
       tenantPublicId: scope.tenantPublicId, storefrontPublicId: scope.storefrontPublicId,
-      routeVersion: operator.routeVersion ?? null, access, merchantCard,
+      routeVersion: operator.routeVersion ?? null, access, merchantCard, stripeRead,
     }, { headers: staffPrivateCacheControl() });
   } catch (error) {
     const response = paymentSettingsErrorResponse(error);

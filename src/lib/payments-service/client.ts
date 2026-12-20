@@ -611,3 +611,31 @@ export async function checkMerchantCard(
     return "unavailable";
   }
 }
+
+export type StripeRead = "verified" | "unverified" | "denied" | "unavailable";
+
+const stripeReadResponse = z.strictObject({ access: z.enum(["verified", "unverified"]) });
+
+export async function checkStripeSandboxRead(
+  config: PaymentsServiceApiConfig,
+  binding: { merchantReference: string | null; merchantId: string | null; providerAccountId: string | null },
+  deps: PaymentsDependencies = {},
+): Promise<StripeRead> {
+  const { merchantReference, merchantId, providerAccountId } = binding;
+  if (!merchantReference?.trim() || !merchantId || !providerAccountId) return "unavailable";
+  const { authorize, send } = transport(config, deps);
+  const auth = await authorize("Payments.Read");
+  if (auth.kind !== "ok") return auth.reason === "token_unavailable" ? "unavailable" : "denied";
+  try {
+    const response = await send("POST", "/v1/payment-methods/check-access", auth.token, { body: {
+      merchant_id: merchantReference, expected_merchant_id: merchantId, expected_provider_account_id: providerAccountId,
+      provider: "stripe", currency: "AED",
+    } });
+    if (response.status === 401 || response.status === 403) return "denied";
+    if (response.status !== 200) return "unavailable";
+    const parsed = stripeReadResponse.safeParse(await readJson(response));
+    return parsed.success ? parsed.data.access : "unavailable";
+  } catch {
+    return "unavailable";
+  }
+}

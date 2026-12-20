@@ -121,7 +121,9 @@ async function walkthrough(key, width, locale) {
     }
     if (path === endpoint + "setup/access" && req.method() === "POST") {
       assert.equal(req.postData(), null);
-      return send({ ...scope, routeVersion: 3, access: "supported", merchantCard: "enabled" });
+      const read = req.headers()["x-qos-stripe-read"];
+      if (read !== undefined) assert.equal(read, "3");
+      return send({ ...scope, routeVersion: 3, access: "supported", merchantCard: "enabled", stripeRead: read ? "verified" : undefined });
     }
     calls.push([req.method(), path]);
     if (path === endpoint + "draft" && req.method() === "PUT") {
@@ -214,9 +216,14 @@ async function walkthrough(key, width, locale) {
     assert.equal(await publish.count(), 0);
     await btn("Restore approved URLs").click();
     assert.equal(await returnUrl.inputValue(), approved);
+    assert.equal(await btn("Check Stripe sandbox access").count(), 0);
     await btn("Check Payments read access").click();
     await page.getByText("Microsoft Entra · manifest read verified").waitFor();
     await page.getByText("Payments lists AED card checkout for this merchant.").waitFor();
+    const verified = page.getByText("Stripe sandbox Checkout Sessions read access verified.");
+    assert.equal(await verified.count(), 0);
+    await btn("Check Stripe sandbox access").click();
+    await verified.waitFor();
     await page.getByText("Provider access not verified", { exact: true }).first().waitFor();
     await btn("Preview rollback").focus();
     await page.keyboard.press("Enter");

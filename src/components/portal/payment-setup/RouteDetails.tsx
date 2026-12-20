@@ -18,7 +18,7 @@ export function RouteDetails({ selection, data, urls, update, review, canReview,
   update: (next: Destinations) => void;
   canReview: boolean;
   accessResult?: Awaited<ReturnType<typeof import("./setup-client").checkServiceAccess>>;
-  review: (action: PaymentPreview["action"] | "access") => void;
+  review: (action: PaymentPreview["action"] | "access" | "provider") => void;
 }) {
   const { locale } = useStaffLocale();
   const { current, connection, publicPreview } = data;
@@ -75,7 +75,7 @@ export function RouteDetails({ selection, data, urls, update, review, canReview,
           <button type="button" className="qos-btn" data-variant="secondary"
             disabled={!canReview || !connection.applicationMatches || !op.providerAccountId}
             onClick={() => review("access")}>Check Payments read access</button>
-          <p className={styles.hint}>Checks the Payments adapter and this merchant’s AED card settings. Stripe credentials remain unverified.</p>
+          <p className={styles.hint}>Checks the Payments adapter and this merchant’s AED card settings. This step does not contact Stripe.</p>
           <div role="status">
             {accessResult?.access === "supported" && <>
               <p>Payments reports sandbox support for hosted AED card checkout.</p>
@@ -88,6 +88,18 @@ export function RouteDetails({ selection, data, urls, update, review, canReview,
             {accessResult?.access === "denied" && "Access denied. Ask the operator to check the QOS identity and Payments.Read role."}
             {accessResult?.access === "unavailable" && "Could not verify access. Check the service identity and Payments API availability."}
           </div>
+          {accessResult?.merchantCard === "enabled" && <>
+            <button type="button" className="qos-btn" data-variant="secondary"
+              disabled={!canReview || op.routeVersion == null}
+              onClick={() => review("provider")}>Check Stripe sandbox access</button>
+            <p className={styles.hint}>Tests Checkout Sessions read permission only. Payment creation, refunds and webhooks remain unverified.</p>
+            <div role="status">
+              {accessResult.stripeRead === "verified" && "Stripe sandbox Checkout Sessions read access verified."}
+              {accessResult.stripeRead === "unverified" && "Stripe read access unverified. Check sandbox key permissions and Stripe availability."}
+              {accessResult.stripeRead === "denied" && "Payments denied the Stripe check. Review application access."}
+              {accessResult.stripeRead === "unavailable" && "Stripe check unavailable. Review the published account and service status."}
+            </div>
+          </>}
           {!op.providerAccountId && <PortalNotice tone="warning">Ask the operator to confirm the provider account in Payments Studio.</PortalNotice>}
           {!connection.applicationMatches && <PortalNotice tone="warning">Ask the operator to verify the Payments application and redirect.</PortalNotice>}
           {!connection.inboxConfigured && <PortalNotice tone="warning">Configure the signing key for the shared inbox.</PortalNotice>}
