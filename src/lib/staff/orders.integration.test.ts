@@ -5,6 +5,7 @@ import Stripe from "stripe";
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { GET as staffOrdersGET } from "@/app/api/tenants/[tenantId]/staff/orders/route";
+import { GET as staffWorkspaceGET } from "@/app/api/tenants/[tenantId]/staff/workspace/route";
 import { POST as paymentsWebhookPOST } from "@/app/api/webhooks/payments/route";
 import { POST as stripeWebhookPOST } from "@/app/api/webhooks/stripe/checkout/route";
 import {
@@ -48,7 +49,13 @@ import {
   publishStorefrontRelease,
   registerStorefrontDomain,
 } from "@/lib/storefront/storefronts";
-import { paidObligationKey, type StaffOrder } from "@/lib/staff/orders";
+import {
+  isExceptionOrder,
+  isPaidOrder,
+  paidObligationKey,
+  type StaffOrder,
+  type StaffOrdersSummary,
+} from "@/lib/staff/orders";
 import { flowerTenantFixture, quotesTenantFixture } from "@/lib/tenant/fixtures";
 import { createQuotesTwoLocationTenant } from "@/lib/tenant/fixtures-two-locations";
 import { createTenantHierarchy } from "@/lib/tenant/repository";
@@ -128,8 +135,15 @@ function extractSessionCookie(setCookieHeader: string | null) {
   return match ? `better-auth.session_token=${match[1]}` : "";
 }
 
+type OrdersBody = {
+  orders?: StaffOrder[];
+  summary?: StaffOrdersSummary | null;
+  nextCursor?: string | null;
+  error?: string;
+};
+
 function asJson(response: Response) {
-  return response.json() as Promise<{ orders?: StaffOrder[]; error?: string }>;
+  return response.json() as Promise<OrdersBody>;
 }
 
 integrationDescribe("authoritative staff orders (QOS-256)", () => {
@@ -491,16 +505,21 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
     };
   }
 
-  async function stripeCompleted(input: stripeProvider.StripeCheckoutSessionInput, sessionId: string, eventId?: string) {
+  async function stripeEvent(
+    type: "checkout.session.completed" | "checkout.session.expired",
+    input: stripeProvider.StripeCheckoutSessionInput,
+    sessionId: string,
+    eventId?: string,
+  ) {
     const payload = JSON.stringify({
       id: eventId ?? `evt_${randomUUID()}`,
-      type: "checkout.session.completed",
+      type,
       livemode: false,
       data: {
         object: {
           id: sessionId,
-          status: "complete",
-          payment_status: "paid",
+          status: type === "checkout.session.expired" ? "expired" : "complete",
+          payment_status: type === "checkout.session.expired" ? "unpaid" : "paid",
           livemode: false,
           amount_total: input.quote.totalMinor,
           currency: input.quote.currency.toLowerCase(),
@@ -510,22 +529,86 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
     });
     const secret = process.env.STRIPE_WEBHOOK_SECRET!;
     const signature = Stripe.webhooks.generateTestHeaderString({ payload, secret });
-    return stripeWebhookPOST(
+    const response = await stripeWebhookPOST(
       new Request("http://localhost/api/webhooks/stripe/checkout", {
         method: "POST",
         body: payload,
         headers: { "stripe-signature": signature },
       }),
     );
+    return { status: response.status, body: (await response.json()) as Record<string, unknown> };
   }
 
-  async function listOrders(tenantId: string, subject: string, branch: string) {
-    staffMocks.requireStaffIdentity.mockResolvedValue({ subject, email: subject });
-    const response = await staffOrdersGET(
-      new Request(`http://localhost/api/tenants/${tenantId}/staff/orders?branch=${encodeURIComponent(branch)}`),
+  function stripeCompleted(input: stripeProvider.StripeCheckoutSessionInput, sessionId: string, eventId?: string) {
+    return stripeEvent("checkout.session.completed", input, sessionId, eventId);
+  }
+
+  async function startStripeCheckout(store: SeededStore) {
+    const fake = newFake();
+    const checkout = await startCheckout(store);
+    vi.stubEnv("STRIPE_WEBHOOK_SECRET", randomBytes(32).toString("hex"));
+    vi.stubEnv("STRIPE_SECRET_KEY", `sk_test_${randomUUID()}`);
+    const sessionId = `cs_test_${randomUUID()}`;
+    const stripe = vi.spyOn(stripeProvider, "createStripeCheckoutSession").mockResolvedValue(sandboxSession(sessionId));
+    const created = await pay(checkout, "legacy_qos", fake);
+    return { checkout, created, sessionId, input: stripe.mock.calls[0][0] };
+  }
+
+  /** Attempt rows for one basket, counted straight from the table. */
+  async function attemptCounts(basketId: string) {
+    const [row] = await sqlClient<{ total: number; succeeded: number }[]>`
+      select count(*)::int as total,
+             count(*) filter (where status = 'succeeded')::int as succeeded
+      from qos.storefront_checkout_payment_attempts
+      where basket_id = ${basketId}`;
+    return { total: row.total, succeeded: row.succeeded };
+  }
+
+  /** Inbox (Payments) or processed-event (Stripe) rows for one provider event id. */
+  async function providerEventRows(provider: "payments_service" | "stripe", providerEventId: string) {
+    const rows = await sqlClient<{ processing_status: string; payment_attempt_id: string | null }[]>`
+      select processing_status, payment_attempt_id
+      from qos.storefront_checkout_provider_events
+      where provider = ${provider} and provider_event_id = ${providerEventId}`;
+    return rows.map((row) => ({ processingStatus: row.processing_status, paymentAttemptId: row.payment_attempt_id }));
+  }
+
+  async function providerEventCountForAttempt(attemptId: string) {
+    const [row] = await sqlClient<{ total: number }[]>`
+      select count(*)::int as total
+      from qos.storefront_checkout_provider_events
+      where payment_attempt_id = ${attemptId}`;
+    return row.total;
+  }
+
+  async function callStaffRoute(
+    route: typeof staffOrdersGET,
+    path: string,
+    tenantId: string,
+    subject: string | null,
+    query: Record<string, string>,
+  ) {
+    if (subject) {
+      staffMocks.requireStaffIdentity.mockResolvedValue({ subject, email: subject });
+    }
+    const search = new URLSearchParams(query).toString();
+    const response = await route(
+      new Request(`http://localhost/api/tenants/${tenantId}/staff/${path}?${search}`),
       { params: Promise.resolve({ tenantId }) },
     );
     return { status: response.status, headers: response.headers, body: await asJson(response) };
+  }
+
+  function listOrders(tenantId: string, subject: string, branch: string, query: Record<string, string> = {}) {
+    return callStaffRoute(staffOrdersGET, "orders", tenantId, subject, { branch, ...query });
+  }
+
+  function listWorkspaceOrders(tenantId: string, subject: string, query: Record<string, string> = {}) {
+    return callStaffRoute(staffWorkspaceGET, "workspace", tenantId, subject, { section: "orders", ...query });
+  }
+
+  function expectPrivate(headers: Headers) {
+    expect(headers.get("cache-control")).toBe("private, no-store");
   }
 
   function paidRows(orders: StaffOrder[] | undefined, basketPublicId: string, basketVersion: number) {
@@ -534,17 +617,21 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
     );
   }
 
+
   it("returns 401 with no order payload when there is no staff session", async () => {
     vi.stubEnv("STAFF_BETTER_AUTH_SECRET", "qos256-orders-route-secret-qos256-orders");
     const actual = await vi.importActual<typeof import("@/lib/staff/auth")>("@/lib/staff/auth");
     staffMocks.requireStaffIdentity.mockImplementation(actual.requireStaffIdentity);
 
-    const anonymous = await staffOrdersGET(
-      new Request(`http://localhost/api/tenants/${quotes.tenantId}/staff/orders?branch=all`),
-      { params: Promise.resolve({ tenantId: quotes.tenantId }) },
-    );
+    const anonymous = await callStaffRoute(staffOrdersGET, "orders", quotes.tenantId, null, { branch: "all" });
     expect(anonymous.status).toBe(401);
-    expect(((await anonymous.json()) as { orders?: unknown }).orders).toBeUndefined();
+    expect(anonymous.body.orders).toBeUndefined();
+    expectPrivate(anonymous.headers);
+
+    const workspace = await callStaffRoute(staffWorkspaceGET, "workspace", quotes.tenantId, null, { section: "orders" });
+    expect(workspace.status).toBe(401);
+    expect(workspace.body.orders).toBeUndefined();
+    expectPrivate(workspace.headers);
   });
 
   it.each([
@@ -564,23 +651,53 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
       const row = await loadAttempt(id);
 
       if (owner === "payments_service") {
+        const paymentId = row.paymentsPaymentId!;
         const occurredAt = new Date().toISOString();
-        fake.setStatus(row.paymentsPaymentId!, "succeeded");
-        const first = await deliverEvent(store.key, {
-          paymentId: row.paymentsPaymentId!,
+        fake.setStatus(paymentId, "succeeded");
+        const first = await deliverEvent(store.key, { paymentId, status: "succeeded", occurredAt });
+        expect(first.status).toBe(200);
+        expect(first.body).toEqual({ received: true, outcome: "applied" });
+        const settled = await loadAttempt(id);
+        expect(settled.status).toBe("succeeded");
+        expect(settled.reconciledAt).toBeInstanceOf(Date);
+
+        const duplicate = await deliverEvent(store.key, { paymentId, status: "succeeded", eventId: first.eventId, occurredAt });
+        expect(duplicate.status).toBe(200);
+        expect(duplicate.body).toEqual({ received: true, outcome: "duplicate" });
+        const afterDuplicate = await loadAttempt(id);
+        expect(afterDuplicate.updatedAt).toEqual(settled.updatedAt);
+        expect(afterDuplicate.reconciledAt).toEqual(settled.reconciledAt);
+        expect(afterDuplicate.lastProviderEventId).toBe(first.eventId);
+        expect(await attemptCounts(row.basketId)).toEqual({ total: 1, succeeded: 1 });
+        expect(await providerEventRows("payments_service", first.eventId)).toEqual([
+          { processingStatus: "processed", paymentAttemptId: row.id },
+        ]);
+
+        // Same event id with a different body is a conflict, never applied.
+        const conflicting = await deliverEvent(store.key, { paymentId, status: "failed", eventId: first.eventId, occurredAt });
+        expect(conflicting.status).toBe(409);
+        expect(await loadAttempt(id)).toMatchObject({
           status: "succeeded",
-          occurredAt,
+          updatedAt: settled.updatedAt,
+          reconciledAt: settled.reconciledAt,
         });
-        const duplicate = await deliverEvent(store.key, {
-          paymentId: row.paymentsPaymentId!,
-          status: "succeeded",
-          eventId: first.eventId,
-          occurredAt,
-        });
-        const late = await deliverEvent(store.key, { paymentId: row.paymentsPaymentId!, status: "processing" });
-        expect(first.body.outcome).toBe("applied");
-        expect(duplicate.body.outcome).toBe("duplicate");
+        expect(await providerEventRows("payments_service", first.eventId)).toHaveLength(1);
+
+        // The late callback is read before any outcome refresh could re-sync it.
+        const late = await deliverEvent(store.key, { paymentId, status: "processing" });
         expect(late.status).toBe(200);
+        // The authoritative Payments read still says succeeded, so the callback
+        // is applied as a no-op; it never regresses the settled attempt.
+        expect(late.body).toEqual({ received: true, outcome: "applied" });
+        const afterLate = await loadAttempt(id);
+        expect(afterLate.status).toBe("succeeded");
+        expect(afterLate.reconciledAt).toEqual(settled.reconciledAt);
+        expect(afterLate.needsReconciliation).toBe(false);
+        expect(await attemptCounts(row.basketId)).toEqual({ total: 1, succeeded: 1 });
+        expect(await providerEventRows("payments_service", late.eventId)).toEqual([
+          { processingStatus: "processed", paymentAttemptId: row.id },
+        ]);
+        expect(await providerEventCountForAttempt(row.id)).toBe(2);
       } else {
         const fixtureEventId = `evt_orders_${randomUUID()}`;
         const first = await reconcileLabelledFixturePaymentOutcome(db, {
@@ -589,14 +706,41 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
           outcome: "succeeded",
           fixtureEventId,
         });
+        expect(first.status).toBe("succeeded");
+        const settled = await loadAttempt(id);
+        expect(settled.status).toBe("succeeded");
+        expect(settled.reconciledAt).toBeInstanceOf(Date);
+
         const replay = await reconcileLabelledFixturePaymentOutcome(db, {
           tenantId: store.tenantId,
           paymentAttemptPublicId: id,
           outcome: "succeeded",
           fixtureEventId,
         });
-        expect(first.status).toBe("succeeded");
-        expect(replay.status).toBe("succeeded");
+        expect(replay).toEqual(JSON.parse(JSON.stringify(first)));
+        const afterReplay = await loadAttempt(id);
+        expect(afterReplay.updatedAt).toEqual(settled.updatedAt);
+        expect(afterReplay.reconciledAt).toEqual(settled.reconciledAt);
+        expect(afterReplay.lastProviderEventId).toBe(fixtureEventId);
+        expect(await attemptCounts(row.basketId)).toEqual({ total: 1, succeeded: 1 });
+        expect(await providerEventRows("stripe", fixtureEventId)).toEqual([
+          { processingStatus: "processed", paymentAttemptId: row.id },
+        ]);
+
+        // A late cancellation after success keeps the terminal success.
+        const lateEventId = `evt_orders_late_${randomUUID()}`;
+        const late = await reconcileLabelledFixturePaymentOutcome(db, {
+          tenantId: store.tenantId,
+          paymentAttemptPublicId: id,
+          outcome: "cancelled",
+          fixtureEventId: lateEventId,
+        });
+        expect(late.status).toBe("succeeded");
+        const afterLate = await loadAttempt(id);
+        expect(afterLate.status).toBe("succeeded");
+        expect(afterLate.reconciledAt).toEqual(settled.reconciledAt);
+        expect(await attemptCounts(row.basketId)).toEqual({ total: 1, succeeded: 1 });
+        expect(await providerEventCountForAttempt(row.id)).toBe(2);
       }
 
       const outcome = await getAuthenticatedPaymentOutcome(
@@ -607,55 +751,76 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
         owner === "payments_service" ? { paymentsClient: paymentsClient(fake) } : {},
       );
       expect(outcome.status).toBe("succeeded");
+      expect(await attemptCounts(row.basketId)).toEqual({ total: 1, succeeded: 1 });
 
       const listed = await listOrders(store.tenantId, store.adminSubject, store.locationAPublicId);
       expect(listed.status).toBe(200);
-      expect(listed.headers.get("cache-control")).toBe("private, no-store");
+      expectPrivate(listed.headers);
       const paid = paidRows(listed.body.orders, checkout.quote.basketPublicId, checkout.quote.basketVersion);
       expect(paid).toHaveLength(1);
       expect(new Set(paid.map(paidObligationKey)).size).toBe(1);
       expect(paid[0]).toMatchObject({
         paymentAttemptPublicId: id,
         processingOwner: owner,
+        provider: "stripe",
+        providerMode: owner === "payments_service" ? "sandbox" : "fixture",
         locationPublicId: store.locationAPublicId,
         amountMinor: checkout.quote.totalMinor,
         currency: "AED",
         channel: "online_store",
         fulfilment: "collection",
+        exception: null,
+        duplicateOfPaymentAttemptPublicId: null,
       });
+      expect(isPaidOrder(paid[0])).toBe(true);
       expect(JSON.stringify(listed.body)).not.toContain("QO-10428");
     },
   );
 
   it("keeps one legacy Stripe fulfilment when the simulated checkout.session.completed event is delivered twice", async () => {
-    const fake = newFake();
-    const checkout = await startCheckout(quotes);
-    const signingSecret = randomBytes(32).toString("hex");
-    vi.stubEnv("STRIPE_WEBHOOK_SECRET", signingSecret);
-    vi.stubEnv("STRIPE_SECRET_KEY", `sk_test_${randomUUID()}`);
-    const sessionId = `cs_test_${randomUUID()}`;
-    const stripe = vi.spyOn(stripeProvider, "createStripeCheckoutSession").mockResolvedValue(sandboxSession(sessionId));
-    const created = await pay(checkout, "legacy_qos", fake);
-    const input = stripe.mock.calls[0][0];
+    const { checkout, created, sessionId, input } = await startStripeCheckout(quotes);
+    const row = await loadAttempt(created.paymentAttemptPublicId);
     const eventId = `evt_${randomUUID()}`;
-    expect((await stripeCompleted(input, sessionId, eventId)).status).toBe(200);
-    expect((await stripeCompleted(input, sessionId, eventId)).status).toBe(200);
+
+    const first = await stripeCompleted(input, sessionId, eventId);
+    expect(first.status).toBe(200);
+    expect(first.body).toMatchObject({ received: true, duplicate: false, status: "succeeded", ignoredDueToTerminal: false });
+    const settled = await loadAttempt(created.paymentAttemptPublicId);
+    expect(settled.status).toBe("succeeded");
+    expect(settled.reconciledAt).toBeInstanceOf(Date);
+
+    const second = await stripeCompleted(input, sessionId, eventId);
+    expect(second.status).toBe(200);
+    expect(second.body).toEqual({ received: true, duplicate: true });
+    const afterDuplicate = await loadAttempt(created.paymentAttemptPublicId);
+    expect(afterDuplicate.updatedAt).toEqual(settled.updatedAt);
+    expect(afterDuplicate.reconciledAt).toEqual(settled.reconciledAt);
+    expect(afterDuplicate.lastProviderEventId).toBe(eventId);
+    expect(await attemptCounts(row.basketId)).toEqual({ total: 1, succeeded: 1 });
+    expect(await providerEventRows("stripe", eventId)).toEqual([
+      { processingStatus: "processed", paymentAttemptId: row.id },
+    ]);
+    expect(await providerEventCountForAttempt(row.id)).toBe(1);
+
     await getAuthenticatedPaymentOutcome(db, checkout.request, checkout.context, created.paymentAttemptPublicId);
+    expect(await attemptCounts(row.basketId)).toEqual({ total: 1, succeeded: 1 });
 
     const listed = await listOrders(quotes.tenantId, quotes.adminSubject, quotes.locationAPublicId);
     const paid = paidRows(listed.body.orders, checkout.quote.basketPublicId, checkout.quote.basketVersion);
     expect(paid).toHaveLength(1);
     expect(paid[0].processingOwner).toBe("legacy_qos");
+    expect(paid[0].providerMode).toBe("sandbox");
     expect(paid[0].paymentAttemptPublicId).toBe(created.paymentAttemptPublicId);
+    expect(isPaidOrder(paid[0])).toBe(true);
   });
 
-  it("does not mint a paid order when an in-flight attempt expires, and still reports one order after the original owner succeeds through rollback", async () => {
+  it("reports no paid order for a cancelled legacy checkout and one paid order when a payments_service attempt settles after the flag rolls back", async () => {
     const fake = newFake();
-    const expiredCheckout = await startCheckout(quotes);
-    const expiredPay = await pay(expiredCheckout, "legacy_qos", fake);
+    const cancelledCheckout = await startCheckout(quotes);
+    const cancelledPay = await pay(cancelledCheckout, "legacy_qos", fake);
     await reconcileLabelledFixturePaymentOutcome(db, {
       tenantId: quotes.tenantId,
-      paymentAttemptPublicId: expiredPay.paymentAttemptPublicId,
+      paymentAttemptPublicId: cancelledPay.paymentAttemptPublicId,
       outcome: "cancelled",
     });
 
@@ -667,10 +832,231 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
     await succeedService(quotes, fake, row.paymentsPaymentId!);
 
     const listed = await listOrders(quotes.tenantId, quotes.adminSubject, quotes.locationAPublicId);
-    expect(paidRows(listed.body.orders, expiredCheckout.quote.basketPublicId, expiredCheckout.quote.basketVersion)).toHaveLength(0);
+    expect(paidRows(listed.body.orders, cancelledCheckout.quote.basketPublicId, cancelledCheckout.quote.basketVersion)).toHaveLength(0);
     const paid = paidRows(listed.body.orders, live.quote.basketPublicId, live.quote.basketVersion);
     expect(paid).toHaveLength(1);
     expect(paid[0].processingOwner).toBe("payments_service");
+  });
+
+  it("resumes the in-flight payments_service attempt when a legacy_qos attempt starts for the same quote after rollback", async () => {
+    const fake = newFake();
+    const live = await startCheckout(quotes);
+    const opened = await pay(live, "payments_service", fake);
+    const row = await loadAttempt(opened.paymentAttemptPublicId);
+    expect(["pending", "provider_handoff"]).toContain(row.status);
+
+    // Roll back to legacy while the Payments attempt is still in flight.
+    const competing = await pay(live, "legacy_qos", fake);
+    expect(competing.paymentAttemptPublicId).toBe(opened.paymentAttemptPublicId);
+    expect(competing.processingOwner).toBe("payments_service");
+    expect(await attemptCounts(row.basketId)).toEqual({ total: 1, succeeded: 0 });
+
+    await succeedService(quotes, fake, row.paymentsPaymentId!);
+    expect(await attemptCounts(row.basketId)).toEqual({ total: 1, succeeded: 1 });
+
+    // A further legacy retry replays the settled attempt; it never opens another.
+    const retried = await pay(live, "legacy_qos", fake);
+    expect(retried).toMatchObject({
+      paymentAttemptPublicId: opened.paymentAttemptPublicId,
+      processingOwner: "payments_service",
+    });
+    expect(await attemptCounts(row.basketId)).toEqual({ total: 1, succeeded: 1 });
+
+    const listed = await listOrders(quotes.tenantId, quotes.adminSubject, quotes.locationAPublicId);
+    const obligation = (listed.body.orders ?? []).filter((order) => order.basketPublicId === live.quote.basketPublicId);
+    expect(obligation).toHaveLength(1);
+    expect(obligation[0]).toMatchObject({ processingOwner: "payments_service", paymentStatus: "succeeded", exception: null });
+    expect(isPaidOrder(obligation[0])).toBe(true);
+  });
+
+  it("refuses a payments_service attempt for the same quote while a legacy_qos attempt is in flight", async () => {
+    const fake = newFake();
+    const live = await startCheckout(quotes);
+    const opened = await pay(live, "legacy_qos", fake);
+    const row = await loadAttempt(opened.paymentAttemptPublicId);
+
+    await expect(pay(live, "payments_service", fake)).rejects.toMatchObject({
+      code: "payment_open",
+      paymentAttemptPublicId: opened.paymentAttemptPublicId,
+    });
+    expect(await attemptCounts(row.basketId)).toEqual({ total: 1, succeeded: 0 });
+
+    await reconcileLabelledFixturePaymentOutcome(db, {
+      tenantId: quotes.tenantId,
+      paymentAttemptPublicId: opened.paymentAttemptPublicId,
+      outcome: "succeeded",
+    });
+    expect(await attemptCounts(row.basketId)).toEqual({ total: 1, succeeded: 1 });
+
+    const listed = await listOrders(quotes.tenantId, quotes.adminSubject, quotes.locationAPublicId);
+    const paid = paidRows(listed.body.orders, live.quote.basketPublicId, live.quote.basketVersion);
+    expect(paid).toHaveLength(1);
+    expect(paid[0].processingOwner).toBe("legacy_qos");
+  });
+
+  it("legacy_qos: a late checkout.session.completed after checkout.session.expired does not mint a paid order", async () => {
+    const { created, sessionId, input } = await startStripeCheckout(quotes);
+    const row = await loadAttempt(created.paymentAttemptPublicId);
+
+    const expired = await stripeEvent("checkout.session.expired", input, sessionId);
+    expect(expired.status).toBe(200);
+    expect(expired.body).toMatchObject({ duplicate: false, status: "expired" });
+    const afterExpiry = await loadAttempt(created.paymentAttemptPublicId);
+    expect(afterExpiry.status).toBe("expired");
+
+    const lateEventId = `evt_${randomUUID()}`;
+    const late = await stripeEvent("checkout.session.completed", input, sessionId, lateEventId);
+    expect(late.status).toBe(200);
+    expect(late.body).toMatchObject({ duplicate: false, status: "expired", ignoredDueToTerminal: true });
+    const afterLate = await loadAttempt(created.paymentAttemptPublicId);
+    expect(afterLate.status).toBe("expired");
+    expect(afterLate.reconciledAt).toEqual(afterExpiry.reconciledAt);
+    expect(await attemptCounts(row.basketId)).toEqual({ total: 1, succeeded: 0 });
+    expect(await providerEventRows("stripe", lateEventId)).toEqual([
+      { processingStatus: "ignored", paymentAttemptId: row.id },
+    ]);
+
+    const listed = await listOrders(quotes.tenantId, quotes.adminSubject, quotes.locationAPublicId);
+    const order = listed.body.orders?.find((item) => item.paymentAttemptPublicId === created.paymentAttemptPublicId);
+    expect(order).toMatchObject({ paymentStatus: "expired", paidAt: null });
+    expect(isPaidOrder(order!)).toBe(false);
+  });
+
+  it("payments_service: a late success after Payments cancelled the attempt is an exception, not paid revenue", async () => {
+    const fake = newFake();
+    const checkout = await startCheckout(quotes);
+    const opened = await pay(checkout, "payments_service", fake);
+    const row = await loadAttempt(opened.paymentAttemptPublicId);
+    const before = await listOrders(quotes.tenantId, quotes.adminSubject, quotes.locationAPublicId);
+
+    const cancelled = await succeedService(quotes, fake, row.paymentsPaymentId!, "canceled");
+    expect(cancelled.body).toEqual({ received: true, outcome: "applied" });
+    expect((await loadAttempt(opened.paymentAttemptPublicId)).status).toBe("cancelled");
+
+    const late = await succeedService(quotes, fake, row.paymentsPaymentId!, "succeeded");
+    expect(late.status).toBe(200);
+    expect(late.body).toEqual({ received: true, outcome: "applied" });
+    const afterLate = await loadAttempt(opened.paymentAttemptPublicId);
+    expect(afterLate).toMatchObject({ status: "succeeded", needsReconciliation: true });
+    expect(await attemptCounts(row.basketId)).toEqual({ total: 1, succeeded: 1 });
+
+    const listed = await listOrders(quotes.tenantId, quotes.adminSubject, quotes.locationAPublicId);
+    const order = listed.body.orders?.find((item) => item.paymentAttemptPublicId === opened.paymentAttemptPublicId);
+    expect(order).toMatchObject({ paymentStatus: "succeeded", needsReconciliation: true, exception: "needs_reconciliation" });
+    expect(isPaidOrder(order!)).toBe(false);
+    expect(isExceptionOrder(order!)).toBe(true);
+    expect(listed.body.summary?.paidOrders).toBe(before.body.summary?.paidOrders);
+    expect(listed.body.summary?.revenue).toEqual(before.body.summary?.revenue);
+    expect(listed.body.summary?.exceptions).toBe((before.body.summary?.exceptions ?? 0) + 1);
+  });
+
+  it("flags two succeeded attempts for one basket version as a duplicate payment and counts its revenue once", async () => {
+    const fake = newFake();
+    const checkout = await startCheckout(quotes, quotes.locationBPublicId!);
+    const first = await pay(checkout, "legacy_qos", fake);
+    await reconcileLabelledFixturePaymentOutcome(db, {
+      tenantId: quotes.tenantId,
+      paymentAttemptPublicId: first.paymentAttemptPublicId,
+      outcome: "succeeded",
+    });
+    const before = await listOrders(quotes.tenantId, quotes.adminSubject, quotes.locationBPublicId!);
+    expect(before.status).toBe(200);
+
+    // Fixture: a second settled attempt for the same obligation, which the
+    // checkout guards should never allow, so the screen must surface it.
+    const original = await loadAttempt(first.paymentAttemptPublicId);
+    const duplicatePublicId = `pay_dup_${randomUUID().slice(0, 8)}`;
+    await db.insert(storefrontCheckoutPaymentAttempts).values({
+      ...original,
+      id: randomUUID(),
+      publicId: duplicatePublicId,
+      businessPaymentKey: `qos-legacy:${duplicatePublicId}`,
+      providerIdempotencyKey: `dup-${randomUUID()}`,
+      createdAt: new Date(original.createdAt.getTime() + 1_000),
+    });
+    expect(await attemptCounts(original.basketId)).toEqual({ total: 2, succeeded: 2 });
+
+    const listed = await listOrders(quotes.tenantId, quotes.adminSubject, quotes.locationBPublicId!);
+    const obligation = (listed.body.orders ?? []).filter(
+      (order) => paidObligationKey(order) === `${checkout.quote.basketPublicId}:${checkout.quote.basketVersion}`,
+    );
+    expect(obligation).toHaveLength(2);
+    expect(obligation.every((order) => order.exception === "duplicate_payment")).toBe(true);
+    expect(obligation.filter(isPaidOrder).map((order) => order.paymentAttemptPublicId)).toEqual([first.paymentAttemptPublicId]);
+    expect(obligation.find((order) => order.paymentAttemptPublicId === duplicatePublicId)?.duplicateOfPaymentAttemptPublicId).toBe(
+      first.paymentAttemptPublicId,
+    );
+    expect(listed.body.summary).toMatchObject({
+      attempts: (before.body.summary?.attempts ?? 0) + 1,
+      paidOrders: before.body.summary?.paidOrders,
+      exceptions: (before.body.summary?.exceptions ?? 0) + 2,
+      revenue: before.body.summary?.revenue,
+    });
+  });
+
+  it("reports revenue per currency instead of summing different currencies", async () => {
+    const fake = newFake();
+    const checkout = await startCheckout(quotes, quotes.locationBPublicId!);
+    const created = await pay(checkout, "legacy_qos", fake);
+    // Fixture: the only sandbox currency is AED, so relabel one settled attempt.
+    await db
+      .update(storefrontCheckoutPaymentAttempts)
+      .set({ currency: "SAR", amountMinor: 2000 })
+      .where(eq(storefrontCheckoutPaymentAttempts.publicId, created.paymentAttemptPublicId));
+    await reconcileLabelledFixturePaymentOutcome(db, {
+      tenantId: quotes.tenantId,
+      paymentAttemptPublicId: created.paymentAttemptPublicId,
+      outcome: "succeeded",
+    });
+
+    const listed = await listOrders(quotes.tenantId, quotes.adminSubject, "all", { limit: "200" });
+    expect(listed.status).toBe(200);
+    const orders = listed.body.orders ?? [];
+    const expected = new Map<string, number>();
+    for (const order of orders.filter(isPaidOrder)) {
+      expected.set(order.currency, (expected.get(order.currency) ?? 0) + order.amountMinor);
+    }
+    expect(expected.get("SAR")).toBe(2000);
+    expect(expected.get("AED")).toBeGreaterThan(0);
+    expect(listed.body.summary?.revenue).toEqual(
+      [...expected.entries()]
+        .map(([currency, amountMinor]) => ({ currency, amountMinor }))
+        .sort((a, b) => a.currency.localeCompare(b.currency)),
+    );
+  });
+
+  it("pages orders with a bounded limit and an opaque cursor", async () => {
+    const fake = newFake();
+    for (let index = 0; index < 3; index += 1) {
+      await pay(await startCheckout(quotes), "legacy_qos", fake);
+    }
+
+    const full = await listOrders(quotes.tenantId, quotes.adminSubject, "all", { limit: "200" });
+    expect(full.status).toBe(200);
+    const total = full.body.summary?.attempts ?? 0;
+    expect(total).toBeGreaterThanOrEqual(3);
+    expect(full.body.orders).toHaveLength(Math.min(total, 200));
+
+    const firstPage = await listOrders(quotes.tenantId, quotes.adminSubject, "all", { limit: "2" });
+    expect(firstPage.status).toBe(200);
+    expectPrivate(firstPage.headers);
+    expect(firstPage.body.orders).toHaveLength(2);
+    expect(firstPage.body.summary?.attempts).toBe(total);
+    expect(firstPage.body.nextCursor).toEqual(expect.any(String));
+
+    const secondPage = await listOrders(quotes.tenantId, quotes.adminSubject, "all", {
+      limit: "2",
+      cursor: firstPage.body.nextCursor!,
+    });
+    expect(secondPage.status).toBe(200);
+    const firstIds = firstPage.body.orders!.map((order) => order.paymentAttemptPublicId);
+    const secondIds = secondPage.body.orders!.map((order) => order.paymentAttemptPublicId);
+    expect(secondIds).toHaveLength(2);
+    expect(secondIds.some((id) => firstIds.includes(id))).toBe(false);
+    expect([...firstIds, ...secondIds]).toEqual(full.body.orders!.slice(0, 4).map((order) => order.paymentAttemptPublicId));
+
+    const defaultPage = await listOrders(quotes.tenantId, quotes.adminSubject, "all");
+    expect(defaultPage.body.orders!.length).toBeLessThanOrEqual(50);
   });
 
   it("scopes the list to the selected branch and denies other tenant or branch reads without leaking orders", async () => {
@@ -691,6 +1077,7 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
 
     const hbzOnly = await listOrders(quotes.tenantId, quotes.scopedSubject, quotes.locationAPublicId);
     expect(hbzOnly.status).toBe(200);
+    expectPrivate(hbzOnly.headers);
     const hbzIds = hbzOnly.body.orders?.map((order) => order.paymentAttemptPublicId) ?? [];
     expect(hbzIds).toContain(hbzPay.paymentAttemptPublicId);
     expect(hbzIds).not.toContain(hctPay.paymentAttemptPublicId);
@@ -701,17 +1088,95 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
     expect(forbiddenBranch.status).toBe(403);
     expect(forbiddenBranch.body.orders).toBeUndefined();
     expect(JSON.stringify(forbiddenBranch.body)).not.toContain(hctPay.paymentAttemptPublicId);
+    expectPrivate(forbiddenBranch.headers);
+
+    // A single-branch user cannot widen the read to all branches.
+    const scopedAll = await listOrders(quotes.tenantId, quotes.scopedSubject, "all");
+    expect(scopedAll.status).toBe(403);
+    expect(scopedAll.body.orders).toBeUndefined();
+    expect(JSON.stringify(scopedAll.body)).not.toContain(hctPay.paymentAttemptPublicId);
+    expectPrivate(scopedAll.headers);
+
+    // Another tenant's branch, an unknown branch and a hostile value are all 403.
+    for (const branch of [azur.locationAPublicId, "loc_does_not_exist", "' OR 1=1 --"]) {
+      for (const subject of [quotes.adminSubject, quotes.scopedSubject]) {
+        const denied = await listOrders(quotes.tenantId, subject, branch);
+        expect(denied.status).toBe(403);
+        expect(denied.body.orders).toBeUndefined();
+        expect(JSON.stringify(denied.body)).not.toContain(azurPay.paymentAttemptPublicId);
+        expect(JSON.stringify(denied.body)).not.toContain(hbzPay.paymentAttemptPublicId);
+        expectPrivate(denied.headers);
+      }
+    }
 
     const foreignTenant = await listOrders(quotes.tenantId, flowersAdmin, quotes.locationAPublicId);
     expect(foreignTenant.status).toBe(404);
     expect(foreignTenant.body.orders).toBeUndefined();
     expect(JSON.stringify(foreignTenant.body)).not.toContain(hbzPay.paymentAttemptPublicId);
+    expectPrivate(foreignTenant.headers);
 
-    const all = await listOrders(quotes.tenantId, quotes.adminSubject, "all");
+    const all = await listOrders(quotes.tenantId, quotes.adminSubject, "all", { limit: "200" });
     expect(all.status).toBe(200);
     const ids = new Set(all.body.orders?.map((order) => order.paymentAttemptPublicId));
     expect(ids.has(hbzPay.paymentAttemptPublicId)).toBe(true);
     expect(ids.has(hctPay.paymentAttemptPublicId)).toBe(true);
     expect(ids.has(azurPay.paymentAttemptPublicId)).toBe(false);
+  });
+
+  it("aligns workspace section=orders with the staff orders route", async () => {
+    const fake = newFake();
+    const hbz = await startCheckout(quotes, quotes.locationAPublicId);
+    const hct = await startCheckout(quotes, quotes.locationBPublicId!);
+    const azurCheckout = await startCheckout(azur);
+    const hbzPay = await pay(hbz, "payments_service", fake);
+    const hctPay = await pay(hct, "legacy_qos", fake);
+    const azurPay = await pay(azurCheckout, "legacy_qos", fake);
+    await succeedService(quotes, fake, (await loadAttempt(hbzPay.paymentAttemptPublicId)).paymentsPaymentId!);
+
+    type WorkspaceOrder = { publicId: string; provider: string; status: string };
+    const idsOf = (body: OrdersBody) => ((body.orders ?? []) as unknown as WorkspaceOrder[]).map((order) => order.publicId);
+
+    const scoped = await listWorkspaceOrders(quotes.tenantId, quotes.scopedSubject);
+    expect(scoped.status).toBe(200);
+    expectPrivate(scoped.headers);
+    expect(idsOf(scoped.body)).toContain(hbzPay.paymentAttemptPublicId);
+    expect(idsOf(scoped.body)).not.toContain(hctPay.paymentAttemptPublicId);
+    expect(idsOf(scoped.body)).not.toContain(azurPay.paymentAttemptPublicId);
+    const serviceRow = (scoped.body.orders as unknown as WorkspaceOrder[]).find(
+      (order) => order.publicId === hbzPay.paymentAttemptPublicId,
+    );
+    // The provider column is passed through, not derived from the owner.
+    expect(serviceRow).toMatchObject({ provider: "stripe", status: "succeeded" });
+
+    const scopedForbidden = await listWorkspaceOrders(quotes.tenantId, quotes.scopedSubject, {
+      branch: quotes.locationBPublicId!,
+    });
+    expect(scopedForbidden.status).toBe(403);
+    expect(scopedForbidden.body.orders).toBeUndefined();
+    expectPrivate(scopedForbidden.headers);
+
+    const scopedAll = await listWorkspaceOrders(quotes.tenantId, quotes.scopedSubject, { branch: "all" });
+    expect(scopedAll.status).toBe(403);
+    expect(scopedAll.body.orders).toBeUndefined();
+
+    const adminHct = await listWorkspaceOrders(quotes.tenantId, quotes.adminSubject, { branch: quotes.locationBPublicId! });
+    expect(adminHct.status).toBe(200);
+    expect(idsOf(adminHct.body)).toContain(hctPay.paymentAttemptPublicId);
+    expect(idsOf(adminHct.body)).not.toContain(hbzPay.paymentAttemptPublicId);
+
+    const adminAll = await listWorkspaceOrders(quotes.tenantId, quotes.adminSubject, { branch: "all" });
+    expect(adminAll.status).toBe(200);
+    expectPrivate(adminAll.headers);
+    expect(idsOf(adminAll.body)).toEqual(expect.arrayContaining([hbzPay.paymentAttemptPublicId, hctPay.paymentAttemptPublicId]));
+    expect(idsOf(adminAll.body)).not.toContain(azurPay.paymentAttemptPublicId);
+    expect(adminAll.body.orders!.length).toBeLessThanOrEqual(50);
+
+    const limited = await listWorkspaceOrders(quotes.tenantId, quotes.adminSubject, { branch: "all", limit: "1" });
+    expect(limited.body.orders).toHaveLength(1);
+
+    const foreignTenant = await listWorkspaceOrders(quotes.tenantId, flowersAdmin);
+    expect(foreignTenant.status).toBe(404);
+    expect(foreignTenant.body.orders).toBeUndefined();
+    expectPrivate(foreignTenant.headers);
   });
 });
