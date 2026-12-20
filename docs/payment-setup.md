@@ -1,6 +1,6 @@
 # Storefront payment setup
 
-This walkthrough uses disposable Quotes and Azur Café records. It covers an administrator's design draft and a rehearsal of a change to the processor for new orders. The only write exposed by this screen is **Save design draft**. All examples use sandbox AED card checkout. No switch, deployment, real checkout or provider request is part of the walkthrough.
+This walkthrough uses disposable Quotes and Azur Café records. It covers an administrator's design draft and a rehearsal of a change to the processor for new orders. The editor supports saving a draft and publishing a reviewed checkout design. All examples use sandbox AED card checkout. No switch, deployment, real checkout or provider request is part of the walkthrough.
 
 ## Run the fixtures
 
@@ -32,8 +32,18 @@ npm test -- src/lib/payments-settings src/components/portal/payment-setup src/co
 6. Select **Preview rollback**. The result shows the current processor and proposed legacy QOS processor for new orders in this store. A missing legacy configuration produces a warning. The public design preview keeps the current binding. The runner then supplies a separate rolled-back fixture. Use **Preview activation** there to inspect the reverse change. Neither operation writes a route.
 7. Try saving after a second administrator changes a revision. A conflict requires reloading. Switch to another store while a read is pending. Previous editor and history details disappear. Return to the first store and verify the late response cannot replace the current view. Simulated loss of access removes all payment details.
 
+## Verify the service identity
+
+Under **Route & readiness**, select **Check Payments read access**. Only an authorized administrator can request this diagnostic. QOS uses its own Microsoft Entra token to read the Stripe adapter manifest through Payments.Read. The fixture supplies a simulated response. The deployed check sends no merchant data and never initiates a payment. A successful read confirms access to the manifest only. The panel separately reports whether the adapter advertises hosted AED card checkout in sandbox. Merchant entitlement and provider credentials need independent verification.
+
+## Publish a checkout design
+
+After **Save design draft**, run **Check sandbox setup** with no unsaved changes. Review the store and draft revision. Use Tab to reach **Publish checkout design**, then press Enter. The fixture runner dismisses the confirmation. Confirming in the portal publishes the saved design for the entire storefront. It leaves the payment route, provider account, destinations and existing attempts unchanged.
+
+Only card designs with branding and the two editable English copy fields are supported here. Other overrides require separate review. Changing a field or branch invalidates the check. A route preview cannot authorize publication. The server checks administrator access, branch eligibility and route, design and draft versions under lock for this request. A lost acknowledgement requires reloading the store and checking the version and history before continuing. The local check does not verify provider access.
+
 ## Release boundary
 
 The database suite covers tenant isolation, staff roles, branch scope, stale route and design versions, rejected destinations, non-card methods, public copy safety, draft publication through the existing versioned design service, and retained ownership during rollback. The browser run covers 360 px and 1280 px for both stores.
 
-[QOS-247](https://linear.app/qosapp/issue/QOS-247) remains open. The QOS API reads the recorded Payments binding. [ZP-1141](https://linear.app/qosapp/issue/ZP-1141) tracks the audited operations needed for provider validation, publication and rollback. Connecting those actions requires the proper service authorization and version checks. Existing attempts, events and refunds must keep their recorded processor. No added database grants, migration or tenant application changes are included here.
+[QOS-247](https://linear.app/qosapp/issue/QOS-247) remains open. The QOS API reads the recorded Payments binding. [ZP-1141](https://linear.app/qosapp/issue/ZP-1141) tracks the audited operations needed for provider validation, route publication and rollback. Connecting those actions requires the proper service authorization and version checks. Existing attempts, events and refunds must keep their recorded processor. No added database grants, migration or tenant application changes are included here.

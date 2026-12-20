@@ -251,6 +251,7 @@ const saveDraftShape = {
 };
 
 const publishShape = {
+  basis: setupBasis.optional(),
   expectedConfigVersion: z.number().int().positive(),
   expectedDraftRevision: z.number().int().positive(),
 };
@@ -355,13 +356,19 @@ export async function publishStorefrontPaymentSettingsAsAdministrator(
   const input = parseStrictBody(
     publishShape,
     body,
-    "Send expectedConfigVersion and expectedDraftRevision only.",
+    "Send expectedConfigVersion and expectedDraftRevision with an optional setup basis.",
   );
 
   return withTenantContext(db, tenantId, async (tx) => {
     const scope = await loadStorefrontScope(tx, tenantId, storefrontPublicId, true);
+    if (input.basis) await lockRouting(tx, scope.storefrontId, false);
     const binding = await readOperatorBinding(tx, tenantId, scope, env);
-    const { draft } = await loadSettingsRows(tx, tenantId, scope.storefrontId);
+    const { draft, published } = await loadSettingsRows(tx, tenantId, scope.storefrontId);
+    if (input.basis) {
+      assertSetupBasis(input.basis, binding.scope, binding.operator,
+        published?.configVersion ?? DEFAULT_CONFIG_VERSION,
+        await boundBranches(tx, tenantId, scope.storefrontId));
+    }
 
     if (
       !draft ||

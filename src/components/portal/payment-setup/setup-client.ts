@@ -52,8 +52,10 @@ function path(s: Selection) {
     encodeURIComponent(s.storefrontPublicId) + "/payment-settings";
 }
 
+type Snapshot = Pick<PaymentSetup, "current" | "draft" | "storefrontPublicId" | "publicPreview">;
+
 /** Never supply the panel with a mixed, stale or contradictory snapshot. */
-export function matchesSetup(s: PaymentReadinessSelection, data: PaymentSetup) {
+export function matchesSetup(s: PaymentReadinessSelection, data: Snapshot & { kind: string }) {
   const { current, publicPreview: preview, draft } = data;
   const { scope, operator, tenant } = current;
   const methods = preview.paymentMethods.available;
@@ -90,7 +92,7 @@ export async function loadSetup(s: Selection, signal: AbortSignal) {
   return data;
 }
 
-export function draftRequest(data: PaymentSetup, locationPublicId: string, tenant: TenantPaymentSettings) {
+export function draftRequest(data: Pick<PaymentSetup, "current" | "draft">, locationPublicId: string, tenant: TenantPaymentSettings) {
   const basis: SetupBasis = {
     configVersion: data.current.configVersion,
     routeVersion: data.current.operator.routeVersion ?? null,
@@ -126,4 +128,48 @@ export async function checkDesign(
     throw new SetupError("Reload the selected store before checking this draft.", 409);
   }
   return result;
+}
+
+/** The editor can only review card checkout, branding and two English copy fields. */
+export function reviewableDesign(tenant: TenantPaymentSettings) {
+  const { enabled, defaultMethod } = tenant.paymentMethods;
+  return enabled.length === 1 && enabled[0] === "card" && defaultMethod === "card" &&
+    Object.entries(tenant.checkoutCopy.overrides).every(([key, value]) =>
+      (key === "action.continueToPayment" || key === "status.succeeded.title") && value?.ar === undefined);
+}
+
+export async function publishDesign(s: Selection, data: Snapshot & { kind: string }, location: string, signal: AbortSignal) {
+  const { draft } = data;
+  if (!draft || !matchesSetup(s, data) || !reviewableDesign(draft.tenant) || !reviewableDesign(data.current.tenant)) {
+    throw new SetupError("Reload and review the saved design before publishing.", 409);
+  }
+  const { basis, expectedDraftRevision } = draftRequest(data, location, draft.tenant);
+  try {
+    const { paymentSettings: result } = await request<{
+      paymentSettings: Snapshot;
+    }>(
+      path(s) + "/publish", signal, "POST", { basis, expectedDraftRevision, expectedConfigVersion: draft.configVersion },
+    );
+    if (result.draft === null && result.current.state === "published" &&
+        result.current.configVersion === draft.configVersion &&
+        (result.current.operator.routeVersion ?? null) === basis.routeVersion &&
+        matchesSetup(s, { ...result, kind: "setup" })) return;
+  } catch (error) {
+    if (error instanceof SetupError && [400, 401, 403, 404, 409].includes(error.status)) throw error;
+  }
+  // A lost response can follow a committed write. Force a fresh read before another attempt.
+  throw new SetupError("Publication could not be confirmed. Reload the store to check the published version.", 409);
+}
+
+export async function checkServiceAccess(s: Selection, data: Pick<PaymentSetup, "current">, signal: AbortSignal) {
+  const result = await request<{
+    tenantPublicId: string; storefrontPublicId: string; routeVersion: number | null;
+    access: import("@/lib/payments-service/client").ManifestAccess;
+  }>(path(s) + "/setup/access", signal, "POST");
+  if (result.tenantPublicId !== s.tenantPublicId || result.storefrontPublicId !== s.storefrontPublicId ||
+      result.routeVersion !== (data.current.operator.routeVersion ?? null) ||
+      !["supported", "incompatible", "denied", "unavailable"].includes(result.access)) {
+    throw new SetupError("Reload the store before checking service access.", 409);
+  }
+  return result.access;
 }
