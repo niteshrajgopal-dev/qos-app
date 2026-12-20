@@ -2,10 +2,10 @@ import { NextResponse } from "next/server";
 
 import { CheckoutRefundError } from "@/lib/checkout/payment-refunds";
 import { StaffAuthorizationError } from "@/lib/staff/auth";
-import { StaffAuthError } from "@/lib/staff/session";
+import { StaffAuthError, staffPrivateCacheControl } from "@/lib/staff/session";
 import { mapTenantInactiveRouteError } from "@/lib/tenant/tenant-status";
 
-export function checkoutStaffErrorResponse(error: unknown) {
+function checkoutStaffErrorBody(error: unknown) {
   const tenantInactive = mapTenantInactiveRouteError(error);
   if (tenantInactive) {
     return NextResponse.json(tenantInactive.body, { status: tenantInactive.statusCode });
@@ -31,4 +31,12 @@ export function checkoutStaffErrorResponse(error: unknown) {
   }
 
   return NextResponse.json({ error: "Unexpected error." }, { status: 500 });
+}
+
+export function checkoutStaffErrorResponse(error: unknown) {
+  const response = checkoutStaffErrorBody(error);
+  for (const [name, value] of Object.entries(staffPrivateCacheControl())) {
+    response.headers.set(name, value);
+  }
+  return response;
 }

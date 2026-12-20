@@ -32,7 +32,7 @@ import { getAuthenticatedPaymentOutcome } from "@/lib/checkout/checkout-payment-
 import { issueAuthenticatedCheckoutQuote } from "@/lib/checkout/checkout-quote";
 import * as stripeProvider from "@/lib/checkout/stripe-provider";
 import { getCustomerAuth } from "@/lib/customer/auth-server";
-import { createPaymentsServiceClient, type PaymentsStatus } from "@/lib/payments-service/client";
+import { createPaymentsServiceClient } from "@/lib/payments-service/client";
 import type { PaymentsMerchantKey } from "@/lib/payments-service/config";
 import { signPaymentsEvent } from "@/lib/payments-service/event-signature";
 import {
