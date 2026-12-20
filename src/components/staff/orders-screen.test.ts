@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { createElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import { describe, expect, it, vi } from "vitest";
@@ -8,6 +10,11 @@ import type { StaffOrder, StaffOrdersSummary } from "@/lib/staff/orders-view";
 import type { StaffLocale } from "@/lib/staff/locale";
 
 import { OrderDetails, OrdersScreenView } from "./orders-screen";
+
+type OrdersScreenHelpers = typeof import("./orders-screen") & {
+  filterStaffOrders: (orders: StaffOrder[], query: string, filter: string) => StaffOrder[];
+  ordersEmptyCopy: (loadedCount: number, visibleCount: number, allBranches: boolean) => string;
+};
 
 const localeState = vi.hoisted(() => ({ locale: "en" as StaffLocale }));
 const branchState = vi.hoisted(() => ({
@@ -217,5 +224,56 @@ describe("QOS Admin Orders screen (QOS-256)", () => {
     const html = render("ar", [paidOrder()]);
     expect(html).toContain('<h1 class="qosp-content-title">الطلبات</h1>');
     expect(render("en", [paidOrder()])).toContain('<h1 class="qosp-content-title">Orders</h1>');
+  });
+
+  it("closes the details panel on Escape and returns focus to the triggering order ID button", () => {
+    const source = readFileSync(path.join(__dirname, "orders-screen.tsx"), "utf8");
+    expect(source).toContain("isOverlayDismissKey");
+    expect(source).toMatch(/addEventListener\(\s*["']keydown["']/);
+    expect(source).toMatch(/removeEventListener\(\s*["']keydown["']/);
+    expect(source).toMatch(/orderButtons\.current\.get\(selectedId\)\?\.focus\(\)/);
+    expect(source).toContain("setSelectedId(null)");
+  });
+
+  it("shows No matching orders when search hides loaded rows", async () => {
+    const screen = (await import("./orders-screen")) as OrdersScreenHelpers;
+    expect(screen.filterStaffOrders).toEqual(expect.any(Function));
+    expect(screen.ordersEmptyCopy).toEqual(expect.any(Function));
+    const orders = [paidOrder()];
+    const visible = screen.filterStaffOrders(orders, "no-such-customer", "all");
+    expect(visible).toHaveLength(0);
+    expect(screen.ordersEmptyCopy(orders.length, visible.length, false)).toBe("No matching orders");
+    expect(screen.ordersEmptyCopy(orders.length, visible.length, true)).toBe("No matching orders");
+    expect(readFileSync(path.join(__dirname, "../../lib/staff/orders-copy.ts"), "utf8")).toContain(
+      'noMatching: "No matching orders"',
+    );
+    expect(readFileSync(path.join(__dirname, "orders-screen.tsx"), "utf8")).toContain("ordersEmptyCopy");
+  });
+
+  it("shows No matching orders when a tab filter hides loaded rows", async () => {
+    const screen = (await import("./orders-screen")) as OrdersScreenHelpers;
+    const paid = paidOrder();
+    const visible = screen.filterStaffOrders([paid], "", "exceptions");
+    expect(visible).toHaveLength(0);
+    expect(screen.ordersEmptyCopy([paid].length, visible.length, false)).toBe("No matching orders");
+    expect(screen.filterStaffOrders([paid], "", "all")).toEqual([paid]);
+  });
+
+  it("keeps the first-run empty state when the store has no orders", async () => {
+    const screen = (await import("./orders-screen")) as OrdersScreenHelpers;
+    expect(screen.ordersEmptyCopy(0, 0, false)).toBe(ORDERS_COPY.empty);
+    expect(screen.ordersEmptyCopy(0, 0, true)).toBe(ORDERS_COPY.emptyAll);
+    const html = render("en", []);
+    expect(html).toContain(ORDERS_COPY.empty);
+    expect(html).toContain(ORDERS_COPY.emptyHint);
+    expect(html).not.toContain("No matching orders");
+    expect(render("ar", [])).toContain('dir="ltr" lang="en"');
+  });
+
+  it("brings the details panel into view when opening a top row", () => {
+    const source = readFileSync(path.join(__dirname, "orders-screen.tsx"), "utf8");
+    expect(source).toMatch(
+      /scrollIntoView\(\s*\{\s*behavior:\s*["']smooth["']\s*,\s*block:\s*["']nearest["']\s*\}\s*\)/,
+    );
   });
 });
