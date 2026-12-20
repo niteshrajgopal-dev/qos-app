@@ -9,6 +9,8 @@ import {
   storefronts,
   tenants,
 } from "@/db/schema";
+import type { ActiveStaffMembership } from "@/lib/staff/auth";
+import { listAuthoritativeOrders } from "@/lib/staff/orders";
 import { withTenantContext } from "@/lib/tenant/context";
 
 export {
@@ -16,28 +18,22 @@ export {
   staffStripeIntegrationView,
 } from "@/lib/staff/workspace-view";
 
-export async function listStaffOrders(db: DbClient, tenantId: string) {
-  return withTenantContext(db, tenantId, async (tx) => {
-    return tx
-      .select({
-        publicId: storefrontCheckoutPaymentAttempts.publicId,
-        status: storefrontCheckoutPaymentAttempts.status,
-        amountMinor: storefrontCheckoutPaymentAttempts.amountMinor,
-        currency: storefrontCheckoutPaymentAttempts.currency,
-        provider: storefrontCheckoutPaymentAttempts.provider,
-        createdAt: storefrontCheckoutPaymentAttempts.createdAt,
-        customerEmail: customerAuthUsers.email,
-        customerName: customerAuthUsers.name,
-      })
-      .from(storefrontCheckoutPaymentAttempts)
-      .innerJoin(
-        customerAuthUsers,
-        eq(customerAuthUsers.id, storefrontCheckoutPaymentAttempts.customerUserId),
-      )
-      .where(eq(storefrontCheckoutPaymentAttempts.tenantId, tenantId))
-      .orderBy(desc(storefrontCheckoutPaymentAttempts.createdAt))
-      .limit(50);
-  });
+export async function listStaffOrders(
+  db: DbClient,
+  tenantId: string,
+  membership: ActiveStaffMembership,
+) {
+  const { orders } = await listAuthoritativeOrders(db, tenantId, membership, null);
+  return orders.map((order) => ({
+    publicId: order.paymentAttemptPublicId,
+    status: order.paymentStatus,
+    amountMinor: order.amountMinor,
+    currency: order.currency,
+    provider: order.processingOwner === "payments_service" ? "payments" : "stripe",
+    createdAt: order.createdAt,
+    customerEmail: order.customerEmail,
+    customerName: order.customerName,
+  }));
 }
 
 export async function listStaffCustomers(db: DbClient, tenantId: string) {

@@ -25,12 +25,12 @@ export async function GET(request: Request, context: RouteContext) {
   try {
     const { tenantId } = await context.params;
     const identity = await requireStaffIdentity(request);
-    await requireActiveStaffMembership(db, tenantId, identity.subject);
+    const membership = await requireActiveStaffMembership(db, tenantId, identity.subject);
 
     const section = new URL(request.url).searchParams.get("section");
 
     if (section === "orders") {
-      return NextResponse.json({ orders: await listStaffOrders(db, tenantId) });
+      return NextResponse.json({ orders: await listStaffOrders(db, tenantId, membership) });
     }
 
     if (section === "customers") {

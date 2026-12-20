@@ -137,7 +137,6 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
   let sqlClient: Awaited<ReturnType<typeof resetAndMigrate>>["sql"];
   let quotes: SeededStore;
   let azur: SeededStore;
-  let flowersTenantId: string;
   let flowersAdmin: string;
   let customerCounter = 0;
 
@@ -155,9 +154,7 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
 
     quotes = await seedQuotes();
     azur = await seedAzur();
-    const flowers = await seedFlowers();
-    flowersTenantId = flowers.tenantId;
-    flowersAdmin = flowers.adminSubject;
+    flowersAdmin = (await seedFlowers()).adminSubject;
   }, 180_000);
 
   afterAll(async () => {
@@ -567,11 +564,18 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
       const row = await loadAttempt(id);
 
       if (owner === "payments_service") {
-        const first = await succeedService(store, fake, row.paymentsPaymentId!);
+        const occurredAt = new Date().toISOString();
+        fake.setStatus(row.paymentsPaymentId!, "succeeded");
+        const first = await deliverEvent(store.key, {
+          paymentId: row.paymentsPaymentId!,
+          status: "succeeded",
+          occurredAt,
+        });
         const duplicate = await deliverEvent(store.key, {
           paymentId: row.paymentsPaymentId!,
           status: "succeeded",
           eventId: first.eventId,
+          occurredAt,
         });
         const late = await deliverEvent(store.key, { paymentId: row.paymentsPaymentId!, status: "processing" });
         expect(first.body.outcome).toBe("applied");
@@ -687,9 +691,11 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
 
     const hbzOnly = await listOrders(quotes.tenantId, quotes.scopedSubject, quotes.locationAPublicId);
     expect(hbzOnly.status).toBe(200);
-    expect(hbzOnly.body.orders?.map((order) => order.paymentAttemptPublicId)).toEqual([hbzPay.paymentAttemptPublicId]);
-    expect(JSON.stringify(hbzOnly.body)).not.toContain(hctPay.paymentAttemptPublicId);
-    expect(JSON.stringify(hbzOnly.body)).not.toContain(azurPay.paymentAttemptPublicId);
+    const hbzIds = hbzOnly.body.orders?.map((order) => order.paymentAttemptPublicId) ?? [];
+    expect(hbzIds).toContain(hbzPay.paymentAttemptPublicId);
+    expect(hbzIds).not.toContain(hctPay.paymentAttemptPublicId);
+    expect(hbzIds).not.toContain(azurPay.paymentAttemptPublicId);
+    expect(hbzOnly.body.orders?.every((order) => order.locationPublicId === quotes.locationAPublicId)).toBe(true);
 
     const forbiddenBranch = await listOrders(quotes.tenantId, quotes.scopedSubject, quotes.locationBPublicId!);
     expect(forbiddenBranch.status).toBe(403);

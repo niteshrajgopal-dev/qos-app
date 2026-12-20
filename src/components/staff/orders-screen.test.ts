@@ -4,34 +4,54 @@ import { describe, expect, it, vi } from "vitest";
 
 import type { PortalShellState } from "@/components/portal/portal-shell-context";
 import { ORDERS_COPY } from "@/lib/staff/orders-copy";
-import type { StaffOrder } from "@/lib/staff/orders";
+import type { StaffOrder } from "@/lib/staff/orders-view";
 import type { StaffLocale } from "@/lib/staff/locale";
 
 import { OrdersScreenView } from "./orders-screen";
 
 const localeState = vi.hoisted(() => ({ locale: "en" as StaffLocale }));
-
-vi.mock("@/components/staff/StaffLocaleProvider", () => ({
-  useStaffLocale: () => ({ locale: localeState.locale, setLocale: () => undefined }),
-}));
-
-const branch: PortalShellState["branch"] = {
-  status: "ready",
+const branchState = vi.hoisted(() => ({
+  status: "ready" as const,
   selection: "loc_quotes_hbz",
   branches: [
     {
       publicId: "loc_quotes_hbz",
       name: "HBZ Stadium",
-      status: "active",
+      status: "active" as const,
       timezone: "Asia/Dubai",
       currency: "AED",
     },
   ],
   allBranchesAllowed: true,
   baseCurrency: "AED",
-  role: "administrator",
-  requestedBusinessLabels: [],
-};
+  role: "administrator" as const,
+  requestedBusinessLabels: [] as PortalShellState["branch"]["requestedBusinessLabels"],
+}));
+
+vi.mock("@/components/staff/StaffLocaleProvider", () => ({
+  useStaffLocale: () => ({ locale: localeState.locale, setLocale: () => undefined }),
+}));
+
+vi.mock("@/components/portal/portal-shell-context", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@/components/portal/portal-shell-context")>();
+  return {
+    ...actual,
+    usePortalShell: () => ({
+      tenantId: "tenant-quotes",
+      tenantPublicId: "ten_quotes_dev",
+      tenantName: "Quotes",
+      personName: "Jamie",
+      roleLabel: "Administrator",
+      motion: false,
+      toggleMotion: () => undefined,
+      branch: branchState,
+      requestBranchChange: () => undefined,
+      registerUnsavedWork: () => () => undefined,
+    }),
+  };
+});
+
+const branch = branchState;
 
 function paidOrder(): StaffOrder {
   return {
@@ -63,7 +83,6 @@ function render(locale: StaffLocale, orders: StaffOrder[] | null, error: string 
   localeState.locale = locale;
   return renderToStaticMarkup(
     createElement(OrdersScreenView, {
-      tenantName: "Quotes",
       branch,
       orders,
       error,
