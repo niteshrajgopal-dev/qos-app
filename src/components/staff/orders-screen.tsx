@@ -23,8 +23,9 @@ import {
   type StaffOrderException,
   type StaffOrdersSummary,
 } from "@/lib/staff/orders-view";
-import { formatMinorCurrency } from "@/lib/staff/workspace-view";
 import { staffUiCopy } from "@/lib/staff/locale";
+import { isOverlayDismissKey } from "@/lib/staff/overlay";
+import { formatMinorCurrency } from "@/lib/staff/workspace-view";
 
 function En({ children }: { children: ReactNode }) {
   return (
@@ -95,6 +96,20 @@ function matchesQuery(order: StaffOrder, query: string) {
     .join(" ")
     .toLocaleLowerCase()
     .includes(needle);
+}
+
+export function filterStaffOrders(orders: StaffOrder[], query: string, filter: string) {
+  return orders.filter((order) => {
+    if (!matchesQuery(order, query)) return false;
+    if (filter === "paid") return isPaidOrder(order);
+    if (filter === "exceptions") return isExceptionOrder(order);
+    return true;
+  });
+}
+
+export function ordersEmptyCopy(loadedCount: number, visibleCount: number, allBranches: boolean) {
+  if (loadedCount > 0 && visibleCount === 0) return ORDERS_COPY.noMatching;
+  return allBranches ? ORDERS_COPY.emptyAll : ORDERS_COPY.empty;
 }
 
 type OrdersPageBody = {
@@ -225,15 +240,10 @@ export function OrdersScreenView({
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
-  const visible = useMemo(() => {
-    const rows = orders ?? [];
-    return rows.filter((order) => {
-      if (!matchesQuery(order, query)) return false;
-      if (filter === "paid") return isPaidOrder(order);
-      if (filter === "exceptions") return isExceptionOrder(order);
-      return true;
-    });
-  }, [filter, orders, query]);
+  const visible = useMemo(
+    () => filterStaffOrders(orders ?? [], query, filter),
+    [filter, orders, query],
+  );
 
   const selected = visible.find((order) => order.paymentAttemptPublicId === selectedId) ?? null;
   const orderButtons = useRef(new Map<string, HTMLButtonElement>());
@@ -340,11 +350,13 @@ export function OrdersScreenView({
               {visible.length === 0 ? (
                 <div className="qosp-panel-body">
                   <PortalNotice tone="info">
-                    <En>{allBranches ? ORDERS_COPY.emptyAll : ORDERS_COPY.empty}</En>
+                    <En>{ordersEmptyCopy(orders.length, visible.length, allBranches)}</En>
                   </PortalNotice>
-                  <p className="qosp-meta-line">
-                    <En>{ORDERS_COPY.emptyHint}</En>
-                  </p>
+                  {orders.length === 0 ? (
+                    <p className="qosp-meta-line">
+                      <En>{ORDERS_COPY.emptyHint}</En>
+                    </p>
+                  ) : null}
                 </div>
               ) : (
                 <div className="qos-table-wrap qosp-panel-body">
@@ -470,9 +482,19 @@ export function OrderDetails({ order, onClose }: { order: StaffOrder; onClose: (
   useEffect(() => {
     const element = panel.current;
     if (!element) return;
-    element.scrollIntoView({ block: "nearest" });
+    element.scrollIntoView({ behavior: "smooth", block: "nearest" });
     element.focus({ preventScroll: true });
   }, [order.paymentAttemptPublicId]);
+
+  useEffect(() => {
+    function onKeyDown(event: KeyboardEvent) {
+      if (!isOverlayDismissKey(event.key)) return;
+      event.preventDefault();
+      onClose();
+    }
+    document.addEventListener("keydown", onKeyDown);
+    return () => document.removeEventListener("keydown", onKeyDown);
+  }, [onClose]);
 
   return (
     <section

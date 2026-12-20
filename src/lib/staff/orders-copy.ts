@@ -8,6 +8,7 @@ export const ORDERS_COPY = {
   empty: "No checkout orders for this branch yet.",
   emptyAll: "No checkout orders in any branch yet.",
   emptyHint: "Paid sandbox checkouts appear here once they settle.",
+  noMatching: "No matching orders",
   loadError: "Unable to load orders.",
   loading: "Loading orders…",
   noBranch: "Your membership has no branch yet, so there are no orders to show.",
