@@ -9,10 +9,10 @@ import type { PaymentPreview, PaymentSetup } from "@/lib/payments-settings/setup
 import { CheckoutDesign } from "./CheckoutDesign";
 import { Changes, RouteDetails } from "./RouteDetails";
 import { SetupPreview } from "./SetupPreview";
-import { checkDesign, draftRequest, errorState, publishDesign, reviewableDesign, saveDesign, SetupError, type Selection, type Store } from "./setup-client";
+import { checkDesign, checkServiceAccess, draftRequest, errorState, publishDesign, reviewableDesign, saveDesign, SetupError, type Selection, type Store } from "./setup-client";
 import styles from "./setup.module.css";
 
-type Action = PaymentPreview["action"] | "save" | "publish";
+type Action = PaymentPreview["action"] | "save" | "publish" | "access";
 
 type EditorProps = {
   selection: Selection;
@@ -43,6 +43,7 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
   const [routes, setRoutes] = useState(!enabled);
   const [busy, setBusy] = useState<Action>();
   const [problem, setProblem] = useState<SetupError>();
+  const [accessResult, setAccessResult] = useState<Awaited<ReturnType<typeof checkServiceAccess>>>();
   const [result, setResult] = useState<PaymentPreview>();
   const active = useRef<AbortController | null>(null);
   const feedback = useRef<HTMLDivElement>(null);
@@ -70,6 +71,7 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
 
   function clearPreview() {
     setResult(undefined);
+    setAccessResult(undefined);
     if (problem?.status !== 409) setProblem(undefined);
   }
 
@@ -85,7 +87,10 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
     clearPreview();
     const input = draftRequest(data, location, tenant);
     try {
-      if (action === "publish") {
+      if (action === "access") {
+        const access = await checkServiceAccess(selection, data, controller.signal);
+        if (!controller.signal.aborted) setAccessResult(access);
+      } else if (action === "publish") {
         if (!draft) return;
         await publishDesign(selection, data, location, controller.signal);
         if (!controller.signal.aborted) reload(draft.configVersion);
@@ -163,7 +168,7 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
       <fieldset disabled={!!busy || !enabled} className={styles.fields}>
         <legend className={styles.sr}>{routes ? "Payment routing" : "Checkout appearance"}</legend>
         {routes
-          ? <RouteDetails {...{ data, selection, urls }} update={next => { setUrls(next); clearPreview(); }}
+          ? <RouteDetails {...{ data, selection, urls, accessResult }} update={next => { setUrls(next); clearPreview(); }}
               review={submit} canReview={canSubmit} />
           : <CheckoutDesign {...{ data, tenant }} storeName={store.internalName}
               update={next => { setTenant(next); clearPreview(); }} />}
@@ -182,7 +187,7 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
       {draft && !dirty && !pathsChanged && !busy && !result && !problem && (
         <PortalNotice>Check sandbox setup to review this saved draft for publication across all branches.</PortalNotice>
       )}
-      {busy && <PortalNotice>{busy === "publish" ? "Publishing checkout design…" : busy === "save" ? "Saving design…" : "Checking sandbox configuration…"}</PortalNotice>}
+      {busy && <PortalNotice>{busy === "access" ? "Checking Payments read access…" : busy === "publish" ? "Publishing checkout design…" : busy === "save" ? "Saving design…" : "Checking sandbox configuration…"}</PortalNotice>}
       {problem && <div ref={feedback} tabIndex={-1} role="alert"><PortalNotice tone="error">{problem.message}</PortalNotice></div>}
       {result && <div ref={feedback} tabIndex={-1}>
         <SetupPreview

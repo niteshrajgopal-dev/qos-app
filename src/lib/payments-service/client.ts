@@ -308,13 +308,9 @@ function disabledGateReason(body: unknown) {
   return null;
 }
 
-export function createPaymentsServiceClient(
-  config: PaymentsServiceApiConfig,
-  deps: {
-    getToken?: PaymentsTokenProvider;
-    fetch?: typeof fetch;
-  } = {},
-): PaymentsServiceClient {
+type PaymentsDependencies = { getToken?: PaymentsTokenProvider; fetch?: typeof fetch };
+
+function transport(config: PaymentsServiceApiConfig, deps: PaymentsDependencies) {
   const getToken = deps.getToken ?? createManagedIdentityTokenProvider();
   const request = deps.fetch ?? fetch;
 
@@ -361,6 +357,44 @@ export function createPaymentsServiceClient(
     });
   }
 
+  return { authorize, send };
+}
+
+export type ManifestAccess = "unavailable" | "denied" | "incompatible" | "supported";
+
+// A manifest describes adapter capabilities only. It cannot establish merchant entitlement.
+export async function checkSandboxManifest(
+  config: PaymentsServiceApiConfig, deps: PaymentsDependencies = {},
+): Promise<ManifestAccess> {
+  const { authorize, send } = transport(config, deps);
+  const auth = await authorize("Payments.Read");
+  if (auth.kind !== "ok") return auth.reason === "token_unavailable" ? "unavailable" : "denied";
+  try {
+    const response = await send("GET", "/v1/provider-manifests/stripe", auth.token);
+    if (response.status === 401 || response.status === 403) return "denied";
+    if (response.status !== 200) return "unavailable";
+    const manifest = await response.json();
+    if (manifest?.contract !== "payments.provider-manifest" || manifest.contract_version !== "1" ||
+        manifest.provider !== "stripe" || !Number.isSafeInteger(manifest.manifest_version) ||
+        manifest.manifest_version < 1) return "unavailable";
+    return manifest.status === "sandbox_enabled" && Array.isArray(manifest.modes) &&
+      manifest.modes.includes("sandbox") && manifest.operations?.initiate === "supported" &&
+      manifest.capabilities?.hosted_redirect === "supported" &&
+      manifest.methods?.confirmation === "confirmed" && Array.isArray(manifest.methods.values) &&
+      manifest.methods.values.includes("card") && manifest.currencies?.confirmation === "confirmed" &&
+      Array.isArray(manifest.currencies.values) &&
+      manifest.currencies.values.some((item: { code?: unknown; exponent?: unknown } | null) =>
+        item?.code === "AED" && item.exponent === 2) ? "supported" : "incompatible";
+  } catch {
+    return "unavailable";
+  }
+}
+
+export function createPaymentsServiceClient(
+  config: PaymentsServiceApiConfig,
+  deps: PaymentsDependencies = {},
+): PaymentsServiceClient {
+  const { authorize, send } = transport(config, deps);
   return {
     async createPaymentIntent(input) {
       if (

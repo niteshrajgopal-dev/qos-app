@@ -32,6 +32,10 @@ npm test -- src/lib/payments-settings src/components/portal/payment-setup src/co
 6. Select **Preview rollback**. The result shows the current processor and proposed legacy QOS processor for new orders in this store. A missing legacy configuration produces a warning. The public design preview keeps the current binding. The runner then supplies a separate rolled-back fixture. Use **Preview activation** there to inspect the reverse change. Neither operation writes a route.
 7. Try saving after a second administrator changes a revision. A conflict requires reloading. Switch to another store while a read is pending. Previous editor and history details disappear. Return to the first store and verify the late response cannot replace the current view. Simulated loss of access removes all payment details.
 
+## Verify the service identity
+
+Under **Route & readiness**, select **Check Payments read access**. Only an authorized administrator can request this diagnostic. QOS uses its own Microsoft Entra token to read the Stripe adapter manifest through Payments.Read. The fixture supplies a simulated response. The deployed check sends no merchant data and never initiates a payment. A successful read confirms access to the manifest only. The panel separately reports whether the adapter advertises hosted AED card checkout in sandbox. Merchant entitlement and provider credentials need independent verification.
+
 ## Publish a checkout design
 
 After **Save design draft**, run **Check sandbox setup** with no unsaved changes. Review the store and draft revision. Use Tab to reach **Publish checkout design**, then press Enter. The fixture runner dismisses the confirmation. Confirming in the portal publishes the saved design for the entire storefront. It leaves the payment route, provider account, destinations and existing attempts unchanged.

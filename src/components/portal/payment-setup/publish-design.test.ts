@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fixturePayload, fixtureSelection } from "../payment-readiness/fixtures";
-import { publishDesign, reviewableDesign } from "./setup-client";
+import { checkServiceAccess, publishDesign, reviewableDesign } from "./setup-client";
 
 afterEach(() => { vi.unstubAllGlobals(); });
 
@@ -44,6 +44,18 @@ describe("saved payment design publication", () => {
     vi.stubGlobal("fetch", request);
     for (let i = 0; i < 3; i++) await expect(send()).rejects.toMatchObject({ status: 409 });
     expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it("rejects an access result for a different store or route", async () => {
+    const { data } = fixture("azur");
+    const selection = { tenantId: "tenant-1", ...fixtureSelection("azur") };
+    const request = vi.fn().mockResolvedValueOnce(Response.json({
+      ...fixtureSelection("quotes"), access: "supported", routeVersion: null,
+    })).mockResolvedValueOnce(Response.json({ ...selection, access: "supported", routeVersion: 99 }));
+    vi.stubGlobal("fetch", request);
+    for (let i = 0; i < 2; i++) {
+      await expect(checkServiceAccess(selection, data, new AbortController().signal)).rejects.toMatchObject({ status: 409 });
+    }
   });
 
   it("blocks settings the editor cannot display", async () => {

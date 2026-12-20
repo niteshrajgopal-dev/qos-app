@@ -11,22 +11,24 @@ export function ownerLabel(owner: "legacy_qos" | "payments_service") {
   return owner === "legacy_qos" ? "Legacy QOS" : "Payments";
 }
 
-export function RouteDetails({ selection, data, urls, update, review, canReview }: {
+export function RouteDetails({ selection, data, urls, update, review, canReview, accessResult }: {
   selection: PaymentReadinessSelection;
   data: PaymentSetup;
   urls: Destinations;
   update: (next: Destinations) => void;
   canReview: boolean;
-  review: (action: PaymentPreview["action"]) => void;
+  accessResult?: import("@/lib/payments-service/client").ManifestAccess;
+  review: (action: PaymentPreview["action"] | "access") => void;
 }) {
   const { locale } = useStaffLocale();
   const { current, connection, publicPreview } = data;
   const op = current.operator;
   const rollback = op.processingOwner === "payments_service";
+  const readVerified = accessResult === "supported" || accessResult === "incompatible";
   const facts = [
     ["QOS service", connection.serviceName ?? "QOS API"],
     ["Configured client ID", connection.serviceIdentity ?? "Default Azure credential"],
-    ["Service identity", "Microsoft Entra · access unverified"],
+    ["Service identity", readVerified ? "Microsoft Entra · manifest read verified" : "Microsoft Entra · access unverified"],
     ["Application ID", connection.applicationId],
     ["Merchant", op.merchantReference],
     ["Provider account", op.providerAccountId],
@@ -60,7 +62,7 @@ export function RouteDetails({ selection, data, urls, update, review, canReview 
             disabled={!canReview} onClick={() => review(rollback ? "rollback" : "activate")}>
             {rollback ? "Preview rollback" : "Preview activation"}
           </button>
-          <PortalNotice>Publishing and switching new orders require Payments Studio approval. Previews leave the current route unchanged.</PortalNotice>
+          <PortalNotice>Publishing a route and switching new orders require Payments Studio approval. Previews leave the current route unchanged.</PortalNotice>
         </PortalPanel>
         <PortalPanel className={styles.card}>
           <h2 className="qosp-panel-title">Connection</h2>
@@ -70,6 +72,16 @@ export function RouteDetails({ selection, data, urls, update, review, canReview 
               <div key={label}><dt>{label}</dt><dd dir="ltr">{value ?? "Not recorded"}</dd></div>
             ))}
           </dl>
+          <button type="button" className="qos-btn" data-variant="secondary"
+            disabled={!canReview || !connection.applicationMatches || !op.providerAccountId}
+            onClick={() => review("access")}>Check Payments read access</button>
+          <p className={styles.hint}>Reads the Payments adapter manifest. Merchant permissions and Stripe credentials remain unverified.</p>
+          <div role="status">
+            {accessResult === "supported" && "Payments reports sandbox support for hosted AED card checkout."}
+            {accessResult === "incompatible" && "The adapter does not confirm hosted AED card checkout. Review sandbox capabilities in Payments Studio."}
+            {accessResult === "denied" && "Access denied. Ask the operator to check the QOS identity and Payments.Read role."}
+            {accessResult === "unavailable" && "Could not verify access. Check the service identity and Payments API availability."}
+          </div>
           {!op.providerAccountId && <PortalNotice tone="warning">Ask the operator to confirm the provider account in Payments Studio.</PortalNotice>}
           {!connection.applicationMatches && <PortalNotice tone="warning">Ask the operator to verify the Payments application and redirect.</PortalNotice>}
           {!connection.inboxConfigured && <PortalNotice tone="warning">Configure the signing key for the shared inbox.</PortalNotice>}

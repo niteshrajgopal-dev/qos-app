@@ -119,6 +119,10 @@ async function walkthrough(key, width, locale) {
       for (const branch of view.publicPreview.locations) branch.processingOwner = "legacy_qos";
       return send(view);
     }
+    if (path === endpoint + "setup/access" && req.method() === "POST") {
+      assert.equal(req.postData(), null);
+      return send({ ...scope, routeVersion: 3, access: "supported" });
+    }
     calls.push([req.method(), path]);
     if (path === endpoint + "draft" && req.method() === "PUT") {
       const v = req.postDataJSON();
@@ -210,6 +214,9 @@ async function walkthrough(key, width, locale) {
     assert.equal(await publish.count(), 0);
     await btn("Restore approved URLs").click();
     assert.equal(await returnUrl.inputValue(), approved);
+    await btn("Check Payments read access").click();
+    await page.getByText("Microsoft Entra · manifest read verified").waitFor();
+    await page.getByText("Provider access not verified", { exact: true }).first().waitFor();
     await btn("Preview rollback").focus();
     await page.keyboard.press("Enter");
     await page.getByRole("heading", { name: "Rollback preview" }).waitFor();

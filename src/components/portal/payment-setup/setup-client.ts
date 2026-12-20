@@ -160,3 +160,16 @@ export async function publishDesign(s: Selection, data: Snapshot & { kind: strin
   // A lost response can follow a committed write. Force a fresh read before another attempt.
   throw new SetupError("Publication could not be confirmed. Reload the store to check the published version.", 409);
 }
+
+export async function checkServiceAccess(s: Selection, data: Pick<PaymentSetup, "current">, signal: AbortSignal) {
+  const result = await request<{
+    tenantPublicId: string; storefrontPublicId: string; routeVersion: number | null;
+    access: import("@/lib/payments-service/client").ManifestAccess;
+  }>(path(s) + "/setup/access", signal, "POST");
+  if (result.tenantPublicId !== s.tenantPublicId || result.storefrontPublicId !== s.storefrontPublicId ||
+      result.routeVersion !== (data.current.operator.routeVersion ?? null) ||
+      !["supported", "incompatible", "denied", "unavailable"].includes(result.access)) {
+    throw new SetupError("Reload the store before checking service access.", 409);
+  }
+  return result.access;
+}
