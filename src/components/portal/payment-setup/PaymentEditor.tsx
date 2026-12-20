@@ -12,7 +12,7 @@ import { SetupPreview } from "./SetupPreview";
 import { checkDesign, checkServiceAccess, draftRequest, errorState, publishDesign, reviewableDesign, saveDesign, SetupError, type Selection, type Store } from "./setup-client";
 import styles from "./setup.module.css";
 
-type Action = PaymentPreview["action"] | "save" | "publish" | "access";
+type Action = PaymentPreview["action"] | "save" | "publish" | "access" | "provider";
 
 type EditorProps = {
   selection: Selection;
@@ -87,8 +87,8 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
     clearPreview();
     const input = draftRequest(data, location, tenant);
     try {
-      if (action === "access") {
-        const access = await checkServiceAccess(selection, data, controller.signal);
+      if (action === "access" || action === "provider") {
+        const access = await checkServiceAccess(selection, data, controller.signal, action === "provider");
         if (!controller.signal.aborted) setAccessResult(access);
       } else if (action === "publish") {
         if (!draft) return;
@@ -187,7 +187,7 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
       {draft && !dirty && !pathsChanged && !busy && !result && !problem && (
         <PortalNotice>Check sandbox setup to review this saved draft for publication across all branches.</PortalNotice>
       )}
-      {busy && <PortalNotice>{busy === "access" ? "Checking Payments read access…" : busy === "publish" ? "Publishing checkout design…" : busy === "save" ? "Saving design…" : "Checking sandbox configuration…"}</PortalNotice>}
+      {busy && <PortalNotice>{busy === "provider" ? "Checking Stripe sandbox read access…" : busy === "access" ? "Checking Payments read access…" : busy === "publish" ? "Publishing checkout design…" : busy === "save" ? "Saving design…" : "Checking sandbox configuration…"}</PortalNotice>}
       {problem && <div ref={feedback} tabIndex={-1} role="alert"><PortalNotice tone="error">{problem.message}</PortalNotice></div>}
       {result && <div ref={feedback} tabIndex={-1}>
         <SetupPreview

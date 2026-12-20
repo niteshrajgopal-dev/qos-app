@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { checkSandboxManifest, checkMerchantCard } from "./client";
+import { checkStripeSandboxRead, checkSandboxManifest, checkMerchantCard } from "./client";
 
 const config = {
   mode: "sandbox" as const, baseUrl: "https://payments.example.test", tokenScope: "api://payments/.default",
@@ -73,5 +73,30 @@ describe("merchant-scoped AED card discovery", () => {
     expect(await checkMerchantCard(config, null, { getToken, fetch })).toBe("unavailable");
     expect(await checkMerchantCard(config, "fixture", { getToken: async () => "invalid", fetch })).toBe("denied");
     expect(fetch).not.toHaveBeenCalled();
+  });
+});
+
+describe("explicit Stripe sandbox read", () => {
+  const binding = {
+    merchantReference: "cafe", merchantId: "16d67491-bec3-488c-b582-6617d5160443",
+    providerAccountId: "16d67491-bec3-488c-b582-6617d5160444",
+  };
+  it("uses only the authorized account and sends one fixed request", async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValue(Response.json({ access: "verified" }));
+    expect(await checkStripeSandboxRead(config, binding, { getToken, fetch })).toBe("verified");
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(String(fetch.mock.calls[0][0])).toBe(config.baseUrl + "/v1/payment-methods/check-access");
+    expect(fetch.mock.calls[0][1]).toMatchObject({ method: "POST", redirect: "manual", cache: "no-store" });
+    expect(JSON.parse(String(fetch.mock.calls[0][1]?.body))).toEqual({
+      merchant_id: "cafe", expected_merchant_id: binding.merchantId, expected_provider_account_id: binding.providerAccountId,
+      provider: "stripe", currency: "AED",
+    });
+  });
+  it("requires the read role and both IDs and rejects ambiguous responses", async () => {
+    const fetch = vi.fn().mockResolvedValue(Response.json({ access: "verified", extra: true }));
+    expect(await checkStripeSandboxRead(config, { ...binding, merchantId: null }, { getToken, fetch })).toBe("unavailable");
+    expect(await checkStripeSandboxRead(config, binding, { getToken: async () => "invalid", fetch })).toBe("denied");
+    expect(fetch).not.toHaveBeenCalled();
+    expect(await checkStripeSandboxRead(config, binding, { getToken, fetch })).toBe("unavailable");
   });
 });

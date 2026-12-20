@@ -23,9 +23,9 @@ export function errorState(error: unknown): SetupStatus {
   return "unavailable";
 }
 
-async function request<T>(path: string, signal: AbortSignal, method = "GET", body?: unknown): Promise<T> {
+async function request<T>(path: string, signal: AbortSignal, method = "GET", body?: unknown, headers?: HeadersInit): Promise<T> {
   const response = await staffApiFetch(path, {
-    signal, cache: "no-store", method, body: body === undefined ? undefined : JSON.stringify(body),
+    signal, cache: "no-store", method, headers, body: body === undefined ? undefined : JSON.stringify(body),
   });
   const result = await response.json().catch(() => null);
   if (!response.ok || !result) {
@@ -161,18 +161,23 @@ export async function publishDesign(s: Selection, data: Snapshot & { kind: strin
   throw new SetupError("Publication could not be confirmed. Reload the store to check the published version.", 409);
 }
 
-export async function checkServiceAccess(s: Selection, data: Pick<PaymentSetup, "current">, signal: AbortSignal) {
+export async function checkServiceAccess(s: Selection, data: Pick<PaymentSetup, "current">, signal: AbortSignal, probe = false) {
   const result = await request<{
     tenantPublicId: string; storefrontPublicId: string; routeVersion: number | null;
     access: import("@/lib/payments-service/client").ManifestAccess;
     merchantCard: import("@/lib/payments-service/client").MerchantCardAccess;
-  }>(path(s) + "/setup/access", signal, "POST");
+    stripeRead?: import("@/lib/payments-service/client").StripeRead;
+  }>(path(s) + "/setup/access", signal, "POST", undefined,
+    probe ? { "X-QOS-Stripe-Read": String(data.current.operator.routeVersion ?? null) } : undefined);
   if (result.tenantPublicId !== s.tenantPublicId || result.storefrontPublicId !== s.storefrontPublicId ||
       result.routeVersion !== (data.current.operator.routeVersion ?? null) ||
+      (probe ? !result.stripeRead || !["verified", "unverified", "denied", "unavailable"].includes(result.stripeRead)
+        : result.stripeRead !== undefined) ||
+      (result.stripeRead && result.stripeRead !== "unavailable" && result.merchantCard !== "enabled") ||
       !["enabled", "disabled", "denied", "unavailable"].includes(result.merchantCard) ||
       (result.access !== "supported" && result.merchantCard !== "unavailable") ||
       !["supported", "incompatible", "denied", "unavailable"].includes(result.access)) {
     throw new SetupError("Reload the store before checking service access.", 409);
   }
-  return { access: result.access, merchantCard: result.merchantCard };
+  return { access: result.access, merchantCard: result.merchantCard, stripeRead: result.stripeRead };
 }

@@ -72,6 +72,23 @@ describe("saved payment design publication", () => {
     await expect(check()).resolves.toEqual({ access: "supported", merchantCard: "disabled" });
   });
 
+  it("requires an explicit request and consistent service and merchant results for Stripe", async () => {
+    const { data } = fixture("azur");
+    const selection = { tenantId: "tenant-1", ...fixtureSelection("azur") };
+    const response = { ...selection, routeVersion: data.current.operator.routeVersion ?? null, access: "supported",
+      merchantCard: "enabled", stripeRead: "verified" };
+    const request = vi.fn().mockResolvedValueOnce(Response.json(response))
+      .mockResolvedValueOnce(Response.json({ ...response, merchantCard: "disabled" }))
+      .mockResolvedValueOnce(Response.json(response));
+    vi.stubGlobal("fetch", request);
+    const check = (probe: boolean) => checkServiceAccess(selection, data, new AbortController().signal, probe);
+    await expect(check(false)).rejects.toMatchObject({ status: 409 });
+    await expect(check(true)).rejects.toMatchObject({ status: 409 });
+    await expect(check(true)).resolves.toMatchObject({ stripeRead: "verified" });
+    expect(new Headers(request.mock.calls[0][1].headers).has("X-QOS-Stripe-Read")).toBe(false);
+    expect(new Headers(request.mock.calls[2][1].headers).get("X-QOS-Stripe-Read")).toBe(String(response.routeVersion));
+  });
+
   it("blocks settings the editor cannot display", async () => {
     const { data, send } = fixture("azur");
     const request = vi.fn();
