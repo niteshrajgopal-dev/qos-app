@@ -1660,14 +1660,21 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
 
       const ownTenantRead = await staffAttemptGET(staffRequest(actor.tenantId, attemptId, "GET"), params(actor.tenantId, attemptId));
       expect(ownTenantRead.status).toBe(404);
+      expect(ownTenantRead.headers.get("cache-control")).toBe("private, no-store");
+      expect(JSON.stringify(await ownTenantRead.clone().json())).not.toContain(attemptId);
       const ownTenantRefund = await staffRefundPOST(staffRequest(actor.tenantId, attemptId, "POST"), params(actor.tenantId, attemptId));
       expect(ownTenantRefund.status).toBe(404);
+      expect(ownTenantRefund.headers.get("cache-control")).toBe("private, no-store");
 
       const otherTenantId = other.checkout.store.tenantId;
       const foreignRead = await staffAttemptGET(staffRequest(otherTenantId, attemptId, "GET"), params(otherTenantId, attemptId));
-      expect(foreignRead.status).toBe(403);
+      expect(foreignRead.status).toBe(404);
+      expect(foreignRead.headers.get("cache-control")).toBe("private, no-store");
+      expect((await foreignRead.json()).error).toBe("Business not found.");
       const foreignRefund = await staffRefundPOST(staffRequest(otherTenantId, attemptId, "POST"), params(otherTenantId, attemptId));
-      expect(foreignRefund.status).toBe(403);
+      expect(foreignRefund.status).toBe(404);
+      expect(foreignRefund.headers.get("cache-control")).toBe("private, no-store");
+      expect((await foreignRefund.json()).error).toBe("Business not found.");
     }
 
     staffMocks.requireStaffIdentity.mockResolvedValue({ subject: quotes.adminSubject, email: quotes.adminSubject });
