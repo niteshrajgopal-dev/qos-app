@@ -1,11 +1,5 @@
-import { OrdersScreen } from "@/components/platform/orders-screen";
-import { SampleDataNotice } from "@/components/staff/sample-data-notice";
+import { OrdersScreen } from "@/components/staff/orders-screen";
 
 export default function TenantOrdersPage() {
-  return (
-    <>
-      <SampleDataNotice />
-      <OrdersScreen />
-    </>
-  );
+  return <OrdersScreen />;
 }

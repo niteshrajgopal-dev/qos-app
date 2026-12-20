@@ -7,7 +7,7 @@ import {
 import { StaffAuthorizationError } from "@/lib/staff/auth";
 import { StaffInvitationError } from "@/lib/staff/invitations";
 import { StaffMembershipError } from "@/lib/staff/memberships";
-import { StaffAuthError } from "@/lib/staff/session";
+import { StaffAuthError, staffPrivateCacheControl } from "@/lib/staff/session";
 import { mapTenantInactiveRouteError } from "@/lib/tenant/tenant-status";
 
 export function staffErrorResponse(error: unknown) {
@@ -63,4 +63,13 @@ export function staffErrorResponse(error: unknown) {
   }
 
   return NextResponse.json({ error: "Unexpected error." }, { status: 500 });
+}
+
+/** Error response for routes whose success body is private staff data. */
+export function staffPrivateErrorResponse(error: unknown) {
+  const response = staffErrorResponse(error);
+  for (const [name, value] of Object.entries(staffPrivateCacheControl())) {
+    response.headers.set(name, value);
+  }
+  return response;
 }
