@@ -59,6 +59,7 @@ const SURFACES = [
   "../lib/recipes/views.ts",
   "../lib/recipes/resolution.ts",
   "../lib/recipes/resolution-service.ts",
+  "../app/tenants/[tenantId]/orders/page.tsx",
   "../app/tenants/[tenantId]/settings/branches/page.tsx",
   "../app/tenants/[tenantId]/settings/branches/branches-settings-screen.tsx",
   "../components/staff/phase2-entry-screen.tsx",
