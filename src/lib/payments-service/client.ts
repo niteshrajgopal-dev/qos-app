@@ -1,3 +1,4 @@
+import { z } from "zod";
 import { randomUUID } from "node:crypto";
 
 import { DefaultAzureCredential, type TokenCredential } from "@azure/identity";
@@ -576,4 +577,37 @@ export function createPaymentsServiceClient(
       };
     },
   };
+}
+
+export type MerchantCardAccess = "enabled" | "disabled" | "denied" | "unavailable";
+
+const methodList = z.strictObject({
+  methods: z.array(z.strictObject({
+    provider: z.enum(["stripe", "paynow"]),
+    method_code: z.string().min(1),
+    availability: z.enum(["enabled", "disabled"]),
+  })),
+});
+
+/** A current configuration check only. Payment creation still enforces its own authorization. */
+export async function checkMerchantCard(
+  config: PaymentsServiceApiConfig, reference: string | null, deps: PaymentsDependencies = {},
+): Promise<MerchantCardAccess> {
+  if (!reference?.trim() || [...reference].length > 128 || reference.includes("\0")) return "unavailable";
+  const { authorize, send } = transport(config, deps);
+  const auth = await authorize("Payments.Read");
+  if (auth.kind !== "ok") return auth.reason === "token_unavailable" ? "unavailable" : "denied";
+  try {
+    const query = new URLSearchParams({ merchant_id: reference, currency: "AED" });
+    const response = await send("GET", "/v1/payment-methods?" + query, auth.token);
+    if (response.status === 401 || response.status === 403) return "denied";
+    if (response.status !== 200) return "unavailable";
+    const parsed = methodList.safeParse(await readJson(response));
+    if (!parsed.success) return "unavailable";
+    const cards = parsed.data.methods.filter(m => m.provider === "stripe" && m.method_code === "card");
+    if (cards.length > 1) return "unavailable";
+    return cards[0]?.availability === "enabled" ? "enabled" : "disabled";
+  } catch {
+    return "unavailable";
+  }
 }

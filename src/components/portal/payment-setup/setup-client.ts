@@ -165,11 +165,14 @@ export async function checkServiceAccess(s: Selection, data: Pick<PaymentSetup, 
   const result = await request<{
     tenantPublicId: string; storefrontPublicId: string; routeVersion: number | null;
     access: import("@/lib/payments-service/client").ManifestAccess;
+    merchantCard: import("@/lib/payments-service/client").MerchantCardAccess;
   }>(path(s) + "/setup/access", signal, "POST");
   if (result.tenantPublicId !== s.tenantPublicId || result.storefrontPublicId !== s.storefrontPublicId ||
       result.routeVersion !== (data.current.operator.routeVersion ?? null) ||
+      !["enabled", "disabled", "denied", "unavailable"].includes(result.merchantCard) ||
+      (result.access !== "supported" && result.merchantCard !== "unavailable") ||
       !["supported", "incompatible", "denied", "unavailable"].includes(result.access)) {
     throw new SetupError("Reload the store before checking service access.", 409);
   }
-  return result.access;
+  return { access: result.access, merchantCard: result.merchantCard };
 }
