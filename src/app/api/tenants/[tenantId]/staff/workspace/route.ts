@@ -6,7 +6,10 @@ import {
   readCheckoutPaymentConfig,
 } from "@/lib/checkout/payment-config";
 import { requireActiveStaffMembership, requireStaffIdentity } from "@/lib/staff/auth";
-import { staffErrorResponse } from "@/lib/staff/http";
+import { requireBranchContextMembership } from "@/lib/staff/branch-context";
+import { BRANCH_SEARCH_PARAM } from "@/lib/staff/branch-selection";
+import { staffErrorResponse, staffPrivateErrorResponse } from "@/lib/staff/http";
+import { staffPrivateCacheControl } from "@/lib/staff/session";
 import {
   getStaffAnalytics,
   getStaffSettings,
@@ -21,17 +24,32 @@ type RouteContext = {
   params: Promise<{ tenantId: string }>;
 };
 
+/* section=orders follows the staff orders route: branch-scoped membership,
+   the `branch` and `limit` parameters, and private responses throughout. */
+async function getOrders(request: Request, tenantId: string, params: URLSearchParams) {
+  try {
+    const identity = await requireStaffIdentity(request);
+    const membership = await requireBranchContextMembership(db, tenantId, identity.subject);
+    const orders = await listStaffOrders(db, tenantId, membership, params.get(BRANCH_SEARCH_PARAM), {
+      limit: params.get("limit"),
+    });
+    return NextResponse.json({ orders }, { headers: staffPrivateCacheControl() });
+  } catch (error) {
+    return staffPrivateErrorResponse(error);
+  }
+}
+
 export async function GET(request: Request, context: RouteContext) {
+  const params = new URL(request.url).searchParams;
+  const section = params.get("section");
+  if (section === "orders") {
+    return getOrders(request, (await context.params).tenantId, params);
+  }
+
   try {
     const { tenantId } = await context.params;
     const identity = await requireStaffIdentity(request);
-    const membership = await requireActiveStaffMembership(db, tenantId, identity.subject);
-
-    const section = new URL(request.url).searchParams.get("section");
-
-    if (section === "orders") {
-      return NextResponse.json({ orders: await listStaffOrders(db, tenantId, membership) });
-    }
+    await requireActiveStaffMembership(db, tenantId, identity.subject);
 
     if (section === "customers") {
       return NextResponse.json({

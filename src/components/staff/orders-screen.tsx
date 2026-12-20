@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 
 import { usePortalShell, type PortalBranchState } from "@/components/portal/portal-shell-context";
 import {
@@ -14,12 +14,14 @@ import {
 import { useStaffLocale } from "@/components/staff/StaffLocaleProvider";
 import { staffApiFetch } from "@/lib/staff/dev-fetch";
 import { isolateText } from "@/lib/staff/branch-copy";
+import { ALL_BRANCHES } from "@/lib/staff/branch-selection";
 import { ORDERS_COPY } from "@/lib/staff/orders-copy";
 import {
   isExceptionOrder,
   isPaidOrder,
   type StaffOrder,
   type StaffOrderException,
+  type StaffOrdersSummary,
 } from "@/lib/staff/orders-view";
 import { formatMinorCurrency } from "@/lib/staff/workspace-view";
 import { staffUiCopy } from "@/lib/staff/locale";
@@ -32,10 +34,18 @@ function En({ children }: { children: ReactNode }) {
   );
 }
 
+const DETAILS_ID = "qos-order-details";
+
 function exceptionLabel(exception: StaffOrderException) {
   if (exception === "needs_reconciliation") return ORDERS_COPY.needsReconciliation;
+  if (exception === "duplicate_payment") return ORDERS_COPY.duplicatePayment;
   if (exception === "payment_failed") return ORDERS_COPY.paymentFailed;
   return ORDERS_COPY.paymentUnknown;
+}
+
+function paymentLabel(order: StaffOrder) {
+  if (order.processingOwner === "payments_service") return ORDERS_COPY.paymentsService;
+  return order.providerMode === "fixture" ? ORDERS_COPY.legacyFixture : ORDERS_COPY.legacyStripe;
 }
 
 function statusLabel(order: StaffOrder) {
@@ -87,56 +97,128 @@ function matchesQuery(order: StaffOrder, query: string) {
     .includes(needle);
 }
 
+type OrdersPageBody = {
+  orders?: StaffOrder[];
+  summary?: StaffOrdersSummary | null;
+  nextCursor?: string | null;
+  error?: string;
+};
+
+type LoadedOrders = {
+  key: string;
+  orders: StaffOrder[] | null;
+  summary: StaffOrdersSummary | null;
+  nextCursor: string | null;
+  error: string | null;
+};
+
+function ordersUrl(tenantId: string, selection: string, cursor?: string) {
+  const params = new URLSearchParams({ branch: selection });
+  if (cursor) params.set("cursor", cursor);
+  return `/api/tenants/${encodeURIComponent(tenantId)}/staff/orders?${params.toString()}`;
+}
+
 export function OrdersScreen() {
   const { tenantId, branch } = usePortalShell();
   const requestKey =
     branch.status === "ready" && branch.selection ? `${tenantId}:${branch.selection}` : null;
-  const [loaded, setLoaded] = useState<{
-    key: string;
-    orders: StaffOrder[] | null;
-    error: string | null;
-  }>({ key: "", orders: null, error: null });
+  const [loaded, setLoaded] = useState<LoadedOrders>({
+    key: "",
+    orders: null,
+    summary: null,
+    nextCursor: null,
+    error: null,
+  });
+  const [more, setMore] = useState({ key: "", loading: false, error: false });
 
   useEffect(() => {
     if (!requestKey || !branch.selection) {
       return;
     }
     const controller = new AbortController();
-    const selection = branch.selection;
-    staffApiFetch(
-      `/api/tenants/${encodeURIComponent(tenantId)}/staff/orders?branch=${encodeURIComponent(selection)}`,
-      { signal: controller.signal },
-    )
+    staffApiFetch(ordersUrl(tenantId, branch.selection), { signal: controller.signal })
       .then(async (response) => {
-        const body = (await response.json()) as { orders?: StaffOrder[]; error?: string };
+        const body = (await response.json()) as OrdersPageBody;
         if (controller.signal.aborted) return;
         if (!response.ok) {
-          setLoaded({ key: requestKey, orders: null, error: body.error ?? "denied" });
+          setLoaded({ key: requestKey, orders: null, summary: null, nextCursor: null, error: body.error ?? "denied" });
           return;
         }
-        setLoaded({ key: requestKey, orders: body.orders ?? [], error: null });
+        setLoaded({
+          key: requestKey,
+          orders: body.orders ?? [],
+          summary: body.summary ?? null,
+          nextCursor: body.nextCursor ?? null,
+          error: null,
+        });
       })
       .catch(() => {
         if (!controller.signal.aborted) {
-          setLoaded({ key: requestKey, orders: null, error: "denied" });
+          setLoaded({ key: requestKey, orders: null, summary: null, nextCursor: null, error: "denied" });
         }
       });
     return () => controller.abort();
   }, [requestKey, tenantId, branch.selection]);
 
-  const orders = loaded.key === requestKey ? loaded.orders : null;
-  const error = loaded.key === requestKey ? loaded.error : null;
-  return <OrdersScreenView branch={branch} orders={orders} error={error} />;
+  const current = loaded.key === requestKey ? loaded : null;
+  const nextCursor = current?.nextCursor ?? null;
+  const loadMore = useCallback(() => {
+    if (!requestKey || !branch.selection || !nextCursor) return;
+    const key = requestKey;
+    setMore({ key, loading: true, error: false });
+    staffApiFetch(ordersUrl(tenantId, branch.selection, nextCursor))
+      .then(async (response) => {
+        if (!response.ok) throw new Error("denied");
+        const body = (await response.json()) as OrdersPageBody;
+        // A branch switch while this page loaded leaves the new branch alone.
+        setLoaded((previous) =>
+          previous.key !== key || previous.nextCursor !== nextCursor
+            ? previous
+            : {
+                ...previous,
+                orders: [...(previous.orders ?? []), ...(body.orders ?? [])],
+                nextCursor: body.nextCursor ?? null,
+              },
+        );
+        setMore({ key, loading: false, error: false });
+      })
+      .catch(() => setMore({ key, loading: false, error: true }));
+  }, [requestKey, tenantId, branch.selection, nextCursor]);
+
+  const moreState = more.key === requestKey ? more : null;
+  return (
+    <OrdersScreenView
+      branch={branch}
+      orders={current?.orders ?? null}
+      summary={current?.summary ?? null}
+      error={current?.error ?? null}
+      hasMore={nextCursor !== null}
+      loadingMore={moreState?.loading ?? false}
+      loadMoreError={moreState?.error ?? false}
+      onLoadMore={loadMore}
+    />
+  );
 }
 
 export function OrdersScreenView({
   branch,
   orders,
+  summary,
   error,
+  hasMore = false,
+  loadingMore = false,
+  loadMoreError = false,
+  onLoadMore,
 }: {
   branch: PortalBranchState;
   orders: StaffOrder[] | null;
+  /** Whole-scope totals; the loaded rows may be only the first pages. */
+  summary: StaffOrdersSummary | null;
   error: string | null;
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  loadMoreError?: boolean;
+  onLoadMore?: () => void;
 }) {
   const { locale } = useStaffLocale();
   const [filter, setFilter] = useState("all");
@@ -154,16 +236,22 @@ export function OrdersScreenView({
   }, [filter, orders, query]);
 
   const selected = visible.find((order) => order.paymentAttemptPublicId === selectedId) ?? null;
-  const paid = (orders ?? []).filter(isPaidOrder);
-  const exceptions = (orders ?? []).filter(isExceptionOrder);
-  const revenue = paid.reduce((sum, order) => sum + order.amountMinor, 0);
-  const currency = paid[0]?.currency ?? branch.baseCurrency ?? "AED";
+  const orderButtons = useRef(new Map<string, HTMLButtonElement>());
+  const closeDetails = useCallback(() => {
+    if (selectedId) orderButtons.current.get(selectedId)?.focus();
+    setSelectedId(null);
+  }, [selectedId]);
+  const allBranches = branch.selection === ALL_BRANCHES;
+  // Amounts in different currencies are never added together.
+  const revenue = summary?.revenue.length
+    ? summary.revenue
+    : [{ currency: branch.baseCurrency ?? "AED", amountMinor: 0 }];
 
   return (
     <PortalArea>
       <PortalPageHeader
         title={staffUiCopy(locale, "orders")}
-        description={<En>{ORDERS_COPY.subtitle}</En>}
+        description={<En>{allBranches ? ORDERS_COPY.subtitleAll : ORDERS_COPY.subtitle}</En>}
       />
       <div className="qosp-stack">
         {branch.status === "error" ? (
@@ -182,7 +270,7 @@ export function OrdersScreenView({
           <PortalNotice tone="error">
             <En>{ORDERS_COPY.loadError}</En>
           </PortalNotice>
-        ) : orders === null ? (
+        ) : orders === null || summary === null ? (
           <PortalNotice>
             <En>{ORDERS_COPY.loading}</En>
           </PortalNotice>
@@ -191,28 +279,38 @@ export function OrdersScreenView({
             <div className="qosp-stats-grid">
               <div className="qosp-stat qosp-glass">
                 <span className="qosp-stat-label"><En>{ORDERS_COPY.revenue}</En></span>
-                <strong className="qosp-stat-value"><bdi dir="ltr">{formatMinorCurrency(revenue, currency)}</bdi></strong>
-                <small className="qosp-stat-sub"><En>{ORDERS_COPY.revenueSub}</En></small>
+                <strong className="qosp-stat-value">
+                  {revenue.map((total) => (
+                    <bdi key={total.currency} dir="ltr" style={{ display: "block" }}>
+                      {formatMinorCurrency(total.amountMinor, total.currency)}
+                    </bdi>
+                  ))}
+                </strong>
+                <small className="qosp-stat-sub">
+                  <En>{revenue.length > 1 ? ORDERS_COPY.revenueSubMulti : ORDERS_COPY.revenueSub}</En>
+                </small>
               </div>
               <div className="qosp-stat qosp-glass">
                 <span className="qosp-stat-label">{staffUiCopy(locale, "orders")}</span>
-                <strong className="qosp-stat-value"><bdi dir="ltr">{String(paid.length)}</bdi></strong>
-                <small className="qosp-stat-sub"><En>{ORDERS_COPY.ordersSub}</En></small>
+                <strong className="qosp-stat-value"><bdi dir="ltr">{String(summary.paidOrders)}</bdi></strong>
+                <small className="qosp-stat-sub">
+                  <En>{allBranches ? ORDERS_COPY.ordersSubAll : ORDERS_COPY.ordersSub}</En>
+                </small>
               </div>
               <div className="qosp-stat qosp-glass">
                 <span className="qosp-stat-label"><En>{ORDERS_COPY.exceptions}</En></span>
-                <strong className="qosp-stat-value"><bdi dir="ltr">{String(exceptions.length)}</bdi></strong>
+                <strong className="qosp-stat-value"><bdi dir="ltr">{String(summary.exceptions)}</bdi></strong>
                 <small className="qosp-stat-sub"><En>{ORDERS_COPY.exceptionsSub}</En></small>
               </div>
             </div>
             <PortalPanel>
               <div className="qosp-panel-body qosp-inventory-filters">
-                <div className="qosp-filter-tabs" role="group" lang="en" dir="ltr" aria-label={ORDERS_COPY.allOrders}>
+                <div className="qosp-filter-tabs" role="group" lang="en" dir="ltr" aria-label={ORDERS_COPY.allAttempts}>
                   {(
                     [
-                      { id: "all", label: ORDERS_COPY.allOrders, count: orders.length },
-                      { id: "paid", label: ORDERS_COPY.paid, count: paid.length },
-                      { id: "exceptions", label: ORDERS_COPY.exceptions, count: exceptions.length },
+                      { id: "all", label: ORDERS_COPY.allAttempts, count: summary.attempts },
+                      { id: "paid", label: ORDERS_COPY.paid, count: summary.paidOrders },
+                      { id: "exceptions", label: ORDERS_COPY.exceptions, count: summary.exceptions },
                     ] as const
                   ).map((tab) => (
                     <button
@@ -242,7 +340,7 @@ export function OrdersScreenView({
               {visible.length === 0 ? (
                 <div className="qosp-panel-body">
                   <PortalNotice tone="info">
-                    <En>{ORDERS_COPY.empty}</En>
+                    <En>{allBranches ? ORDERS_COPY.emptyAll : ORDERS_COPY.empty}</En>
                   </PortalNotice>
                   <p className="qosp-meta-line">
                     <En>{ORDERS_COPY.emptyHint}</En>
@@ -252,7 +350,7 @@ export function OrdersScreenView({
                 <div className="qos-table-wrap qosp-panel-body">
                   <table className="qos-table" data-density="dense">
                     <caption className="sr-only">
-                      <En>{ORDERS_COPY.allOrders}</En>
+                      <En>{ORDERS_COPY.allAttempts}</En>
                     </caption>
                     <thead>
                       <tr>
@@ -273,17 +371,27 @@ export function OrdersScreenView({
                           key={order.paymentAttemptPublicId}
                           data-exception={isExceptionOrder(order) ? "true" : undefined}
                           data-selected={selected?.paymentAttemptPublicId === order.paymentAttemptPublicId ? "true" : undefined}
-                          style={{ cursor: "pointer" }}
-                          onClick={() =>
-                            setSelectedId(
-                              selected?.paymentAttemptPublicId === order.paymentAttemptPublicId
-                                ? null
-                                : order.paymentAttemptPublicId,
-                            )
-                          }
                         >
                           <td>
-                            <bdi dir="ltr">{order.paymentAttemptPublicId}</bdi>
+                            <button
+                              type="button"
+                              className="qosp-text-link"
+                              aria-expanded={selected?.paymentAttemptPublicId === order.paymentAttemptPublicId}
+                              aria-controls={DETAILS_ID}
+                              ref={(element) => {
+                                if (element) orderButtons.current.set(order.paymentAttemptPublicId, element);
+                                else orderButtons.current.delete(order.paymentAttemptPublicId);
+                              }}
+                              onClick={() =>
+                                setSelectedId(
+                                  selected?.paymentAttemptPublicId === order.paymentAttemptPublicId
+                                    ? null
+                                    : order.paymentAttemptPublicId,
+                                )
+                              }
+                            >
+                              <bdi dir="ltr">{order.paymentAttemptPublicId}</bdi>
+                            </button>
                           </td>
                           <td>
                             {isolateText(order.customerName)}
@@ -302,11 +410,7 @@ export function OrdersScreenView({
                             </PortalBadge>
                           </td>
                           <td>
-                            <En>
-                              {order.processingOwner === "payments_service"
-                                ? ORDERS_COPY.paymentsService
-                                : ORDERS_COPY.legacyStripe}
-                            </En>
+                            <En>{paymentLabel(order)}</En>
                           </td>
                           <td data-numeric="true">
                             <bdi dir="ltr">{formatMinorCurrency(order.amountMinor, order.currency)}</bdi>
@@ -320,8 +424,38 @@ export function OrdersScreenView({
                   </table>
                 </div>
               )}
+              {orders.length < summary.attempts ? (
+                <div className="qosp-panel-body qosp-toolbar">
+                  <p className="qosp-meta-line">
+                    <En>
+                      {ORDERS_COPY.loadedCount
+                        .replace("{shown}", String(orders.length))
+                        .replace("{total}", String(summary.attempts))}
+                    </En>
+                  </p>
+                  {hasMore && onLoadMore ? (
+                    <button
+                      type="button"
+                      className="qos-btn"
+                      data-variant="secondary"
+                      data-size="sm"
+                      disabled={loadingMore}
+                      onClick={onLoadMore}
+                    >
+                      <En>{loadingMore ? ORDERS_COPY.loading : ORDERS_COPY.loadMore}</En>
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+              {loadMoreError ? (
+                <div className="qosp-panel-body">
+                  <PortalNotice tone="error">
+                    <En>{ORDERS_COPY.loadMoreError}</En>
+                  </PortalNotice>
+                </div>
+              ) : null}
             </PortalPanel>
-            {selected ? <OrderDetails order={selected} onClose={() => setSelectedId(null)} /> : null}
+            {selected ? <OrderDetails order={selected} onClose={closeDetails} /> : null}
           </>
         )}
       </div>
@@ -329,66 +463,81 @@ export function OrdersScreenView({
   );
 }
 
-function OrderDetails({ order, onClose }: { order: StaffOrder; onClose: () => void }) {
+/* On narrow screens the panel sits below a wide table, so opening an order
+   scrolls it into view and moves focus to it. */
+export function OrderDetails({ order, onClose }: { order: StaffOrder; onClose: () => void }) {
+  const panel = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const element = panel.current;
+    if (!element) return;
+    element.scrollIntoView({ block: "nearest" });
+    element.focus({ preventScroll: true });
+  }, [order.paymentAttemptPublicId]);
+
   return (
-    <PortalPanel>
-      <div className="qosp-panel-body qosp-stack">
-        <div className="qosp-toolbar">
-          <h2 className="qosp-panel-title">
-            <En>{ORDERS_COPY.details}</En>
-            {" "}
-            <bdi dir="ltr">{order.paymentAttemptPublicId}</bdi>
-          </h2>
-          <button type="button" className="qos-btn" data-variant="secondary" data-size="sm" onClick={onClose}>
-            <En>{ORDERS_COPY.close}</En>
-          </button>
+    <section
+      ref={panel}
+      id={DETAILS_ID}
+      tabIndex={-1}
+      aria-labelledby={`${DETAILS_ID}-title`}
+    >
+      <PortalPanel>
+        <div className="qosp-panel-body qosp-stack">
+          <div className="qosp-toolbar">
+            <h2 className="qosp-panel-title" id={`${DETAILS_ID}-title`}>
+              <En>{ORDERS_COPY.details}</En>
+              {" "}
+              <bdi dir="ltr">{order.paymentAttemptPublicId}</bdi>
+            </h2>
+            <button type="button" className="qos-btn" data-variant="secondary" data-size="sm" onClick={onClose}>
+              <En>{ORDERS_COPY.close}</En>
+            </button>
+          </div>
+          <p className="qosp-meta-line">
+            <En>{ORDERS_COPY.customer}</En>
+            {": "}
+            {isolateText(order.customerName)}
+            {" · "}
+            <bdi dir="ltr">{order.customerEmail}</bdi>
+          </p>
+          <p className="qosp-meta-line">
+            <En>{ORDERS_COPY.location}</En>
+            {": "}
+            {isolateText(order.locationName)}
+            {" · "}
+            <En>{order.fulfilment === "delivery" ? ORDERS_COPY.delivery : ORDERS_COPY.collection}</En>
+          </p>
+          <p className="qosp-meta-line">
+            <En>{ORDERS_COPY.payment}</En>
+            {": "}
+            <En>{statusLabel(order)}</En>
+            {" · "}
+            <En>{paymentLabel(order)}</En>
+          </p>
+          <h3 className="qosp-panel-title">
+            <En>{ORDERS_COPY.items}</En>
+          </h3>
+          <ul className="qosp-branch-list">
+            {order.lines.map((line, index) => (
+              <li key={`${line.displayNameEn}-${index}`} className="qosp-branch-row">
+                <span>
+                  <bdi dir="ltr">{line.quantity}</bdi>
+                  {" × "}
+                  <En>{line.displayNameEn}</En>
+                </span>
+                <span>
+                  <bdi dir="ltr">{formatMinorCurrency(line.lineTotalMinor, order.currency)}</bdi>
+                </span>
+              </li>
+            ))}
+          </ul>
+          <p className="qosp-meta-line">
+            <En>{ORDERS_COPY.total}</En>
+            {": "}
+            <bdi dir="ltr">{formatMinorCurrency(order.amountMinor, order.currency)}</bdi>
+          </p>
         </div>
-        <p className="qosp-meta-line">
-          <En>{ORDERS_COPY.customer}</En>
-          {": "}
-          {isolateText(order.customerName)}
-          {" · "}
-          <bdi dir="ltr">{order.customerEmail}</bdi>
-        </p>
-        <p className="qosp-meta-line">
-          <En>{ORDERS_COPY.location}</En>
-          {": "}
-          {isolateText(order.locationName)}
-          {" · "}
-          <En>{order.fulfilment === "delivery" ? ORDERS_COPY.delivery : ORDERS_COPY.collection}</En>
-        </p>
-        <p className="qosp-meta-line">
-          <En>{ORDERS_COPY.payment}</En>
-          {": "}
-          <En>{statusLabel(order)}</En>
-          {" · "}
-          <En>
-            {order.processingOwner === "payments_service" ? ORDERS_COPY.paymentsService : ORDERS_COPY.legacyStripe}
-          </En>
-        </p>
-        <h3 className="qosp-panel-title">
-          <En>{ORDERS_COPY.items}</En>
-        </h3>
-        <ul className="qosp-branch-list">
-          {order.lines.map((line, index) => (
-            <li key={`${line.displayNameEn}-${index}`} className="qosp-branch-row">
-              <span>
-                <bdi dir="ltr">{line.quantity}</bdi>
-                {" × "}
-                <En>{line.displayNameEn}</En>
-              </span>
-              <span>
-                <bdi dir="ltr">{formatMinorCurrency(line.lineTotalMinor, order.currency)}</bdi>
-              </span>
-            </li>
-          ))}
-        </ul>
-        <p className="qosp-meta-line">
-          <En>{ORDERS_COPY.total}</En>
-          {": "}
-          <bdi dir="ltr">{formatMinorCurrency(order.amountMinor, order.currency)}</bdi>
-        </p>
-      </div>
-    </PortalPanel>
+      </PortalPanel>
+    </section>
   );
 }

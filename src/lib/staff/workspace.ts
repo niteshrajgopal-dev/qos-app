@@ -22,14 +22,16 @@ export async function listStaffOrders(
   db: DbClient,
   tenantId: string,
   membership: ActiveStaffMembership,
+  requestedBranch: string | null,
+  page: { limit?: string | null } = {},
 ) {
-  const { orders } = await listAuthoritativeOrders(db, tenantId, membership, null);
+  const { orders } = await listAuthoritativeOrders(db, tenantId, membership, requestedBranch, page);
   return orders.map((order) => ({
     publicId: order.paymentAttemptPublicId,
     status: order.paymentStatus,
     amountMinor: order.amountMinor,
     currency: order.currency,
-    provider: order.processingOwner === "payments_service" ? "payments" : "stripe",
+    provider: order.provider,
     createdAt: order.createdAt,
     customerEmail: order.customerEmail,
     customerName: order.customerName,

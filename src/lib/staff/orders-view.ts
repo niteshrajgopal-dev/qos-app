@@ -1,7 +1,11 @@
 import type { CheckoutPaymentOutcomeStatus } from "@/lib/checkout/checkout-payment-outcome-contract";
 import type { CheckoutQuoteResponse } from "@/lib/checkout/checkout-quote-contract";
 
-export type StaffOrderException = "needs_reconciliation" | "payment_failed" | "payment_unknown";
+export type StaffOrderException =
+  | "needs_reconciliation"
+  | "duplicate_payment"
+  | "payment_failed"
+  | "payment_unknown";
 
 export type StaffOrderLine = {
   quantity: number;
@@ -24,13 +28,27 @@ export type StaffOrder = {
   fulfilment: "collection" | "delivery";
   paymentStatus: CheckoutPaymentOutcomeStatus;
   processingOwner: "legacy_qos" | "payments_service";
+  /** The attempt's stored provider column, passed through unchanged. */
+  provider: string;
+  providerMode: "sandbox" | "fixture";
   amountMinor: number;
   currency: string;
   createdAt: string;
   paidAt: string | null;
   needsReconciliation: boolean;
   exception: StaffOrderException | null;
+  /** Set on every later succeeded attempt for an already paid basket version. */
+  duplicateOfPaymentAttemptPublicId: string | null;
   lines: StaffOrderLine[];
+};
+
+/** Totals for the whole branch scope, not only the loaded page. */
+export type StaffOrdersSummary = {
+  attempts: number;
+  paidOrders: number;
+  exceptions: number;
+  /** One entry per currency; amounts in different currencies are never added. */
+  revenue: Array<{ currency: string; amountMinor: number }>;
 };
 
 export function fulfilmentFromQuote(
@@ -42,19 +60,40 @@ export function fulfilmentFromQuote(
 export function orderException(attempt: {
   status: string;
   needsReconciliation: boolean;
+  duplicatePayment?: boolean;
 }): StaffOrderException | null {
   if (attempt.needsReconciliation) return "needs_reconciliation";
+  if (attempt.status === "succeeded" && attempt.duplicatePayment) return "duplicate_payment";
   if (attempt.status === "failed") return "payment_failed";
   if (attempt.status === "unknown") return "payment_unknown";
   return null;
 }
 
-export function isPaidOrder(order: Pick<StaffOrder, "paymentStatus">) {
-  return order.paymentStatus === "succeeded";
+/**
+ * A paid order counts toward revenue once per basket version. Attempts held
+ * for reconciliation and later duplicates of a paid version are exceptions.
+ */
+export function isPaidOrder(
+  order: Pick<StaffOrder, "paymentStatus" | "needsReconciliation" | "duplicateOfPaymentAttemptPublicId">,
+) {
+  return (
+    order.paymentStatus === "succeeded" &&
+    !order.needsReconciliation &&
+    order.duplicateOfPaymentAttemptPublicId === null
+  );
 }
 
 export function isExceptionOrder(order: Pick<StaffOrder, "exception" | "needsReconciliation">) {
   return order.exception !== null || order.needsReconciliation;
+}
+
+export const ORDERS_PAGE_SIZE_DEFAULT = 50;
+export const ORDERS_PAGE_SIZE_MAX = 200;
+
+export function resolveOrdersPageSize(value: string | number | null | undefined) {
+  const parsed = typeof value === "number" ? value : Number.parseInt(value ?? "", 10);
+  if (!Number.isInteger(parsed) || parsed < 1) return ORDERS_PAGE_SIZE_DEFAULT;
+  return Math.min(parsed, ORDERS_PAGE_SIZE_MAX);
 }
 
 export function paidObligationKey(order: Pick<StaffOrder, "basketPublicId" | "basketVersion">) {

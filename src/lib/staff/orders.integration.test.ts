@@ -582,7 +582,7 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
   }
 
   async function callStaffRoute(
-    route: typeof staffOrdersGET,
+    route: (request: Request, context: { params: Promise<{ tenantId: string }> }) => Promise<Response>,
     path: string,
     tenantId: string,
     subject: string | null,
