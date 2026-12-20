@@ -458,14 +458,9 @@ integrationDescribe("Quotes DEV checkout tester", () => {
     expect(confirmation.totalMinor).toBe(quote.totalMinor);
     expect(confirmation.lines).toHaveLength(1);
 
-    const basketAfterSuccess = await getCustomerAccountBasket(
-      db,
-      resumedRequest,
-      context,
-    );
-    // A new quote on the paid basket cannot start the cancellation scenario.
+    // Before the next account load, the original paid version must still reject a second payment.
     const duplicateQuote = await issueAuthenticatedCheckoutQuote(db, resumedRequest, context, {
-      expectedBasketVersion: basketAfterSuccess.version,
+      expectedBasketVersion: basket.version,
       operationId: "checkout_tester_duplicate_quote",
     });
     await expect(
@@ -482,6 +477,15 @@ integrationDescribe("Quotes DEV checkout tester", () => {
       paymentAttemptPublicId: paymentAttempt.paymentAttemptPublicId,
       quotePublicId: quote.quotePublicId,
     });
+
+    const basketAfterSuccess = await getCustomerAccountBasket(db, resumedRequest, context);
+    expect(basketAfterSuccess).toMatchObject({
+      basketPublicId: basket.basketPublicId, version: basket.version + 1, itemCount: 0, lines: [],
+    });
+    await expect(issueAuthenticatedCheckoutQuote(db, resumedRequest, context, {
+      expectedBasketVersion: basketAfterSuccess.version,
+      operationId: "checkout_tester_empty_quote",
+    })).rejects.toMatchObject({ statusCode: 400, field: "lines" });
 
     const nextBasket = await upsertCustomerAccountBasketLine(db, resumedRequest, {
       ...context,

@@ -598,6 +598,53 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
     ]);
   });
 
+  for (const key of ["quotes", "azur"] as const) {
+    it(`retires only the confirmed ${key} basket once and keeps its receipt readable`, async () => {
+      const fake = newFake();
+      const { checkout, row } = await startServicePayment(key === "quotes" ? quotes : azur, fake);
+      const read = () => getCustomerAccountBasket(db, checkout.request, checkout.context);
+      const before = await read();
+      expect(before.itemCount).toBe(2);
+      expect((await paymentsStatusEvent(key, row.paymentsPaymentId!, "succeeded")).status).toBe(200);
+      const [first, second] = await Promise.all([read(), read()]);
+      expect(first).toMatchObject({
+        basketPublicId: before.basketPublicId, version: before.version + 1,
+        lines: [], itemCount: 0, provisionalSubtotalMinor: 0,
+      });
+      expect(second).toEqual(first);
+      expect(await getAuthenticatedPaymentOutcome(
+        db, checkout.request, checkout.context, row.publicId, { paymentsClient: paymentsClient(fake) },
+      )).toMatchObject({ status: "succeeded", paymentAttemptPublicId: row.publicId, lines: before.lines.map(() => expect.anything()) });
+      await upsertCustomerAccountBasketLine(db, checkout.request, {
+        ...checkout.context, productPublicId: checkout.store.productPublicId, quantity: 1,
+        expectedVersion: first.version,
+      });
+      expect(await read()).toMatchObject({ version: first.version + 1, itemCount: 1 });
+      expect(fake.intents.size).toBe(1);
+    }, 20000);
+  }
+
+  it("preserves edits made during handoff when the earlier version succeeds", async () => {
+    const { checkout, row } = await startServicePayment(quotes, newFake());
+    const edited = await upsertCustomerAccountBasketLine(db, checkout.request, {
+      ...checkout.context, productPublicId: quotes.productPublicId, quantity: 3,
+      expectedVersion: checkout.quote.basketVersion,
+    });
+    expect((await paymentsStatusEvent("quotes", row.paymentsPaymentId!, "succeeded")).status).toBe(200);
+    expect(await getCustomerAccountBasket(db, checkout.request, checkout.context)).toEqual(edited);
+  }, 20000);
+
+  it("does not clear unresolved or unsuccessful baskets", async () => {
+    const { checkout, row } = await startServicePayment(azur, newFake());
+    for (const status of ["failed", "cancelled", "expired", "succeeded"] as const) {
+      await db.update(storefrontCheckoutPaymentAttempts)
+        .set({ status, needsReconciliation: status === "succeeded" })
+        .where(eq(storefrontCheckoutPaymentAttempts.id, row.id));
+      expect(await getCustomerAccountBasket(db, checkout.request, checkout.context))
+        .toMatchObject({ version: checkout.quote.basketVersion, itemCount: 2 });
+    }
+  }, 20000);
+
   it("applies each signed event exactly once and never regresses a terminal state", async () => {
     const fake = newFake();
     const { checkout, response, row } = await startServicePayment(quotes, fake);

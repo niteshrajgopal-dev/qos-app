@@ -798,10 +798,19 @@ export async function commitBasketMerge(
           eq(storefrontCustomerBaskets.customerUserId, customerSession.user.id),
         ),
       )
-      .limit(1);
+      .limit(1)
+      .for("update");
 
     if (!accountRow) {
       throw new BasketMergeError("Account basket not found.", 404);
+    }
+
+    if (accountRow.version !== accountExpectedVersion) {
+      throw new BasketMergeError(
+        "Account basket version conflict. Reload the merge preview and retry.",
+        409,
+        "accountExpectedVersion",
+      );
     }
 
     const snapshot = await loadPublishedMenuSnapshot(

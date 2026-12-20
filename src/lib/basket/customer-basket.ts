@@ -7,6 +7,8 @@ import {
   catalogueMenus,
   locations,
   type MenuLiveSnapshotPayload,
+  storefrontCheckoutPaymentAttempts,
+  storefrontCheckoutQuotes,
   storefrontCustomerBasketLines,
   storefrontCustomerBasketMutations,
   storefrontCustomerBaskets,
@@ -554,7 +556,8 @@ export async function resolveCustomerAccountBasketContext(
           eq(storefrontCustomerBaskets.locationId, binding.locationId),
         ),
       )
-      .limit(1);
+      .limit(1)
+      .for("update");
 
     if (!basket) {
       [basket] = await tx
@@ -609,9 +612,47 @@ export async function getCustomerAccountBasket(
 ) {
   const context = await resolveCustomerAccountBasketContext(db, request, input);
 
-  return withTenantContext(db, context.tenantId, async (tx) =>
-    buildBasketResponse(tx, context.tenantId, context.basketId),
-  );
+  return withTenantContext(db, context.tenantId, async (tx) => {
+    const { tenantId, basketId, customerUserId } = context;
+    const baskets = storefrontCustomerBaskets;
+    const quotes = storefrontCheckoutQuotes;
+    const attempts = storefrontCheckoutPaymentAttempts;
+
+    // Reconcile on account basket load, including a return after a lost redirect.
+    // Lock before checking the paid version, just like line edits and merges.
+    const [current] = await tx.select({
+      version: baskets.version, publicId: baskets.publicId,
+    }).from(baskets).where(and(
+      eq(baskets.tenantId, tenantId), eq(baskets.id, basketId),
+      eq(baskets.customerUserId, customerUserId), eq(baskets.status, "active"),
+    )).limit(1).for("update");
+    if (!current) throw new CustomerBasketError("Basket not found.", 404);
+
+    // Both processing owners persist verified outcomes in the same table.
+    // A receipt URL, a pending payment or success for an older edit is insufficient.
+    const [paid] = await tx.select({ id: attempts.id }).from(attempts)
+      .innerJoin(quotes, and(
+        eq(quotes.tenantId, attempts.tenantId), eq(quotes.id, attempts.quoteId),
+        eq(quotes.customerUserId, attempts.customerUserId), eq(quotes.basketId, attempts.basketId),
+      ))
+      .where(and(
+        eq(attempts.tenantId, tenantId), eq(attempts.customerUserId, customerUserId),
+        eq(attempts.basketId, basketId), eq(attempts.status, "succeeded"),
+        eq(attempts.needsReconciliation, false),
+        eq(quotes.basketPublicId, current.publicId), eq(quotes.basketVersion, current.version),
+      )).limit(1);
+
+    if (paid) {
+      await tx.delete(storefrontCustomerBasketLines).where(and(
+        eq(storefrontCustomerBasketLines.tenantId, tenantId),
+        eq(storefrontCustomerBasketLines.basketId, basketId),
+      ));
+      // Preserve identity for receipt lookups. Advancing once retires the paid version.
+      await tx.update(baskets).set({ version: current.version + 1, updatedAt: new Date() })
+        .where(and(eq(baskets.tenantId, tenantId), eq(baskets.id, basketId)));
+    }
+    return buildBasketResponse(tx, tenantId, basketId);
+  });
 }
 
 export async function upsertCustomerAccountBasketLine(
@@ -660,7 +701,8 @@ export async function upsertCustomerAccountBasketLine(
           eq(storefrontCustomerBaskets.customerUserId, context.customerUserId),
         ),
       )
-      .limit(1);
+      .limit(1)
+      .for("update");
 
     if (!basket) {
       throw new CustomerBasketError("Basket not found.", 404);
@@ -801,7 +843,8 @@ export async function removeCustomerAccountBasketLine(
           eq(storefrontCustomerBaskets.customerUserId, context.customerUserId),
         ),
       )
-      .limit(1);
+      .limit(1)
+      .for("update");
 
     if (!basket) {
       throw new CustomerBasketError("Basket not found.", 404);
