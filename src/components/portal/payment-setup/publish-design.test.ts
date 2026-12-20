@@ -1,0 +1,58 @@
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { fixturePayload, fixtureSelection } from "../payment-readiness/fixtures";
+import { publishDesign, reviewableDesign } from "./setup-client";
+
+afterEach(() => { vi.unstubAllGlobals(); });
+
+function fixture(key: "azur" | "quotes") {
+  const { document: current, publicSummary: publicPreview } = structuredClone(fixturePayload(key));
+  const selection = { tenantId: "tenant-1", ...fixtureSelection(key) };
+  const draft = { configVersion: 1, draftRevision: 2, tenant: current.tenant };
+  const data = { kind: "setup", current, publicPreview, draft, storefrontPublicId: selection.storefrontPublicId };
+  const published = {
+    ...data, draft: null, current: { ...current, state: "published", configVersion: 1 },
+    publicPreview: { ...publicPreview, configVersion: 1 },
+  };
+  const location = publicPreview.locations[0].locationPublicId;
+  const send = () => publishDesign(selection, data, location, new AbortController().signal);
+  return { send, published, data, location };
+}
+
+describe("saved payment design publication", () => {
+  it.each(["quotes", "azur"] as const)("pins the reviewed %s draft without sending edited settings", async key => {
+    const { send, published, location, data } = fixture(key);
+    const request = vi.fn<(url: string, options: RequestInit) => Promise<Response>>()
+      .mockResolvedValue(Response.json({ paymentSettings: published }));
+    vi.stubGlobal("fetch", request);
+    await send();
+    expect(request).toHaveBeenCalledTimes(1);
+    const [url, options] = request.mock.calls[0];
+    expect(url).toBe("/api/tenants/tenant-1/storefronts/" + data.storefrontPublicId + "/payment-settings/publish");
+    expect(options.method).toBe("POST");
+    expect(JSON.parse(String(options.body))).toEqual({
+      basis: { locationPublicId: location, configVersion: 0, routeVersion: data.current.operator.routeVersion ?? null },
+      expectedConfigVersion: 1, expectedDraftRevision: 2,
+    });
+  });
+
+  it("requires a reload after a mixed, stale or lost acknowledgement without retrying", async () => {
+    const { send, published } = fixture("quotes");
+    const request = vi.fn()
+      .mockResolvedValueOnce(Response.json({ paymentSettings: fixture("azur").published }))
+      .mockResolvedValueOnce(Response.json({ paymentSettings: { ...published, publicPreview: { ...published.publicPreview, configVersion: 0 } } }))
+      .mockRejectedValueOnce(new Error("Connection lost"));
+    vi.stubGlobal("fetch", request);
+    for (let i = 0; i < 3; i++) await expect(send()).rejects.toMatchObject({ status: 409 });
+    expect(request).toHaveBeenCalledTimes(3);
+  });
+
+  it("blocks settings the editor cannot display", async () => {
+    const { data, send } = fixture("azur");
+    const request = vi.fn();
+    vi.stubGlobal("fetch", request);
+    data.draft.tenant.checkoutCopy.overrides["status.succeeded.title"] = { ar: "fixture" };
+    expect(reviewableDesign(data.draft.tenant)).toBe(false);
+    await expect(send()).rejects.toMatchObject({ status: 409 });
+    expect(request).not.toHaveBeenCalled();
+  });
+});

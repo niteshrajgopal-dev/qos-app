@@ -104,7 +104,7 @@ type WorkspaceProps = {
 
 function StoreWorkspace(props: WorkspaceProps) {
   const [revision, setRevision] = useState(0);
-  const [saved, setSaved] = useState(false);
+  const [saved, setSaved] = useState<boolean | number>(false);
   return <Snapshot key={revision} {...props} saved={saved} reload={success => {
     props.onDirty(false);
     setSaved(success);
@@ -114,7 +114,7 @@ function StoreWorkspace(props: WorkspaceProps) {
 
 // Remount on scope changes before paint. A late read can never populate another store.
 function Snapshot({ selection, store, onDirty, onDenied, reload, saved }: WorkspaceProps & {
-  reload: (success: boolean) => void; saved: boolean;
+  reload: (success: boolean | number) => void; saved: boolean | number;
 }) {
   const [data, setData] = useState<PaymentSetup>();
   const [failure, setFailure] = useState<SetupStatus>();

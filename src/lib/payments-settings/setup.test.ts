@@ -172,8 +172,16 @@ integration("payment setup · tenant administrator", () => {
     await expect(save(0, { ...basis, routeVersion: 2 })).rejects.toMatchObject({ statusCode: 409 });
     await expect(save(0, { ...basis, locationPublicId: "loc_unknown" })).rejects.toMatchObject({ statusCode: 403 });
     await save(0);
-    await publishStorefrontPaymentSettingsAsAdministrator(db, tenantId, "quotes-admin", storefrontPublicId,
-      { expectedConfigVersion: 1, expectedDraftRevision: 1 });
+    const publish = (pins = basis, revision = 1, actor = "quotes-admin") =>
+      publishStorefrontPaymentSettingsAsAdministrator(db, tenantId, actor, storefrontPublicId,
+        { expectedConfigVersion: 1, expectedDraftRevision: revision, basis: pins });
+    await expect(publish(basis, 1, "quotes-user")).rejects.toMatchObject({ statusCode: 403 });
+    await expect(publish({ ...basis, locationPublicId: "loc_al-warqaa_a8e66638" })).rejects.toMatchObject({ statusCode: 403 });
+    await expect(publish({ ...basis, routeVersion: 2 })).rejects.toMatchObject({ statusCode: 409 });
+    await expect(publish({ ...basis, configVersion: 1 })).rejects.toMatchObject({ statusCode: 409 });
+    await expect(publish(basis, 2)).rejects.toMatchObject({ statusCode: 409 });
+    await expect(publish()).resolves.toMatchObject({ draft: null, publicPreview: { configVersion: 1 } });
+    await expect(publish()).rejects.toMatchObject({ statusCode: 409 });
     await save(0, { ...basis, configVersion: 1 });
     await expect(save(1)).rejects.toMatchObject({ statusCode: 409 });
     const updated = (await call("quotes", "quotes-admin")).data;

@@ -78,7 +78,7 @@ async function walkthrough(key, width, locale) {
   const otherStore = { internalName: storeName(otherKey), status: "active", publicId: other.storefrontPublicId,
     primaryHostname: new URL(other.current.operator.returnUrl).hostname };
   const page = await browser.newPage({ viewport: { width, height: 900 }, serviceWorkers: "block" });
-  page.on("dialog", dialog => dialog.accept());
+  page.on("dialog", dialog => dialog.message().startsWith("Publish checkout design") ? dialog.dismiss() : dialog.accept());
   await page.addInitScript(value => localStorage.setItem("qos-staff-locale", value), locale);
   page.setDefaultTimeout(8500);
   page.on("pageerror", e => seenErrors.push(e.message));
@@ -194,6 +194,10 @@ async function walkthrough(key, width, locale) {
     await btn("Check sandbox setup").click();
     await page.getByText(/Local checks passed/).waitFor();
     await expectPreview("Sandbox configuration", { configured: true, checkout: paymentsCheckout });
+    const publish = btn("Publish checkout design");
+    await reach(publish);
+    await page.keyboard.press("Enter");
+    assert.deepEqual(calls.map(([method]) => method), ["PUT", "POST"]);
     await btn("Route & readiness").click();
     await page.getByRole("heading", { name: "Payment readiness" }).waitFor();
     await page.getByText("Configured in QOS", { exact: true }).first().waitFor();
@@ -203,6 +207,7 @@ async function walkthrough(key, width, locale) {
     const returnUrl = page.getByLabel("Payment complete URL");
     const approved = await returnUrl.inputValue();
     await returnUrl.fill("https://other.example.invalid/checkout/success");
+    assert.equal(await publish.count(), 0);
     await btn("Restore approved URLs").click();
     assert.equal(await returnUrl.inputValue(), approved);
     await btn("Preview rollback").focus();
