@@ -17,14 +17,14 @@ export function RouteDetails({ selection, data, urls, update, review, canReview,
   urls: Destinations;
   update: (next: Destinations) => void;
   canReview: boolean;
-  accessResult?: import("@/lib/payments-service/client").ManifestAccess;
+  accessResult?: Awaited<ReturnType<typeof import("./setup-client").checkServiceAccess>>;
   review: (action: PaymentPreview["action"] | "access") => void;
 }) {
   const { locale } = useStaffLocale();
   const { current, connection, publicPreview } = data;
   const op = current.operator;
   const rollback = op.processingOwner === "payments_service";
-  const readVerified = accessResult === "supported" || accessResult === "incompatible";
+  const readVerified = accessResult?.access === "supported" || accessResult?.access === "incompatible";
   const facts = [
     ["QOS service", connection.serviceName ?? "QOS API"],
     ["Configured client ID", connection.serviceIdentity ?? "Default Azure credential"],
@@ -75,12 +75,18 @@ export function RouteDetails({ selection, data, urls, update, review, canReview,
           <button type="button" className="qos-btn" data-variant="secondary"
             disabled={!canReview || !connection.applicationMatches || !op.providerAccountId}
             onClick={() => review("access")}>Check Payments read access</button>
-          <p className={styles.hint}>Reads the Payments adapter manifest. Merchant permissions and Stripe credentials remain unverified.</p>
+          <p className={styles.hint}>Checks the Payments adapter and this merchant’s AED card settings. Stripe credentials remain unverified.</p>
           <div role="status">
-            {accessResult === "supported" && "Payments reports sandbox support for hosted AED card checkout."}
-            {accessResult === "incompatible" && "The adapter does not confirm hosted AED card checkout. Review sandbox capabilities in Payments Studio."}
-            {accessResult === "denied" && "Access denied. Ask the operator to check the QOS identity and Payments.Read role."}
-            {accessResult === "unavailable" && "Could not verify access. Check the service identity and Payments API availability."}
+            {accessResult?.access === "supported" && <>
+              <p>Payments reports sandbox support for hosted AED card checkout.</p>
+              {accessResult.merchantCard === "enabled" && <p>Payments lists AED card checkout for this merchant.</p>}
+              {accessResult.merchantCard === "disabled" && <p>AED card checkout is unavailable for this merchant. Review the published grant and checkout pause in Payments Studio.</p>}
+              {accessResult.merchantCard === "denied" && <p>Merchant access denied. Check the application and merchant assignment.</p>}
+              {accessResult.merchantCard === "unavailable" && <p>Merchant settings could not be verified. Check the Payments service and published route version.</p>}
+            </>}
+            {accessResult?.access === "incompatible" && "The adapter does not confirm hosted AED card checkout. Review sandbox capabilities in Payments Studio."}
+            {accessResult?.access === "denied" && "Access denied. Ask the operator to check the QOS identity and Payments.Read role."}
+            {accessResult?.access === "unavailable" && "Could not verify access. Check the service identity and Payments API availability."}
           </div>
           {!op.providerAccountId && <PortalNotice tone="warning">Ask the operator to confirm the provider account in Payments Studio.</PortalNotice>}
           {!connection.applicationMatches && <PortalNotice tone="warning">Ask the operator to verify the Payments application and redirect.</PortalNotice>}

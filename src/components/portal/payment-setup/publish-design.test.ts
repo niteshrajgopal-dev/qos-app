@@ -50,12 +50,26 @@ describe("saved payment design publication", () => {
     const { data } = fixture("azur");
     const selection = { tenantId: "tenant-1", ...fixtureSelection("azur") };
     const request = vi.fn().mockResolvedValueOnce(Response.json({
-      ...fixtureSelection("quotes"), access: "supported", routeVersion: null,
-    })).mockResolvedValueOnce(Response.json({ ...selection, access: "supported", routeVersion: 99 }));
+      ...fixtureSelection("quotes"), access: "supported", merchantCard: "enabled", routeVersion: null,
+    })).mockResolvedValueOnce(Response.json({ ...selection, access: "supported", merchantCard: "enabled", routeVersion: 99 }));
     vi.stubGlobal("fetch", request);
     for (let i = 0; i < 2; i++) {
       await expect(checkServiceAccess(selection, data, new AbortController().signal)).rejects.toMatchObject({ status: 409 });
     }
+  });
+
+  it("does not infer merchant access from manifest support", async () => {
+    const { data } = fixture("azur");
+    const selection = { tenantId: "tenant-1", ...fixtureSelection("azur") };
+    const response = { ...selection, routeVersion: data.current.operator.routeVersion ?? null, access: "supported" };
+    const request = vi.fn().mockResolvedValueOnce(Response.json(response))
+      .mockResolvedValueOnce(Response.json({ ...response, access: "denied", merchantCard: "enabled" }))
+      .mockResolvedValueOnce(Response.json({ ...response, merchantCard: "disabled" }));
+    vi.stubGlobal("fetch", request);
+    const check = () => checkServiceAccess(selection, data, new AbortController().signal);
+    await expect(check()).rejects.toMatchObject({ status: 409 });
+    await expect(check()).rejects.toMatchObject({ status: 409 });
+    await expect(check()).resolves.toEqual({ access: "supported", merchantCard: "disabled" });
   });
 
   it("blocks settings the editor cannot display", async () => {

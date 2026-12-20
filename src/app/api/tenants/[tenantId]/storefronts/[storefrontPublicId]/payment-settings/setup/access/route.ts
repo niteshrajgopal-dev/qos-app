@@ -2,7 +2,7 @@ import { NextResponse } from "next/server";
 
 import { db } from "@/db";
 import { paymentSettingsErrorResponse } from "@/lib/payments-settings/http";
-import { checkSandboxManifest } from "@/lib/payments-service/client";
+import { checkMerchantCard, checkSandboxManifest } from "@/lib/payments-service/client";
 import { readPaymentsServiceApiConfig } from "@/lib/payments-service/config";
 import { getPaymentSetup } from "@/lib/payments-settings/setup";
 import { requireStaffIdentity } from "@/lib/staff/auth";
@@ -20,12 +20,16 @@ export async function POST(request: Request, context: Context) {
     const data = await getPaymentSetup(db, target);
     if (data.kind !== "setup") throw new Error("Expected payment setup");
     const { operator, scope } = data.current;
-    const access = data.connection.applicationMatches && operator.registration === "registered" &&
+    const config = data.connection.applicationMatches && operator.registration === "registered" &&
       operator.environment === "sandbox" && operator.provider === "stripe" && operator.providerAccountId
-      ? await checkSandboxManifest(readPaymentsServiceApiConfig()) : "unavailable";
+      ? readPaymentsServiceApiConfig() : null;
+    const access = config ? await checkSandboxManifest(config) : "unavailable";
+    // Only the authorized server-side binding supplies the reference.
+    const merchantCard = config && access === "supported"
+      ? await checkMerchantCard(config, operator.merchantReference) : "unavailable";
     return NextResponse.json({
       tenantPublicId: scope.tenantPublicId, storefrontPublicId: scope.storefrontPublicId,
-      routeVersion: operator.routeVersion ?? null, access,
+      routeVersion: operator.routeVersion ?? null, access, merchantCard,
     }, { headers: staffPrivateCacheControl() });
   } catch (error) {
     const response = paymentSettingsErrorResponse(error);

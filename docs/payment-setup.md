@@ -34,7 +34,7 @@ npm test -- src/lib/payments-settings src/components/portal/payment-setup src/co
 
 ## Verify the service identity
 
-Under **Route & readiness**, select **Check Payments read access**. Only an authorized administrator can request this diagnostic. QOS uses its own Microsoft Entra token to read the Stripe adapter manifest through Payments.Read. The fixture supplies a simulated response. The deployed check sends no merchant data and never initiates a payment. A successful read confirms access to the manifest only. The panel separately reports whether the adapter advertises hosted AED card checkout in sandbox. Merchant entitlement and provider credentials need independent verification.
+Under **Route & readiness**, select **Check Payments read access**. Only an authorized administrator can request this diagnostic. QOS uses its own Microsoft Entra token to read the Stripe adapter manifest through Payments.Read. The fixture supplies a simulated response. If the adapter supports hosted AED card checkout, QOS asks Payments for the selected store’s enabled methods using the registered merchant reference and AED. The browser cannot supply the reference. A successful manifest read alone leaves merchant settings unverified. Check the merchant result separately. A disabled grant or paused checkout can return no methods. A stale route, outage or missing endpoint leaves the result unverified. This diagnostic never initiates a payment or tests Stripe credentials.
 
 ## Publish a checkout design
 
