@@ -75,3 +75,28 @@ COMMIT;
 
 3. The named administrator previews again within 15 minutes. Confirm the store and processor in the dialog. Activation rechecks the Payments manifest and merchant methods before taking the write lock. Rollback checks the local Stripe sandbox runtime independently. A successful switch appends the next immutable route version and a tenant audit event in one transaction. The approval cannot be reused after the version changes. Verify the current route and history after reload. On a lost response, reload before doing anything else.
 4. Before use, an operator may revoke approval in the same tenant context with `UPDATE qos.payment_route_approvals SET revoked_at = clock_timestamp() WHERE id = $1 AND revoked_at IS NULL`. To reverse a completed switch, review the new source route, request fresh approval in the opposite direction and repeat. Reverting the API alone preserves the selected route. Keep migration 0070 and the route history intact.
+
+## Development operator command (QOS-258)
+
+After migration 0071 and separate operator provisioning, use this command for step 2 and revocation above. It does not switch a route, read Stripe, or publish a binding. The checks in step 1 and administrator confirmation in step 3 still apply.
+
+### Provision once per named operator and storefront
+
+Use the reviewed migration owner process. The migration grants no access. Use an individual Entra PostgreSQL login whose canonical UPN matches the operator email. Verify the operator and the administrator are different people, including aliases. Never allowlist a shared identity, owner, portal, Studio service or checkout login. Give the login only schema usage and execute on `qos.manage_route_approval(uuid,uuid,uuid,text,uuid,text,uuid)`. In the matching tenant context insert the exact tenant UUID, storefront UUID and database login into `qos.payment_route_operators`. No table access or membership in other application roles is required. Keep the operator separate from the staff administrator. Supply the operator with the internal store, tenant and staff identity UUIDs through the approved onboarding record.
+
+### Review, issue and revoke
+
+Run from a trusted host on the Development database network with the repository dependencies and Azure CLI signed in as that individual. Set `QOS_ENVIRONMENT=dev` and `QOS_OPERATOR_LOGIN` to the login UPN. The command uses a short-lived Azure CLI token and verifies TLS on the fixed QOS Development database. Do not pass a password, access token or database URL.
+
+Example using synthetic IDs for rollback
+
+```sh
+node scripts/payment-route-approval.mjs '{"action":"preview","tenantId":"00000000-0000-4000-8000-000000000001","storefrontId":"00000000-0000-4000-8000-000000000002","administratorId":"00000000-0000-4000-8000-000000000003","targetOwner":"legacy_qos"}'
+```
+
+Compare the preview with the authorized merchant, published binding, account, branches and destinations. Use the same input with `action` set to `approve`. Add the returned `sourceRouteId` and a fresh UUID `requestId`. Retain this request until the administrator confirms. For activation, start a fresh preview for `payments_service`.
+
+* Only an approved response authorizes confirmation. A lost response can be retried with the identical request and original ID. Retry cannot extend expiry or revive a revoked approval.
+* To withdraw an unused approval, change only the action to `revoke` using the same operator login. Confirm the revoked response. If the route changed, verify history before taking any other action.
+* To disable access, remove the operator mapping and revoke execute. Separately revoke any outstanding approvals under the owner procedure in the same transaction. Removing access alone leaves issued approvals valid until expiry. Preserve history. Do not remove migration 0070.
+* Studio integration remains separate. Do not give Studio the operator login or forward a browser-supplied operator name.
