@@ -1,6 +1,9 @@
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 
+import { verifyPassword } from "better-auth/crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -18,37 +21,88 @@ import {
 } from "@/lib/seed/dev-staff-admin";
 import { applyStaffPasswordCredential } from "@/lib/staff/staff-password-credential";
 
-const FORBIDDEN_EMBEDDED = [
-  "DemoStaff123!",
-  "staff.demo@qosapp.com",
-  "local-dev-better-auth-secret-with-length",
-];
+// SHA-256 digests of the retired shared-admin password, shared-admin email,
+// and predictable auth-secret fallback. Only digests are kept in source so the
+// scan never re-embeds the values it guards against.
+const FORBIDDEN_EMBEDDED_SHA256 = new Set([
+  "ff2d5c0da896b7d87c10bc0a09f9039c8666d876edbced75be22cd3f7a223dde",
+  "b812f393b96a9f18eb32f00b3a51e0d02217d31b30437b087e83dc6c3579e250",
+  "dcb99491af200c50d4aeb185abf6f3b199c0748edf96e914f30c900b6ac6c61a",
+]);
 
 const SEED_EMAIL = "staff.shared@example.test";
 const SEED_PASSWORD = "SharedAdmin!2026-test";
 const ROTATED_PASSWORD = "RotatedAdmin!2026-test";
 const AUTH_SECRET = "test-better-auth-secret-with-enough-length-for-validation";
 
-function sourceFiles(dir: string): string[] {
-  const entries = readdirSync(dir);
+const SCAN_SKIP_DIRS = new Set([
+  "node_modules",
+  ".git",
+  ".next",
+  "dist",
+  "build",
+  "coverage",
+  "out",
+  ".turbo",
+  ".vercel",
+]);
+
+const SCAN_EXTENSIONS =
+  /\.(ts|tsx|js|jsx|mjs|cjs|json|ya?ml|md|mdx|ps1|psm1|sh|cmd|bat|sql|bicep|toml|txt)$/i;
+
+function scannedFiles(dir: string): string[] {
   const files: string[] = [];
 
-  for (const entry of entries) {
-    const fullPath = path.join(dir, entry);
-    if (statSync(fullPath).isDirectory()) {
-      if (entry === "node_modules" || entry === ".next" || entry === "dist") {
-        continue;
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      if (!SCAN_SKIP_DIRS.has(entry.name)) {
+        files.push(...scannedFiles(fullPath));
       }
-      files.push(...sourceFiles(fullPath));
       continue;
     }
-
-    if (/\.(ts|tsx|js|mjs)$/.test(entry) && !entry.endsWith(".test.ts")) {
+    if (
+      entry.isFile() &&
+      (SCAN_EXTENSIONS.test(entry.name) || entry.name.startsWith(".env"))
+    ) {
       files.push(fullPath);
     }
   }
 
   return files;
+}
+
+function sha256(value: string) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+/** String literal bodies plus delimiter-separated tokens, with case and trailing punctuation variants. */
+function candidateTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const add = (raw: string) => {
+    for (const value of [raw, raw.replace(/[.,:;!?]+$/, "")]) {
+      if (value.length >= 8 && value.length <= 256) {
+        tokens.add(value);
+        tokens.add(value.toLowerCase());
+      }
+    }
+  };
+  for (const match of text.matchAll(/(["'`])((?:\\.|(?!\1)[^\\\r\n])*)\1/g)) {
+    add(match[2]);
+  }
+  for (const raw of text.split(/[\s"'`=,;:()[\]{}<>|\\]+/)) {
+    add(raw);
+  }
+  return tokens;
+}
+
+function embedsForbiddenValue(text: string) {
+  for (const token of candidateTokens(text)) {
+    if (FORBIDDEN_EMBEDDED_SHA256.has(sha256(token))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function captureConsole() {
@@ -76,21 +130,43 @@ function captureConsole() {
 }
 
 describe("shared development administrator seed credentials", () => {
-  it("keeps embedded shared-admin passwords, emails, and auth-secret fallbacks out of setup and seed logic", () => {
-    const roots = ["scripts", "src"].map((dir) =>
-      path.join(process.cwd(), dir),
-    );
-    const offenders: string[] = [];
-
-    for (const root of roots) {
-      for (const file of sourceFiles(root)) {
-        const relative = path.normalize(path.relative(process.cwd(), file));
-        const source = readFileSync(file, "utf8");
-        if (FORBIDDEN_EMBEDDED.some((token) => source.includes(token))) {
-          offenders.push(relative);
-        }
-      }
+  it("detects a forbidden value only through its digest, in literals and bare tokens", () => {
+    const probe = `probe-${randomUUID()}`;
+    FORBIDDEN_EMBEDDED_SHA256.add(sha256(probe));
+    try {
+      expect(embedsForbiddenValue(`const value = "${probe}";`)).toBe(true);
+      expect(embedsForbiddenValue(`EMAIL=${probe}`)).toBe(true);
+      expect(embedsForbiddenValue(`Sign in as ${probe.toUpperCase()}.`)).toBe(true);
+      expect(embedsForbiddenValue(`  password: '${probe}'`)).toBe(true);
+      expect(embedsForbiddenValue(`-Password ${probe}!`)).toBe(true);
+      expect(embedsForbiddenValue(`const value = "${probe}-other";`)).toBe(false);
+    } finally {
+      FORBIDDEN_EMBEDDED_SHA256.delete(sha256(probe));
     }
+  });
+
+  it("keeps embedded shared-admin passwords, emails, and auth-secret fallbacks out of the repository", () => {
+    const root = process.cwd();
+    const files = scannedFiles(root);
+    const relative = files.map((file) => path.relative(root, file));
+    for (const required of [
+      "scripts/seed-demo-accounts.ts",
+      "src/lib/seed/dev-staff-admin.ts",
+      "src/lib/seed/dev-staff-admin.test.ts",
+      ".env.example",
+      "package.json",
+    ]) {
+      expect(relative).toContain(path.normalize(required));
+    }
+    for (const dir of ["deploy", "docs", "scripts", "src"]) {
+      expect(relative.some((file) => file.startsWith(`${dir}${path.sep}`))).toBe(
+        true,
+      );
+    }
+
+    const offenders = files
+      .filter((file) => embedsForbiddenValue(readFileSync(file, "utf8")))
+      .map((file) => path.relative(root, file));
 
     expect(offenders).toEqual([]);
   });
@@ -130,14 +206,38 @@ describe("shared development administrator seed credentials", () => {
     ).toBe(AUTH_SECRET);
   });
 
-  it("does not print a staff password in the demo seed script", () => {
-    const source = readFileSync(
-      path.join(process.cwd(), "scripts/seed-demo-accounts.ts"),
-      "utf8",
-    );
-    const output = source.slice(source.indexOf("console.log"));
-    expect(output).not.toMatch(/password\s*:/i);
-    expect(source).not.toMatch(/local-dev-better-auth-secret/);
+  it("preserves leading and trailing whitespace in the seed password and enforces 12-128 characters", () => {
+    const padded = "  Padded Seed 2026!  ";
+    expect(
+      readDevStaffAdminSeedInput({
+        QOS_DEV_STAFF_ADMIN_EMAIL: SEED_EMAIL,
+        QOS_DEV_STAFF_ADMIN_PASSWORD: padded,
+      }).password,
+    ).toBe(padded);
+    expect(() =>
+      readDevStaffAdminSeedInput({
+        QOS_DEV_STAFF_ADMIN_EMAIL: SEED_EMAIL,
+        QOS_DEV_STAFF_ADMIN_PASSWORD: "Short!2026a",
+      }),
+    ).toThrow(/12/);
+    expect(
+      readDevStaffAdminSeedInput({
+        QOS_DEV_STAFF_ADMIN_EMAIL: SEED_EMAIL,
+        QOS_DEV_STAFF_ADMIN_PASSWORD: "y".repeat(128),
+      }).password,
+    ).toHaveLength(128);
+    expect(() =>
+      readDevStaffAdminSeedInput({
+        QOS_DEV_STAFF_ADMIN_EMAIL: SEED_EMAIL,
+        QOS_DEV_STAFF_ADMIN_PASSWORD: "y".repeat(129),
+      }),
+    ).toThrow(/128/);
+    expect(() =>
+      readDevStaffAdminSeedInput({
+        QOS_DEV_STAFF_ADMIN_EMAIL: SEED_EMAIL,
+        QOS_DEV_STAFF_ADMIN_PASSWORD: " ".repeat(16),
+      }),
+    ).toThrow(/QOS_DEV_STAFF_ADMIN_PASSWORD/);
   });
 });
 
@@ -178,6 +278,39 @@ integrationDescribe("DEV staff administrator seed against disposable PostgreSQL"
     QOS_DEV_STAFF_ADMIN_NAME: "Shared Fixture Admin",
     BETTER_AUTH_SECRET: AUTH_SECRET,
   };
+
+  function runDemoSeed(env: Record<string, string | undefined>) {
+    const childEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      ...env,
+    };
+    for (const key of Object.keys(childEnv)) {
+      if (key.startsWith("QOS_DEV_STAFF_ADMIN_") && !(key in env)) {
+        delete childEnv[key];
+      }
+    }
+    const result = spawnSync(
+      path.join(process.cwd(), "node_modules/.bin/tsx"),
+      [path.join(process.cwd(), "scripts/seed-demo-accounts.ts")],
+      { cwd: process.cwd(), env: childEnv, encoding: "utf8", timeout: 120_000 },
+    );
+    return {
+      status: result.status,
+      output: `${result.stdout ?? ""}\n${result.stderr ?? ""}`,
+    };
+  }
+
+  async function seededRowCounts() {
+    const [row] = await sqlClient<
+      { tenants: number; locations: number; storefronts: number; domains: number }[]
+    >`
+      select
+        (select count(*)::int from qos.tenants) as tenants,
+        (select count(*)::int from qos.locations) as locations,
+        (select count(*)::int from qos.storefronts) as storefronts,
+        (select count(*)::int from qos.storefront_domains) as domains`;
+    return row;
+  }
 
   async function storedPasswordHash() {
     const [user] = await db
@@ -287,5 +420,93 @@ integrationDescribe("DEV staff administrator seed against disposable PostgreSQL"
 
     expect(await storedPasswordHash()).toBeNull();
     expect(logs.text()).not.toContain(SEED_PASSWORD);
+  });
+
+  it("fails closed before any tenant, location, storefront, or domain write when QOS_DEV_STAFF_ADMIN_* is missing", async () => {
+    await sqlClient`TRUNCATE TABLE qos.tenants RESTART IDENTITY CASCADE`;
+    const before = await seededRowCounts();
+    expect(before).toEqual({ tenants: 0, locations: 0, storefronts: 0, domains: 0 });
+
+    const baseEnv = {
+      DATABASE_URL: integrationDatabaseUrl,
+      QOS_ENVIRONMENT: "dev",
+      BETTER_AUTH_SECRET: AUTH_SECRET,
+      STAFF_BETTER_AUTH_SECRET: AUTH_SECRET,
+    };
+
+    const missingEmail = runDemoSeed({
+      ...baseEnv,
+      QOS_DEV_STAFF_ADMIN_PASSWORD: SEED_PASSWORD,
+    });
+    expect(missingEmail.status).not.toBe(0);
+    expect(missingEmail.output).toMatch(/QOS_DEV_STAFF_ADMIN_EMAIL/);
+    expect(missingEmail.output).not.toContain(SEED_PASSWORD);
+    expect(await seededRowCounts()).toEqual(before);
+
+    const missingPassword = runDemoSeed({
+      ...baseEnv,
+      QOS_DEV_STAFF_ADMIN_EMAIL: SEED_EMAIL,
+    });
+    expect(missingPassword.status).not.toBe(0);
+    expect(missingPassword.output).toMatch(/QOS_DEV_STAFF_ADMIN_PASSWORD/);
+    expect(await seededRowCounts()).toEqual(before);
+    expect(await storedPasswordHash()).toBeNull();
+  }, 240_000);
+
+  it("rolls back the staff user when the credential insert fails so a rerun can create it", async () => {
+    await sqlClient.unsafe(`
+      create or replace function qos.test_reject_staff_credential() returns trigger
+      language plpgsql as $$ begin raise exception 'credential insert rejected for test'; end $$;
+      create trigger test_reject_staff_credential before insert on qos.staff_auth_accounts
+      for each row execute function qos.test_reject_staff_credential();
+    `);
+    try {
+      await expect(ensureDevStaffAdmin(db, seedEnv)).rejects.toThrow();
+    } finally {
+      await sqlClient.unsafe(`
+        drop trigger if exists test_reject_staff_credential on qos.staff_auth_accounts;
+        drop function if exists qos.test_reject_staff_credential();
+      `);
+    }
+
+    const users = await db
+      .select({ id: staffAuthUsers.id })
+      .from(staffAuthUsers)
+      .where(eq(staffAuthUsers.email, SEED_EMAIL));
+    expect(users).toEqual([]);
+
+    const created = await ensureDevStaffAdmin(db, seedEnv);
+    expect(created).toMatchObject({ created: true, credentialStatus: "created" });
+    expect(await storedPasswordHash()).toBeTruthy();
+  });
+
+  it("distinguishes a user without any credential row from a disabled credential", async () => {
+    await db.insert(staffAuthUsers).values({
+      id: randomUUID(),
+      name: "Credential-less Fixture",
+      email: SEED_EMAIL,
+      emailVerified: false,
+    });
+
+    const failure = ensureDevStaffAdmin(db, seedEnv);
+    await expect(failure).rejects.toThrow(/no staff password credential/i);
+    await expect(ensureDevStaffAdmin(db, seedEnv)).rejects.not.toThrow(
+      /disabled/,
+    );
+    expect(await storedPasswordHash()).toBeNull();
+  });
+
+  it("stores the seed password exactly as provided, including surrounding whitespace", async () => {
+    const padded = "  Padded Seed 2026!  ";
+    await ensureDevStaffAdmin(db, {
+      ...seedEnv,
+      QOS_DEV_STAFF_ADMIN_PASSWORD: padded,
+    });
+    const hash = await storedPasswordHash();
+    expect(hash).toBeTruthy();
+    expect(await verifyPassword({ hash: hash!, password: padded })).toBe(true);
+    expect(await verifyPassword({ hash: hash!, password: padded.trim() })).toBe(
+      false,
+    );
   });
 });

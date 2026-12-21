@@ -71,3 +71,15 @@ export function staffPrivateCacheControl() {
     Vary: "Cookie",
   };
 }
+
+export function withStaffPrivateCache(response: Response) {
+  const headers = new Headers(response.headers);
+  for (const [name, value] of Object.entries(staffPrivateCacheControl())) {
+    headers.set(name, value);
+  }
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
