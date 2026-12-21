@@ -194,6 +194,67 @@ integration("payment setup · tenant administrator", () => {
     expect((await call("azur", "azur-admin")).data.draft).toBeNull();
   });
 
+  it("isolates operator authority and keeps retries, revocation and expiry bound to the reviewed route", async () => {
+    const { tenantId } = stores.azur;
+    const [source] = await connection.db.select().from(storefrontPaymentRoutes)
+      .where(eq(storefrontPaymentRoutes.tenantId, tenantId));
+    const identity = async (subject: string) => (await connection.db.select().from(staffIdentities)
+      .where(eq(staffIdentities.providerSubject, subject)))[0].id;
+    const admin = await identity("azur-admin");
+    const other = await identity("quotes-admin");
+    const user = await identity("azur-user");
+    const request = crypto.randomUUID();
+    const rollback = new Error("discard test operator");
+    // Only on the disposable integration DB. Roll back the role, grants and all writes.
+    await expect(connection.sql.begin(async tx => {
+      await tx`select set_config('qos.current_tenant_id', ${tenantId}, true)`;
+      const [owner] = await tx`select session_user as login`;
+      await tx`create role "route-test@example.test" login`;
+      await tx`grant usage on schema qos to "route-test@example.test"`;
+      await tx`grant execute on function qos.manage_route_approval(uuid,uuid,uuid,text,uuid,text,uuid)
+        to "route-test@example.test"`;
+      const [permissions] = await tx`select
+        has_function_privilege('qos_app','qos.manage_route_approval(uuid,uuid,uuid,text,uuid,text,uuid)','EXECUTE') as issue,
+        has_table_privilege('route-test@example.test','qos.payment_route_approvals','INSERT') as direct,
+        has_function_privilege('route-test@example.test','qos.apply_payment_route_switch(uuid,uuid,integer,uuid,text,text)','EXECUTE') as apply`;
+      expect(permissions).toMatchObject({ issue: false, direct: false, apply: false });
+      const call = async (action: string, actor = admin, id: string | null = request,
+        route: string | null = source.id, owner = "legacy_qos") =>
+        (await tx`select qos.manage_route_approval(${tenantId},${source.storefrontId},${route},
+          ${owner},${actor},${action},${id}) as result`)[0].result;
+      await tx`set local session authorization "route-test@example.test"`;
+      expect(await call("approve")).toBeNull();
+      await tx`set local session authorization ${tx(owner.login as string)}`;
+      await tx`insert into qos.payment_route_operators (tenant_id,storefront_id,login_name)
+        values (${tenantId},${source.storefrontId},'route-test@example.test')`;
+      await tx`set local session authorization "route-test@example.test"`;
+      expect(await call("preview", admin, null, null)).toMatchObject({ state: "preview", sourceRouteId: source.id });
+      expect(await call("approve", other)).toBeNull();
+      expect(await call("approve", user)).toBeNull();
+      expect(await call("approve", admin, request, crypto.randomUUID())).toBeNull();
+      expect(await call("approve", admin, request, source.id, "payments_service")).toBeNull();
+      const approval = await call("approve");
+      expect(approval).toMatchObject({ state: "approved", approvalId: request });
+      expect(await call("approve")).toEqual(approval);
+      expect(await call("approve", admin, crypto.randomUUID())).toBeNull();
+      const revoked = await call("revoke");
+      expect(revoked).toMatchObject({ state: "revoked" });
+      expect(await call("revoke")).toEqual(revoked);
+      expect(await call("approve")).toBeNull();
+      const fresh = crypto.randomUUID();
+      expect(await call("approve", admin, fresh)).toMatchObject({ approvalId: fresh });
+      await tx`set local session authorization ${tx(owner.login as string)}`;
+      await tx`update qos.payment_route_approvals set approved_at = now() - interval '16 minutes' where id = ${fresh}`;
+      await tx`set local session authorization "route-test@example.test"`;
+      expect(await call("approve", admin, fresh)).toBeNull();
+      await tx`set local session authorization ${tx(owner.login as string)}`;
+      await tx`update qos.staff_identities set email = 'ROUTE-test@example.test' where id = ${admin}`;
+      await tx`set local session authorization "route-test@example.test"`;
+      expect(await call("approve", admin, crypto.randomUUID())).toBeNull();
+      throw rollback;
+    })).rejects.toBe(rollback);
+  });
+
   it("requires an administrator and a fresh operator approval for each direction, preserving Quotes", async () => {
     const target = { ...stores.azur, subject: "azur-admin" };
     const { tenantId } = target;
