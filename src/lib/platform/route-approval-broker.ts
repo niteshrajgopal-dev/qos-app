@@ -54,7 +54,7 @@ function unique(values: readonly string[]) {
   return new Set(values).size === values.length;
 }
 
-export function readApprovalSettings(env: NodeJS.ProcessEnv): ApprovalSettings {
+export function readApprovalSettings(env: Readonly<Record<string, string | undefined>>): ApprovalSettings {
   if (env.QOS_ENVIRONMENT !== "dev" || env.QOS_ROUTE_APPROVAL_ENABLED !== "enabled" ||
       env.NODE_TLS_REJECT_UNAUTHORIZED === "0") throw Error("Route approval service is disabled.");
   try {
