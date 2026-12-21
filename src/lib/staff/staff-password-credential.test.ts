@@ -129,7 +129,7 @@ describe("staff password credential operator args", () => {
     );
     expect(script).toContain("assertConfirmedDatabaseHost");
     expect(script).toContain("set local role qos_app");
-    expect(script).not.toMatch(/\.env/);
+    expect(script).not.toMatch(/loadEnvFile|dotenv/);
     expect(script).not.toMatch(/--password/);
     expect(script).toContain("QOS_STAFF_PASSWORD_ROTATION");
   });

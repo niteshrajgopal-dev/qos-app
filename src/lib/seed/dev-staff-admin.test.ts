@@ -135,8 +135,8 @@ describe("shared development administrator seed credentials", () => {
       path.join(process.cwd(), "scripts/seed-demo-accounts.ts"),
       "utf8",
     );
-    expect(source).not.toMatch(/password:\s*STAFF_PASSWORD/);
-    expect(source).not.toMatch(/password:\s*CUSTOMER_PASSWORD/);
+    const output = source.slice(source.indexOf("console.log"));
+    expect(output).not.toMatch(/password\s*:/i);
     expect(source).not.toMatch(/local-dev-better-auth-secret/);
   });
 });

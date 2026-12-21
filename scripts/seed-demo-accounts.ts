@@ -8,7 +8,6 @@ import {
   customerAuthUsers,
   locations,
   organizations,
-  staffAuthUsers,
   staffIdentities,
   staffLocationScopes,
   staffMemberships,
@@ -23,8 +22,11 @@ import { createDraftProduct } from "@/lib/catalogue/products";
 import { getCustomerAuth } from "@/lib/customer/auth-server";
 import { defaultStorefrontDraftConfig } from "@/lib/storefront/default-theme";
 import { QUOTES_TENANT_PUBLIC_ID } from "@/lib/seed/constants";
+import {
+  ensureDevStaffAdmin,
+  requireExplicitAuthSecret,
+} from "@/lib/seed/dev-staff-admin";
 import { quotesLocationFixtures } from "@/lib/seed/fixtures/quotes-locations";
-import { getStaffAuth } from "@/lib/staff/auth-server";
 import {
   assignPublishedCollection,
   createStorefront,
@@ -43,10 +45,6 @@ const API_BASE =
 const QUOTES_HOST = "quotes.dev.qosapp.com";
 const STOREFRONT_PUBLIC_ID = "stf_quotes_e748d7fc";
 
-const STAFF_EMAIL = "staff.demo@qosapp.com";
-const STAFF_PASSWORD = "DemoStaff123!";
-const STAFF_NAME = "Quotes Demo Admin";
-
 const CUSTOMER_EMAIL = "checkout-demo@qosapp.com";
 const CUSTOMER_PASSWORD = "Password123!";
 const CUSTOMER_NAME = "Checkout Demo";
@@ -55,10 +53,10 @@ const PRODUCT_INTERNAL_NAME = "quotes-demo-latte";
 const MENU_INTERNAL_NAME = "quotes-demo-menu";
 
 function ensureAuthEnv() {
-  process.env.BETTER_AUTH_SECRET =
-    process.env.BETTER_AUTH_SECRET ||
-    process.env.STAFF_BETTER_AUTH_SECRET ||
-    "local-dev-better-auth-secret-with-length";
+  const secret = requireExplicitAuthSecret(process.env);
+  if (!process.env.BETTER_AUTH_SECRET?.trim()) {
+    process.env.BETTER_AUTH_SECRET = secret;
+  }
   process.env.BETTER_AUTH_URL =
     process.env.BETTER_AUTH_URL || `https://${QUOTES_HOST}`;
   process.env.STAFF_BETTER_AUTH_URL =
@@ -285,40 +283,7 @@ async function ensureQuotesDomain(
 async function ensureVerifiedStaffUser(
   db: Awaited<ReturnType<typeof createDbClient>>["db"],
 ) {
-  const auth = getStaffAuth();
-
-  const [existing] = await db
-    .select()
-    .from(staffAuthUsers)
-    .where(eq(staffAuthUsers.email, STAFF_EMAIL))
-    .limit(1);
-
-  if (!existing) {
-    await auth.api.signUpEmail({
-      body: {
-        email: STAFF_EMAIL,
-        password: STAFF_PASSWORD,
-        name: STAFF_NAME,
-      },
-    });
-  }
-
-  await db
-    .update(staffAuthUsers)
-    .set({ emailVerified: true, name: STAFF_NAME })
-    .where(eq(staffAuthUsers.email, STAFF_EMAIL));
-
-  const [user] = await db
-    .select()
-    .from(staffAuthUsers)
-    .where(eq(staffAuthUsers.email, STAFF_EMAIL))
-    .limit(1);
-
-  if (!user) {
-    throw new Error("Failed to create verified staff auth user.");
-  }
-
-  return user;
+  return ensureDevStaffAdmin(db, process.env);
 }
 
 async function ensureStaffAdminMembership(
@@ -326,6 +291,7 @@ async function ensureStaffAdminMembership(
   tenantId: string,
   locationIds: string[],
   staffUserId: string,
+  staffEmail: string,
 ) {
   return withTenantContext(db, tenantId, async (tx) => {
     const [existingIdentity] = await tx
@@ -342,14 +308,14 @@ async function ensureStaffAdminMembership(
           .insert(staffIdentities)
           .values({
             providerSubject: staffUserId,
-            email: STAFF_EMAIL,
+            email: staffEmail,
           })
           .returning();
         identity = created;
       } catch {
         await tx.execute(sql`
           insert into qos.staff_identities (provider_subject, email)
-          values (${staffUserId}, ${STAFF_EMAIL})
+          values (${staffUserId}, ${staffEmail})
           on conflict (provider_subject) do update set email = excluded.email
         `);
         const [created] = await tx
@@ -598,7 +564,8 @@ async function main() {
     db,
     tenant.id,
     seededLocations.map((location) => location.id),
-    staffUser.id,
+    staffUser.userId,
+    staffUser.email,
   );
 
   const published = await ensurePublishedDemoMenu(
@@ -617,8 +584,7 @@ async function main() {
       {
         staff: {
           url: `${API_BASE}/staff/sign-in`,
-          email: STAFF_EMAIL,
-          password: STAFF_PASSWORD,
+          email: staffUser.email,
           newProductUrl: `${API_BASE}/tenants/${tenant.id}/catalogue/products/new`,
           menusUrl: `${API_BASE}/tenants/${tenant.id}/catalogue/menus`,
           menuEditUrl: `${API_BASE}/tenants/${tenant.id}/catalogue/menus/${published.menuPublicId}/edit`,
@@ -626,7 +592,6 @@ async function main() {
         customer: {
           url: `https://${QUOTES_HOST}`,
           email: CUSTOMER_EMAIL,
-          password: CUSTOMER_PASSWORD,
           branch: "HBZ Stadium",
         },
         stripe: {
