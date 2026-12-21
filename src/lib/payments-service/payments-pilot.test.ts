@@ -3991,6 +3991,17 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
       const fake = newFake();
       const { row, checkout, operationId } = await startServicePayment(store, fake);
       expect(row.providerAccountId).toBe(adoption[key].providerAccountId);
+      expect(fake.requests.find(request => request.path === "/v1/payment-intents")?.body).toMatchObject({
+        merchant_id: adoption[key].merchantReference,
+        expected_publication: {
+          application_id: adoption.applicationId, merchant_id: adoption[key].merchantId,
+          binding_id: adoption[key].bindingId, config_version: adoption[key].bindingVersion,
+          provider_account_id: adoption[key].providerAccountId, destination_id: adoption[key].destinationId,
+          endpoint_url: adoption[key].inboxUrl, success_url: adoption[key].returnUrl, cancel_url: adoption[key].cancelUrl,
+          methods: adoption[key].methods, currencies: adoption[key].currencies,
+          operations: adoption[key].operations, capabilities: adoption[key].capabilities, mode: "sandbox",
+        },
+      });
       const rollback = { action: "switch", store: key, owner: "legacy_qos" };
       expect((await publish(rollback)).counts.written).toBe(1);
       try {
