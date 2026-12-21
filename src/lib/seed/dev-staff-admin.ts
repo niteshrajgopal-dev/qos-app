@@ -7,6 +7,7 @@ import type { DbClient } from "@/db/client";
 import { staffAuthAccounts, staffAuthUsers } from "@/db/schema";
 import type { EnvSource } from "@/lib/env";
 import { assertDevOnlySeedTarget } from "@/lib/seed/dev-only-environment";
+import { staffPasswordPolicyError } from "@/lib/staff/password-policy";
 
 export class DevStaffAdminSeedError extends Error {
   constructor(message: string) {
@@ -45,7 +46,8 @@ export function readDevStaffAdminSeedInput(
   env: EnvSource,
 ): DevStaffAdminSeedInput {
   const email = env.QOS_DEV_STAFF_ADMIN_EMAIL?.trim().toLowerCase() ?? "";
-  const password = env.QOS_DEV_STAFF_ADMIN_PASSWORD?.trim() ?? "";
+  // Used exactly as provided: surrounding whitespace is part of the password.
+  const password = env.QOS_DEV_STAFF_ADMIN_PASSWORD ?? "";
   const name = env.QOS_DEV_STAFF_ADMIN_NAME?.trim() || "Staff administrator";
 
   if (!email) {
@@ -53,10 +55,17 @@ export function readDevStaffAdminSeedInput(
       "QOS_DEV_STAFF_ADMIN_EMAIL is required. Refusing to use an embedded shared-admin address.",
     );
   }
-  if (!password) {
+  if (!password.trim()) {
     throw new DevStaffAdminSeedError(
       "QOS_DEV_STAFF_ADMIN_PASSWORD is required. Refusing to use an embedded or fallback staff password.",
     );
+  }
+  const policyError = staffPasswordPolicyError(
+    password,
+    "QOS_DEV_STAFF_ADMIN_PASSWORD",
+  );
+  if (policyError) {
+    throw new DevStaffAdminSeedError(policyError);
   }
 
   return { email, password, name };
@@ -107,7 +116,12 @@ export async function ensureDevStaffAdmin(
     const credential = accounts.find(
       (account) => account.providerId === CREDENTIAL_PROVIDER,
     );
-    if (!credential?.password) {
+    if (!credential) {
+      throw new DevStaffAdminSeedError(
+        "Refusing to seed: the staff user exists but has no staff password credential. Repair or remove the partial account first.",
+      );
+    }
+    if (!credential.password) {
       throw new DevStaffAdminSeedError(
         "Refusing to restore a disabled staff password credential.",
       );
@@ -124,18 +138,22 @@ export async function ensureDevStaffAdmin(
   const passwordHash = await hashStaffPassword(input.password);
   const userId = randomUUID();
 
-  await db.insert(staffAuthUsers).values({
-    id: userId,
-    name: input.name,
-    email: input.email,
-    emailVerified: true,
-  });
-  await db.insert(staffAuthAccounts).values({
-    id: randomUUID(),
-    userId,
-    accountId: userId,
-    providerId: CREDENTIAL_PROVIDER,
-    password: passwordHash,
+  // One transaction: a failed credential insert must not leave a user row
+  // that a rerun would mistake for a disabled account.
+  await db.transaction(async (tx) => {
+    await tx.insert(staffAuthUsers).values({
+      id: userId,
+      name: input.name,
+      email: input.email,
+      emailVerified: true,
+    });
+    await tx.insert(staffAuthAccounts).values({
+      id: randomUUID(),
+      userId,
+      accountId: userId,
+      providerId: CREDENTIAL_PROVIDER,
+      password: passwordHash,
+    });
   });
 
   return {

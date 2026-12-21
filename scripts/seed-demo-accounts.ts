@@ -22,8 +22,10 @@ import { createDraftProduct } from "@/lib/catalogue/products";
 import { getCustomerAuth } from "@/lib/customer/auth-server";
 import { defaultStorefrontDraftConfig } from "@/lib/storefront/default-theme";
 import { QUOTES_TENANT_PUBLIC_ID } from "@/lib/seed/constants";
+import { assertDevOnlySeedTarget } from "@/lib/seed/dev-only-environment";
 import {
   ensureDevStaffAdmin,
+  readDevStaffAdminSeedInput,
   requireExplicitAuthSecret,
 } from "@/lib/seed/dev-staff-admin";
 import { quotesLocationFixtures } from "@/lib/seed/fixtures/quotes-locations";
@@ -53,6 +55,9 @@ const PRODUCT_INTERNAL_NAME = "quotes-demo-latte";
 const MENU_INTERNAL_NAME = "quotes-demo-menu";
 
 function ensureAuthEnv() {
+  // Fail closed before any tenant, location, storefront, or domain write.
+  readDevStaffAdminSeedInput(process.env);
+  assertDevOnlySeedTarget(process.env);
   const secret = requireExplicitAuthSecret(process.env);
   if (!process.env.BETTER_AUTH_SECRET?.trim()) {
     process.env.BETTER_AUTH_SECRET = secret;

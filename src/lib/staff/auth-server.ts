@@ -8,6 +8,7 @@ import {
   staffAuthUsers,
   staffAuthVerifications,
 } from "@/db/schema";
+import { allowStaffSessionCreate } from "@/lib/staff/credential-guard";
 import {
   readStaffEntra,
   staffEntraPlugin,
@@ -79,30 +80,43 @@ export function getStaffAuth(): StaffAuth {
         ? [verification]
         : [],
     hooks: entra ? { before: staffEntraGuard } : undefined,
-    databaseHooks: entra
-      ? {
-          account: {
-            create: {
-              before: async (account) => {
-                if (
-                  account.providerId !== "microsoft" ||
-                  account.accountId !== entra.accountId
-                )
-                  return false;
-                // QOS needs a stable identity only. Do not retain Graph or ID tokens.
-                return {
-                  data: {
-                    ...account,
-                    accessToken: null,
-                    refreshToken: null,
-                    idToken: null,
-                  },
-                };
+    databaseHooks: {
+      session: {
+        create: {
+          // Disabled or concurrently rotated credentials must not gain a
+          // session through any sign-in method, including linked social.
+          before: async (session, context) => {
+            if (!(await allowStaffSessionCreate(session.userId, context))) {
+              return false;
+            }
+          },
+        },
+      },
+      ...(entra
+        ? {
+            account: {
+              create: {
+                before: async (account) => {
+                  if (
+                    account.providerId !== "microsoft" ||
+                    account.accountId !== entra.accountId
+                  )
+                    return false;
+                  // QOS needs a stable identity only. Do not retain Graph or ID tokens.
+                  return {
+                    data: {
+                      ...account,
+                      accessToken: null,
+                      refreshToken: null,
+                      idToken: null,
+                    },
+                  };
+                },
               },
             },
-          },
-        }
-      : undefined,
+          }
+        : {}),
+    },
     emailVerification: {
       sendOnSignUp: !!verification,
       sendOnSignIn: !!verification,
