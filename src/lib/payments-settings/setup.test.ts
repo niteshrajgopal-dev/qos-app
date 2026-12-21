@@ -72,6 +72,13 @@ integration("payment setup · tenant administrator", () => {
         ...scope, routeVersion: 3, bindingVersion: 2, processingOwner: "payments_service",
         publishedBy: key + "-admin", providerAccountId: "00000000-0000-4000-8000-00000000001" + suffix,
         policy: {
+          publication: {
+            bindingId: "00000000-0000-4000-8000-00000000002" + suffix,
+            destinationId: "00000000-0000-4000-8000-000000000030",
+            inboxUrl: "https://api.fixture.invalid/api/webhooks/payments",
+            methods: ["card"], currencies: ["AED"], capabilities: ["hosted_redirect", "partial_refund"],
+            operations: ["initiate", "authenticate_callback", "retrieve", "reconcile", "refund"],
+          },
           ...urls(key), schemaVersion: 1, environment: "sandbox", provider: "stripe", currency: "AED",
           locationPublicIds: [hierarchy.location.publicId], redirectAllowlist: ["checkout.stripe.com"],
           hostedCheckout: true, card: true, refunds: true, partialRefunds: true,
@@ -284,17 +291,24 @@ integration("payment setup · tenant administrator", () => {
     await expect(apply({ ...input, basis })).rejects.toMatchObject({ statusCode: 403 });
     await expect(apply({ ...input, expectedDraftRevision: 1 })).rejects.toMatchObject({ statusCode: 409 });
     const manifest = vi.spyOn(payments, "checkSandboxManifest").mockResolvedValue("supported");
+    const comparison = vi.spyOn(payments, "checkPublication").mockResolvedValueOnce(false).mockResolvedValue(true);
     const card = vi.spyOn(payments, "checkMerchantCard").mockResolvedValueOnce("disabled").mockResolvedValue("enabled");
     try {
       const concurrent = await Promise.allSettled([apply(input), apply(input)]);
       expect(concurrent.filter(r => r.status === "fulfilled")).toHaveLength(1);
       expect(manifest).not.toHaveBeenCalled();
+      expect(comparison).not.toHaveBeenCalled();
       await expect(apply(input)).rejects.toMatchObject({ statusCode: 409 });
       const after = (await call("azur", "azur-admin")).data;
       expect(after.current.operator).toMatchObject({ routeVersion: 4, processingOwner: "legacy_qos" });
       const restore = { ...input, action: "activate", basis: { ...azurBasis, routeVersion: 4 },
         approvalId: await approve(4, "payments_service") };
       await expect(apply(restore)).rejects.toMatchObject({ statusCode: 400 });
+      await expect(apply(restore)).rejects.toMatchObject({ statusCode: 400 });
+      expect(comparison).toHaveBeenCalledWith(expect.anything(), "example-azur", expect.objectContaining({
+        config_version: 2, binding_id: "00000000-0000-4000-8000-000000000022",
+        success_url: urls("azur").returnUrl,
+      }));
       await expect(apply(restore)).resolves.toMatchObject({ routeVersion: 5, processingOwner: "payments_service" });
       expect(card).toHaveBeenCalledWith(expect.anything(), "example-azur");
       const routes = await connection.db.select().from(storefrontPaymentRoutes)

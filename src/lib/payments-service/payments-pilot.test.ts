@@ -95,6 +95,8 @@ vi.mock("@/lib/payments-service/client", async (importOriginal) => {
   const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
   return {
     ...actual,
+    checkPublication: async (_config: unknown, reference: string, expected: { config_version: number }) =>
+      ["quotes-sandbox", "azur-sandbox"].includes(reference) && expected.config_version === 4,
     createPaymentsServiceClient: (
       config: Parameters<typeof actual.createPaymentsServiceClient>[0],
       deps: Parameters<typeof actual.createPaymentsServiceClient>[1] = {},

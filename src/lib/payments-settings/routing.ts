@@ -1,3 +1,4 @@
+import { expectedPublication, publicationEvidence } from "@/lib/payments-service/publication";
 import { and, desc, eq, or, sql } from "drizzle-orm";
 import { z } from "zod";
 
@@ -17,6 +18,7 @@ import type { DbTransaction } from "@/lib/tenant/context";
 // unsupported publication disables new attempts, never the existing inbox.
 export const routePolicy = z.strictObject({
   schemaVersion: z.literal(1),
+  publication: publicationEvidence.optional(),
   environment: z.literal("sandbox"),
   provider: z.literal("stripe"),
   currency: z.literal("AED"),
@@ -114,7 +116,7 @@ export async function configuredBinding(
     await registeredReturnHost(tx, tenantId, store.storefrontId, policy);
   const service = route?.processingOwner === "payments_service";
   const legacyAvailable = valid && legacyReady(env);
-  const ready = valid && !!route && (service ? serviceReady(merchant.applicationId, env) : legacyAvailable);
+  const ready = valid && !!route && (service ? !!policy?.publication && serviceReady(merchant.applicationId, env) : legacyAvailable);
   const branches = await boundBranches(tx, tenantId, store.storefrontId);
   const locationPublicIds = branches.filter(branch =>
     branch.status === "active" && policy?.locationPublicIds.includes(branch.publicId),
@@ -178,7 +180,10 @@ export async function pinnedServicePolicy(
 ) {
   if (!attempt.paymentRouteId || !attempt.providerAccountId ||
       !attempt.paymentsMerchantKey || !attempt.paymentsMerchantReference) return null;
-  const [record] = await tx.select({ policy: routes.policy, applicationId: merchants.applicationId })
+  const [record] = await tx.select({
+    policy: routes.policy, applicationId: merchants.applicationId, merchantId: merchants.merchantId,
+    bindingVersion: routes.bindingVersion, providerAccountId: routes.providerAccountId,
+  })
     .from(routes).innerJoin(merchants, and(
       eq(merchants.tenantId, routes.tenantId), eq(merchants.storefrontId, routes.storefrontId),
     )).innerJoin(baskets, and(
@@ -190,5 +195,8 @@ export async function pinnedServicePolicy(
       eq(merchants.merchantReference, attempt.paymentsMerchantReference),
     )).limit(1);
   if (!record || record.applicationId !== process.env.PAYMENTS_SERVICE_APPLICATION_ID?.trim().toLowerCase()) return null;
-  return routePolicy.safeParse(record.policy).data ?? null;
+  const policy = routePolicy.safeParse(record.policy).data;
+  if (!policy) return null;
+  // Only pre-upgrade obligations can reference a policy without publication evidence.
+  return { ...policy, expectedPublication: expectedPublication(record, record, policy) };
 }

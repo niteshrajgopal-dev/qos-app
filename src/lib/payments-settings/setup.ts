@@ -1,8 +1,9 @@
+import { expectedPublication } from "@/lib/payments-service/publication";
 import { sql } from "drizzle-orm";
 import { z } from "zod";
 
 import { recordTenantAuditEventInTx } from "@/lib/audit/tenant-audit";
-import { checkMerchantCard, checkSandboxManifest } from "@/lib/payments-service/client";
+import { checkPublication, checkMerchantCard, checkSandboxManifest } from "@/lib/payments-service/client";
 import type { DbClient } from "@/db/client";
 import type { EnvSource } from "@/lib/env";
 import { PAYMENTS_EVENT_SIGNING_SECRET_ENV, readPaymentsServiceApiConfig } from "@/lib/payments-service/config";
@@ -225,15 +226,19 @@ export async function switchPaymentRoute(db: DbClient, target: Target, body: unk
       const runtime = connection(env, publication.merchant.applicationId);
       if (!runtime.applicationMatches || !runtime.inboxConfigured) throw stale();
     } else if (!operator.legacyCheckoutReturn.ready) throw stale();
-    return { store, route, operator };
+    return { store, route, operator, merchant: publication.merchant };
   }
 
   // No external request under a reservation lock. Rollback remains independent of Payments.
   if (owner === "payments_service") {
-    const { operator } = await withTenantContext(db, tenantId, tx => review(tx, false));
+    const { operator, route, merchant } = await withTenantContext(db, tenantId, tx => review(tx, false));
+    const policy = routePolicy.safeParse(route.policy).data;
+    const expected = policy && expectedPublication(merchant, route, policy);
+    if (!expected) throw stale();
     const config = readPaymentsServiceApiConfig(env);
     if (await checkSandboxManifest(config) !== "supported" ||
-        await checkMerchantCard(config, operator.merchantReference) !== "enabled") {
+        await checkMerchantCard(config, operator.merchantReference) !== "enabled" ||
+        !await checkPublication(config, merchant.merchantReference, expected)) {
       throw new StorefrontError("Verify the published Payments merchant and AED card availability.");
     }
   }

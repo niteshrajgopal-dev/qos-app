@@ -1,3 +1,4 @@
+import type { ExpectedPublication } from "./publication";
 import { z } from "zod";
 import { randomUUID } from "node:crypto";
 
@@ -63,6 +64,7 @@ export type PaymentsCallResult<T> =
 export type PaymentsTokenProvider = (scope: string) => Promise<string>;
 
 export type CreatePaymentIntentInput = {
+  expectedPublication?: ExpectedPublication;
   merchantReference: string;
   amountMinor: string;
   currency: "AED";
@@ -416,6 +418,7 @@ export function createPaymentsServiceClient(
         response = await send("POST", "/v1/payment-intents", auth.token, {
           idempotencyKey: input.idempotencyKey,
           body: {
+            ...(input.expectedPublication && { expected_publication: input.expectedPublication }),
             merchant_id: input.merchantReference,
             amount_minor: input.amountMinor,
             currency: input.currency,
@@ -637,5 +640,25 @@ export async function checkStripeSandboxRead(
     return parsed.success ? parsed.data.access : "unavailable";
   } catch {
     return "unavailable";
+  }
+}
+
+const publicationMatch = z.strictObject({ matches: z.literal(true) });
+
+export async function checkPublication(
+  config: PaymentsServiceApiConfig, reference: string, expected: ExpectedPublication,
+  deps: PaymentsDependencies = {},
+) {
+  if (!reference.trim() || expected.application_id !== config.applicationId) return false;
+  try {
+    const { authorize, send } = transport(config, deps);
+    const auth = await authorize("Payments.Read");
+    if (auth.kind !== "ok") return false;
+    const response = await send("POST", "/v1/payment-methods/check-publication", auth.token, {
+      body: { merchant_id: reference, provider: "stripe", expected_publication: expected },
+    });
+    return response.status === 200 && publicationMatch.safeParse(await readJson(response)).success;
+  } catch {
+    return false;
   }
 }

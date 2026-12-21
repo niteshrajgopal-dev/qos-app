@@ -1,3 +1,5 @@
+import { checkPublication } from "@/lib/payments-service/client";
+import { expectedPublication, publicationEvidence } from "@/lib/payments-service/publication";
 import { createHash } from "node:crypto";
 import { isDeepStrictEqual } from "node:util";
 import { and, eq, sql } from "drizzle-orm";
@@ -30,6 +32,7 @@ const evidence = z.strictObject({
   providerAccountId: z.uuid(), bindingVersion: z.number().int().positive(),
   state: z.literal("published"), mode: z.literal("sandbox"), provider: z.literal("stripe"),
   returnUrl: z.string(), cancelUrl: z.string(),
+  bindingId: z.uuid(), destinationId: z.uuid(), inboxUrl: z.string(),
   operations: z.array(z.string()), currencies: z.array(z.string()), methods: z.array(z.string()),
   capabilities: z.array(z.string()),
 });
@@ -108,6 +111,7 @@ async function planStore(
         !isDeepStrictEqual([...parsed.locationPublicIds].sort(), [...branches].sort())) issues.push("stored route drift");
     if (request.owner === "payments_service") {
       const api = readPaymentsServiceApiConfig(env);
+      if (!parsed?.publication) issues.push("missing publication evidence");
       if (prior.merchant.applicationId !== api.applicationId ||
           !api.allowedRedirectHosts.includes("checkout.stripe.com")) issues.push("service identity or redirect drift");
     }
@@ -134,11 +138,11 @@ async function planStore(
   if (mapping.legacyRedirect === "server_checkout_urls" &&
       (env.STRIPE_CHECKOUT_SUCCESS_URL !== withStripeSessionPlaceholder(urls.returnUrl) ||
        env.STRIPE_CHECKOUT_CANCEL_URL !== urls.cancelUrl)) issues.push("legacy redirect change");
-  if (!["initiate", "authenticate_callback", "retrieve", "reconcile", "refund"].every(op => input.operations.includes(op)) ||
-      !input.currencies.includes("AED") || !input.methods.includes("card") ||
-      !input.capabilities.includes("hosted_redirect") || !input.capabilities.includes("partial_refund")) {
-    issues.push("unsupported binding grants");
-  }
+  const { bindingId, destinationId, inboxUrl, operations, currencies, methods, capabilities } = input;
+  const publication = publicationEvidence.safeParse({
+    bindingId, destinationId, inboxUrl, operations, currencies, methods, capabilities,
+  }).data;
+  if (!publication) issues.push("unsupported binding grants or destinations");
   // Preserve historical keys. A different reference on an existing service
   // attempt needs investigation, never an automatic reassignment.
   const [history] = await tx.execute<{ mismatch: boolean }>(sql`
@@ -151,19 +155,22 @@ async function planStore(
              or (a.payments_merchant_key = ${key} and b.storefront_id <> ${storefrontId}))
     ) as mismatch`);
   if (history.mismatch) issues.push("historical merchant mismatch");
-  const policy = routePolicy.parse({
+  const original = routePolicy.parse({
     schemaVersion: 1, environment: "sandbox", provider: "stripe", currency: "AED",
     locationPublicIds: Object.keys(pilots[key].branches).sort(), ...urls,
     redirectAllowlist: ["checkout.stripe.com"], card: true, hostedCheckout: true, refunds: true, partialRefunds: true,
   });
-  if (prior && (!prior.route || !isDeepStrictEqual(policy, prior.route.policy) ||
+  const policy = { ...original, publication };
+  // Upgrade only an identical legacy policy. Never replace reviewed evidence in place.
+  const upgrade = !!prior?.route && isDeepStrictEqual(original, prior.route.policy);
+  if (prior && (!prior.route || (!upgrade && !isDeepStrictEqual(policy, prior.route.policy)) ||
       prior.route.providerAccountId !== input.providerAccountId || prior.route.bindingVersion !== input.bindingVersion)) {
     issues.push("existing account, binding version or policy differs");
   }
   const requestedOwner = currentOwner ?? "payments_service";
   return {
     merchant, insertMerchant: !prior, current, currentOwner, requestedOwner, branches, issues,
-    insertRoute: prior ? null : {
+    insertRoute: prior && !upgrade ? null : {
       ...base, processingOwner: requestedOwner, policy,
       providerAccountId: input.providerAccountId, bindingVersion: input.bindingVersion,
     },
@@ -178,6 +185,9 @@ export async function migratePilotRoutes(
   if (!parsed.success) throw new Error("Invalid sandbox routing input");
   const request = parsed.data;
   if (request.action === "adopt" && (request.applicationId !== readPaymentsServiceApiConfig(env).applicationId ||
+      request.quotes.bindingId === request.azur.bindingId ||
+      request.quotes.destinationId !== request.azur.destinationId ||
+      request.quotes.inboxUrl !== request.azur.inboxUrl ||
       request.quotes.merchantId === request.azur.merchantId ||
       request.quotes.merchantReference === request.azur.merchantReference)) {
     throw new Error("Pilot application or merchant identity conflict");
@@ -186,7 +196,7 @@ export async function migratePilotRoutes(
     throw new Error("A reviewed digest and actor are required");
   }
   const keys = request.action === "adopt" ? PAYMENTS_MERCHANT_KEYS : [request.store];
-  return db.transaction(async tx => {
+  const run = (approval?: Approval) => db.transaction(async tx => {
     const plans: Plan[] = [];
     for (const key of keys) plans.push(await planStore(tx, request, key, env, !!approval));
     const ready = plans.every(plan => !plan.issues.length);
@@ -200,7 +210,7 @@ export async function migratePilotRoutes(
         await tx.insert(routes).values({ ...plan.insertRoute!, publishedBy: approval.actor.trim() });
       }
     }
-    return {
+    const result = {
       ready, digest: ready ? digest : null,
       counts: { stores: plans.length, branches: plans.reduce((n, plan) => n + plan.branches.length, 0),
         proposed: changes.length, written: approval ? changes.length : 0 },
@@ -209,5 +219,23 @@ export async function migratePilotRoutes(
         currentOwner: plan.currentOwner, requestedOwner: plan.requestedOwner, issues: plan.issues,
       })),
     };
+    return { result, changes };
   }, { isolationLevel: "serializable", accessMode: approval ? "read write" : "read only" });
+
+  // Preflight outside the write transaction. The digest covers the full immutable
+  // evidence and is recomputed while holding the route locks before any insert.
+  const { result, changes } = await run();
+  if (!approval) return result;
+  if (!result.ready || (changes.length && result.digest !== approval.digest)) {
+    throw new Error("Blocked or stale routing preview");
+  }
+  for (const { insertRoute: route, merchant } of changes) {
+    if (route?.processingOwner !== "payments_service") continue;
+    const expected = expectedPublication(merchant, route, routePolicy.parse(route.policy));
+    if (!expected || !await checkPublication(readPaymentsServiceApiConfig(env), merchant.merchantReference, expected)) {
+      throw new Error("Blocked by Payments publication comparison");
+    }
+  }
+  if (!changes.length) return result;
+  return (await run(approval)).result;
 }
