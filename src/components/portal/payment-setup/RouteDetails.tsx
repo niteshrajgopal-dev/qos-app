@@ -62,7 +62,7 @@ export function RouteDetails({ selection, data, urls, update, review, canReview,
             disabled={!canReview} onClick={() => review(rollback ? "rollback" : "activate")}>
             {rollback ? "Preview rollback" : "Preview activation"}
           </button>
-          <PortalNotice>Publishing a route and switching new orders require Payments Studio approval. Previews leave the current route unchanged.</PortalNotice>
+          <PortalNotice>Switching new orders requires a time-limited operator approval for this store. Previewing leaves the current route unchanged.</PortalNotice>
         </PortalPanel>
         <PortalPanel className={styles.card}>
           <h2 className="qosp-panel-title">Connection</h2>

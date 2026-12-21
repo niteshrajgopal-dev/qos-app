@@ -1,5 +1,6 @@
 "use client";
 
+import type { SaveResult } from "./setup-client";
 import { useEffect, useState } from "react";
 import { RefreshCw } from "lucide-react";
 
@@ -104,7 +105,7 @@ type WorkspaceProps = {
 
 function StoreWorkspace(props: WorkspaceProps) {
   const [revision, setRevision] = useState(0);
-  const [saved, setSaved] = useState<boolean | number>(false);
+  const [saved, setSaved] = useState<SaveResult>(false);
   return <Snapshot key={revision} {...props} saved={saved} reload={success => {
     props.onDirty(false);
     setSaved(success);
@@ -114,7 +115,7 @@ function StoreWorkspace(props: WorkspaceProps) {
 
 // Remount on scope changes before paint. A late read can never populate another store.
 function Snapshot({ selection, store, onDirty, onDenied, reload, saved }: WorkspaceProps & {
-  reload: (success: boolean | number) => void; saved: boolean | number;
+  reload: (success: SaveResult) => void; saved: SaveResult;
 }) {
   const [data, setData] = useState<PaymentSetup>();
   const [failure, setFailure] = useState<SetupStatus>();

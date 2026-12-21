@@ -1,4 +1,4 @@
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 
 import { matchesSetup } from "@/components/portal/payment-setup/setup-client";
@@ -15,7 +15,9 @@ import { createTenantHierarchy } from "@/lib/tenant/repository";
 import { defaultTenantPaymentSettings, findPublicPaymentSettingsLeaks } from "./contract";
 import { FIXTURE_SHARED_ENV, FIXTURE_STORES } from "./fixture-builder";
 import { publishStorefrontPaymentSettingsAsAdministrator, saveStorefrontPaymentSettingsDraftAsAdministrator } from "./repository";
-import type { PaymentSetup } from "./setup";
+import * as payments from "@/lib/payments-service/client";
+import { withTenantContext } from "@/lib/tenant/context";
+import { switchPaymentRoute, type PaymentSetup } from "./setup";
 
 const auth = vi.hoisted(() => vi.fn());
 vi.mock("@/lib/staff/auth", async importOriginal => ({
@@ -190,5 +192,60 @@ integration("payment setup · tenant administrator", () => {
     expect(updated.history.design.by).toBe("quotes-admin@example.test");
     expect(updated.draft).toMatchObject({ configVersion: 2, draftRevision: 1 });
     expect((await call("azur", "azur-admin")).data.draft).toBeNull();
+  });
+
+  it("requires an administrator and a fresh operator approval for each direction, preserving Quotes", async () => {
+    const target = { ...stores.azur, subject: "azur-admin" };
+    const { tenantId } = target;
+    const azurBasis = { ...basis, locationPublicId: "loc_al-warqaa_a8e66638" };
+    const env = { ...process.env, STRIPE_SECRET_KEY: ["sk", "test", "fixture"].join("_"),
+      STRIPE_WEBHOOK_SECRET: "fixture", PAYMENTS_PROVIDER: "stripe", PAYMENTS_MODE: "sandbox" };
+    const approve = (version: number, owner: string, expired = false) =>
+      withTenantContext(connection.db, tenantId, async tx => {
+        const [row] = await tx.execute<{ id: string }>(sql`
+          insert into qos.payment_route_approvals
+            (tenant_id, source_route_id, target_owner, administrator_subject, approved_by, approved_at)
+          select tenant_id, id, ${owner}, ${target.subject}, 'operator',
+            now() - ${expired ? 20 : 0} * interval '1 minute'
+          from qos.storefront_payment_routes where tenant_id = ${tenantId} and route_version = ${version}
+          returning id`);
+        return row.id;
+      });
+    const apply = (input: unknown, subject = target.subject) =>
+      switchPaymentRoute(connection.db, { ...target, subject }, input, env);
+    const input = { action: "rollback", basis: azurBasis, expectedDraftRevision: 0,
+      approvalId: await approve(3, "legacy_qos", true) };
+    await expect(apply(input)).rejects.toMatchObject({ statusCode: 409 });
+    input.approvalId = await approve(3, "legacy_qos");
+    await expect(apply(input, "azur-user")).rejects.toMatchObject({ statusCode: 403 });
+    await expect(apply(input, "quotes-admin")).rejects.toMatchObject({ statusCode: 403 });
+    await expect(apply({ ...input, providerAccountId: "foreign" })).rejects.toMatchObject({ statusCode: 400 });
+    await expect(apply({ ...input, basis })).rejects.toMatchObject({ statusCode: 403 });
+    await expect(apply({ ...input, expectedDraftRevision: 1 })).rejects.toMatchObject({ statusCode: 409 });
+    const manifest = vi.spyOn(payments, "checkSandboxManifest").mockResolvedValue("supported");
+    const card = vi.spyOn(payments, "checkMerchantCard").mockResolvedValueOnce("disabled").mockResolvedValue("enabled");
+    try {
+      const concurrent = await Promise.allSettled([apply(input), apply(input)]);
+      expect(concurrent.filter(r => r.status === "fulfilled")).toHaveLength(1);
+      expect(manifest).not.toHaveBeenCalled();
+      await expect(apply(input)).rejects.toMatchObject({ statusCode: 409 });
+      const after = (await call("azur", "azur-admin")).data;
+      expect(after.current.operator).toMatchObject({ routeVersion: 4, processingOwner: "legacy_qos" });
+      const restore = { ...input, action: "activate", basis: { ...azurBasis, routeVersion: 4 },
+        approvalId: await approve(4, "payments_service") };
+      await expect(apply(restore)).rejects.toMatchObject({ statusCode: 400 });
+      await expect(apply(restore)).resolves.toMatchObject({ routeVersion: 5, processingOwner: "payments_service" });
+      expect(card).toHaveBeenCalledWith(expect.anything(), "example-azur");
+      const routes = await connection.db.select().from(storefrontPaymentRoutes)
+        .where(eq(storefrontPaymentRoutes.tenantId, tenantId)).orderBy(storefrontPaymentRoutes.routeVersion);
+      expect(routes.map(r => r.routeVersion)).toEqual([3, 4, 5]);
+      for (const row of routes.slice(1)) expect(row).toMatchObject({
+        policy: routes[0].policy, providerAccountId: routes[0].providerAccountId,
+        bindingVersion: 2, publishedBy: target.subject,
+      });
+      expect((await call("quotes", "quotes-admin")).data.current.operator.routeVersion).toBe(3);
+    } finally {
+      vi.restoreAllMocks();
+    }
   });
 });

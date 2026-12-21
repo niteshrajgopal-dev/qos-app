@@ -125,6 +125,18 @@ async function walkthrough(key, width, locale) {
       if (read !== undefined) assert.equal(read, "3");
       return send({ ...scope, routeVersion: 3, access: "supported", merchantCard: "enabled", stripeRead: read ? "verified" : undefined });
     }
+    if (path === endpoint + "setup/switch" && req.method() === "POST") {
+      const change = req.postDataJSON();
+      assert.equal(req.headers()["x-qos-route-confirmation"], "new-orders");
+      assert.equal(change.action, rolledBack ? "activate" : "rollback");
+      assert.equal(change.basis.routeVersion, rolledBack ? 4 : 3);
+      assert.equal(change.approvalId, rolledBack ? "activation" : "rollback");
+      assert.equal(change.tenant, undefined);
+      rolledBack = !rolledBack;
+      if (!rolledBack) data.current.operator.routeVersion = 5;
+      return send({ ...scope, routeVersion: rolledBack ? 4 : 5,
+        processingOwner: rolledBack ? "legacy_qos" : "payments_service" });
+    }
     calls.push([req.method(), path]);
     if (path === endpoint + "draft" && req.method() === "PUT") {
       const v = req.postDataJSON();
@@ -136,6 +148,7 @@ async function walkthrough(key, width, locale) {
     if (path === endpoint + "setup" && req.method() === "POST") {
       const { action, basis, expectedDraftRevision } = req.postDataJSON();
       return send({
+        approval: action === "check" ? null : { id: rolledBack ? "activation" : "rollback", expiresAt: new Date(Date.now() + 900000).toISOString() },
         kind: "preview", ...scope, ...basis, expectedDraftRevision, action,
         currentOwner: rolledBack ? "legacy_qos" : "payments_service", proposedOwner: action === "rollback" ? "legacy_qos" : "payments_service",
         manifest: { ...data.publicPreview, configVersion: 1 }, issues: [],
@@ -233,9 +246,8 @@ async function walkthrough(key, width, locale) {
     await expectPreview("Rollback preview", { configured: true, checkout: paymentsCheckout });
     await fit("route");
     assert.deepEqual(calls.map(([method]) => method), ["PUT", "POST", "POST"]);
-    // Supply a separate recorded rollback fixture. There is no mutation endpoint in this screen.
-    rolledBack = true;
-    await btn("Reload store").click();
+    await btn("Roll back new orders to QOS").press("Enter");
+    await page.getByText(/Route v4 confirmed/).waitFor();
     await btn("Route & readiness").click();
     await btn("Preview activation").click();
     await page.getByRole("heading", { name: "Activation preview" }).waitFor();
@@ -269,6 +281,8 @@ async function walkthrough(key, width, locale) {
     await btn("Preview activation").click();
     await expectPreview("Activation preview", { configured: false, checkout: ["Legacy checkout available"] });
     await fit("switch-back");
+    await btn("Activate Payments for new orders").press("Enter");
+    await page.getByText(/Route v5 confirmed/).waitFor();
     await btn("Checkout design").click();
     stale = true;
     await buttonText.fill("Changed elsewhere");

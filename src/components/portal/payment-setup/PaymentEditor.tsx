@@ -7,12 +7,12 @@ import { useUnsavedWork } from "@/components/staff/branch-change-guard";
 import { useStaffLocale } from "@/components/staff/StaffLocaleProvider";
 import type { PaymentPreview, PaymentSetup } from "@/lib/payments-settings/setup";
 import { CheckoutDesign } from "./CheckoutDesign";
-import { Changes, RouteDetails } from "./RouteDetails";
+import { Changes, RouteDetails, ownerLabel } from "./RouteDetails";
 import { SetupPreview } from "./SetupPreview";
-import { checkDesign, checkServiceAccess, draftRequest, errorState, publishDesign, reviewableDesign, saveDesign, SetupError, type Selection, type Store } from "./setup-client";
+import { applyRoute, type SaveResult, checkDesign, checkServiceAccess, draftRequest, errorState, publishDesign, reviewableDesign, saveDesign, SetupError, type Selection, type Store } from "./setup-client";
 import styles from "./setup.module.css";
 
-type Action = PaymentPreview["action"] | "save" | "publish" | "access" | "provider";
+type Action = PaymentPreview["action"] | "save" | "publish" | "access" | "provider" | "switch";
 
 type EditorProps = {
   selection: Selection;
@@ -20,8 +20,8 @@ type EditorProps = {
   store: Store;
   onDirty: (value: boolean) => void;
   onDenied: () => void;
-  reload: (saved: boolean | number) => void;
-  saved: boolean | number;
+  reload: (saved: SaveResult) => void;
+  saved: SaveResult;
 };
 
 export function PaymentEditor({ selection, data, store, onDirty, onDenied, reload, saved }: EditorProps) {
@@ -40,7 +40,7 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
     (branch.selection === "all" ? available[0]?.publicId : "") ?? "");
   const [tenant, setTenant] = useState(initial);
   const [urls, setUrls] = useState(originalUrls);
-  const [routes, setRoutes] = useState(!enabled);
+  const [routes, setRoutes] = useState(!enabled || typeof saved === "object");
   const [busy, setBusy] = useState<Action>();
   const [problem, setProblem] = useState<SetupError>();
   const [accessResult, setAccessResult] = useState<Awaited<ReturnType<typeof checkServiceAccess>>>();
@@ -51,6 +51,13 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
   const pathsChanged = urls.returnUrl !== originalUrls.returnUrl || urls.cancelUrl !== originalUrls.cancelUrl;
   const selected = available.find(b => b.publicId === location);
   const canSubmit = enabled && !!selected && !busy && problem?.status !== 409;
+
+  const change = result && result.action !== "check" && result.approval && !result.issues.length &&
+    result.routeVersion === operator.routeVersion && result.currentOwner === operator.processingOwner &&
+    result.currentOwner !== result.proposedOwner && result.locationPublicId === location &&
+    result.proposedOwner === (result.action === "activate" ? "payments_service" : "legacy_qos") &&
+    !pathsChanged && !dirty && routes
+    ? { action: result.action, approval: result.approval, owner: result.proposedOwner } : null;
 
   const reviewed = draft && !pathsChanged && !dirty && result?.action === "check" &&
     result.locationPublicId === location && result.issues.length === 0 &&
@@ -81,13 +88,24 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
       "Publish checkout design v" + draft.configVersion + " (revision " + draft.draftRevision + ") for " +
       store.internalName + " (" + selection.storefrontPublicId + ") across all branches? Payment routing stays unchanged."
     ))) return;
+    if (action === "switch" && (!change || !window.confirm(
+      "Switch new orders for " + store.internalName + " (" + selection.storefrontPublicId + ") across all authorized branches from " +
+      ownerLabel(operator.processingOwner) + " to " + ownerLabel(change.owner) + "? Existing payments, refunds and the checkout design stay unchanged."
+    ))) return;
     const controller = new AbortController();
     active.current = controller;
     setBusy(action);
     clearPreview();
     const input = draftRequest(data, location, tenant);
     try {
-      if (action === "access" || action === "provider") {
+      if (action === "switch") {
+        if (!change) return;
+        const routeVersion = await applyRoute(selection, {
+          action: change.action, approvalId: change.approval.id, basis: input.basis,
+          expectedDraftRevision: input.expectedDraftRevision,
+        }, controller.signal);
+        if (!controller.signal.aborted) reload({ routeVersion, processingOwner: change.owner });
+      } else if (action === "access" || action === "provider") {
         const access = await checkServiceAccess(selection, data, controller.signal, action === "provider");
         if (!controller.signal.aborted) setAccessResult(access);
       } else if (action === "publish") {
@@ -159,6 +177,9 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
           <RefreshCw size={15} aria-hidden /> Reload store
         </button>
       </div>
+      {typeof saved === "object" && (operator.routeVersion === saved.routeVersion && operator.processingOwner === saved.processingOwner
+        ? <PortalNotice tone="success">Route v{saved.routeVersion} confirmed. New orders use {ownerLabel(saved.processingOwner)}.</PortalNotice>
+        : <PortalNotice tone="warning">The route changed again. Review the current owner and history.</PortalNotice>)}
       {typeof saved === "number" && !dirty && !pathsChanged && (
         current.configVersion === saved
           ? <PortalNotice tone="success">Checkout design v{saved} published. Payment routing is unchanged.</PortalNotice>
@@ -187,7 +208,7 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
       {draft && !dirty && !pathsChanged && !busy && !result && !problem && (
         <PortalNotice>Check sandbox setup to review this saved draft for publication across all branches.</PortalNotice>
       )}
-      {busy && <PortalNotice>{busy === "provider" ? "Checking Stripe sandbox read access…" : busy === "access" ? "Checking Payments read access…" : busy === "publish" ? "Publishing checkout design…" : busy === "save" ? "Saving design…" : "Checking sandbox configuration…"}</PortalNotice>}
+      {busy && <PortalNotice>{busy === "switch" ? "Switching new orders…" : busy === "provider" ? "Checking Stripe sandbox read access…" : busy === "access" ? "Checking Payments read access…" : busy === "publish" ? "Publishing checkout design…" : busy === "save" ? "Saving design…" : "Checking sandbox configuration…"}</PortalNotice>}
       {problem && <div ref={feedback} tabIndex={-1} role="alert"><PortalNotice tone="error">{problem.message}</PortalNotice></div>}
       {result && <div ref={feedback} tabIndex={-1}>
         <SetupPreview
@@ -199,6 +220,15 @@ export function PaymentEditor({ selection, data, store, onDirty, onDenied, reloa
           locationPublicId={selected?.publicId}
           locale={locale}
         />
+        {result.action !== "check" && !result.approval && (
+          <PortalNotice>Ask the payment operator to approve this change for your account and route v{operator.routeVersion}, then preview again.</PortalNotice>
+        )}
+        {result.action !== "check" && dirty && <PortalNotice>Save or discard your design edits before switching.</PortalNotice>}
+        {change && <div className={styles.stack}>
+          <p>Approval expires {new Date(change.approval.expiresAt).toLocaleString()}. Route v{operator.routeVersion} will change for new orders across all authorized branches. Your design stays unchanged.</p>
+          <button type="button" className="qos-btn" data-variant="primary" disabled={!canSubmit}
+            onClick={() => submit("switch")}>{change.action === "activate" ? "Activate Payments for new orders" : "Roll back new orders to QOS"}</button>
+        </div>}
         {reviewed && (supported
           ? <div className={styles.row}>
               <span>This design applies to all branches of {store.internalName}. Payment routing stays unchanged.</span>
