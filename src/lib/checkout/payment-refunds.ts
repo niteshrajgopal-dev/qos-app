@@ -5,8 +5,10 @@ import Stripe from "stripe";
 
 import type { DbClient } from "@/db/client";
 import {
+  locations,
   storefrontCheckoutPaymentAttempts,
   storefrontCheckoutPaymentRefunds,
+  storefrontCustomerBaskets,
   tenants,
 } from "@/db/schema";
 import {
@@ -22,6 +24,8 @@ import {
   resolvePaymentsClient,
   type PaymentsServiceDeps,
 } from "@/lib/payments-service/service-attempt";
+import type { ActiveStaffMembership } from "@/lib/staff/auth";
+import { assertReadableBranch, loadBranchContext } from "@/lib/staff/branch-context";
 import { withTenantContext, type TenantDbExecutor } from "@/lib/tenant/context";
 
 type RefundRow = typeof storefrontCheckoutPaymentRefunds.$inferSelect;
@@ -441,11 +445,58 @@ export type StaffPaymentAttemptSummary = {
   refunds: Array<Omit<CheckoutRefundResponse, "paymentAttemptPublicId" | "isTest">>;
 };
 
+/** Confirms the attempt exists in this tenant and the membership may work its branch. */
+export async function assertStaffPaymentAttemptBranch(
+  db: DbClient,
+  tenantId: string,
+  paymentAttemptPublicId: string,
+  membership: ActiveStaffMembership,
+): Promise<void> {
+  const locationPublicId = await withTenantContext(db, tenantId, async (tx) => {
+    const [row] = await tx
+      .select({ locationPublicId: locations.publicId })
+      .from(storefrontCheckoutPaymentAttempts)
+      .innerJoin(
+        storefrontCustomerBaskets,
+        and(
+          eq(storefrontCustomerBaskets.tenantId, storefrontCheckoutPaymentAttempts.tenantId),
+          eq(storefrontCustomerBaskets.id, storefrontCheckoutPaymentAttempts.basketId),
+        ),
+      )
+      .innerJoin(
+        locations,
+        and(
+          eq(locations.tenantId, storefrontCustomerBaskets.tenantId),
+          eq(locations.id, storefrontCustomerBaskets.locationId),
+        ),
+      )
+      .where(
+        and(
+          eq(storefrontCheckoutPaymentAttempts.tenantId, tenantId),
+          eq(storefrontCheckoutPaymentAttempts.publicId, paymentAttemptPublicId.trim()),
+        ),
+      )
+      .limit(1);
+
+    if (!row) {
+      throw new CheckoutRefundError("Payment attempt not found.", 404);
+    }
+
+    return row.locationPublicId;
+  });
+
+  const context = await loadBranchContext(db, tenantId, membership);
+  assertReadableBranch(locationPublicId, context);
+}
+
 export async function getStaffPaymentAttemptSummary(
   db: DbClient,
   tenantId: string,
   paymentAttemptPublicId: string,
+  membership: ActiveStaffMembership,
 ): Promise<StaffPaymentAttemptSummary> {
+  await assertStaffPaymentAttemptBranch(db, tenantId, paymentAttemptPublicId, membership);
+
   return withTenantContext(db, tenantId, async (tx) => {
     const [attempt] = await tx
       .select()
