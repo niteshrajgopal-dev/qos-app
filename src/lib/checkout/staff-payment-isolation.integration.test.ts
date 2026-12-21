@@ -10,6 +10,7 @@ import { GET as publicAttemptGET } from "@/app/api/public/checkout/payment-attem
 import { GET as latestReturnGET } from "@/app/api/public/checkout/payment-returns/latest/route";
 import { POST as paymentsWebhookPOST } from "@/app/api/webhooks/payments/route";
 import { POST as stripeWebhookPOST } from "@/app/api/webhooks/stripe/checkout/route";
+import { db as appDb } from "@/db";
 import {
   customerAuthUsers,
   staffIdentities,
@@ -41,6 +42,8 @@ import {
   TEST_PAYMENTS_API_CONFIG,
 } from "@/lib/payments-service/test-support";
 import { QUOTES_STOREFRONT_PUBLIC_ID } from "@/lib/seed/constants";
+import { requireBranchContextMembership } from "@/lib/staff/branch-context";
+import { isPaidOrder, listAuthoritativeOrders, paidObligationKey } from "@/lib/staff/orders";
 import { defaultStorefrontDraftConfig } from "@/lib/storefront/default-theme";
 import {
   assignPublishedCollection,
@@ -633,6 +636,47 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
     expect(headers.get("cache-control")).toBe("private, no-store");
   }
 
+  function expectStaffPrivate(headers: Headers) {
+    expectPrivate(headers);
+    expect(headers.get("vary")).toBe("Cookie");
+  }
+
+  /**
+   * Every Stripe SDK call, whatever the resource, goes through the shared
+   * request sender. Spying on its prototype counts outbound Stripe calls and
+   * guarantees none of them reaches the network.
+   */
+  function spyStripeTransport() {
+    const client = new Stripe("sk_test_qos257_transport_spy") as unknown as { _requestSender: object };
+    const sender = Object.getPrototypeOf(client._requestSender) as { _request: (...args: unknown[]) => void };
+    return vi.spyOn(sender, "_request").mockImplementation(() => {
+      throw new Error("QOS-257: unexpected outbound Stripe call.");
+    });
+  }
+
+  /** The staff-visible guarantee: one paid order for the basket version and no duplicate_payment flag. */
+  async function expectSinglePaidOrder(store: SeededStore, paymentAttemptPublicId: string) {
+    const membership = await requireBranchContextMembership(db, store.tenantId, store.adminSubject);
+    const page = await listAuthoritativeOrders(db, store.tenantId, membership, "all", { limit: 200 });
+    expect(page.nextCursor).toBeNull();
+    const order = page.orders.find((candidate) => candidate.paymentAttemptPublicId === paymentAttemptPublicId);
+    expect(order).toBeDefined();
+    const obligation = page.orders.filter((candidate) => paidObligationKey(candidate) === paidObligationKey(order!));
+    expect(obligation.filter(isPaidOrder).map((candidate) => candidate.paymentAttemptPublicId)).toEqual([
+      paymentAttemptPublicId,
+    ]);
+    expect(obligation.filter((candidate) => candidate.exception === "duplicate_payment")).toEqual([]);
+    expect(order!.exception).toBeNull();
+  }
+
+  async function providerEventRow(providerEventId: string) {
+    const [row] = await sqlClient<{ processing_status: string; payment_attempt_id: string | null }[]>`
+      select processing_status, payment_attempt_id
+      from qos.storefront_checkout_provider_events
+      where provider_event_id = ${providerEventId}`;
+    return row;
+  }
+
   function expectDenied(
     result: { status: number; headers: Headers; body: Json },
     expectedStatus: number,
@@ -690,26 +734,33 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
 
   describe("wrong-merchant reads and refunds", () => {
     it.each(isolationMatrix)(
-      "%s %s: foreign-tenant staff cannot read or refund another merchant's attempt, outcome or receipt",
+      "%s %s: foreign-tenant staff cannot read or refund another merchant's payment attempt",
       async (storeKey, owner) => {
         const store = storeKey === "quotes" ? quotes : azur;
         const other = storeKey === "quotes" ? azur : quotes;
         const paid = await paidAttempt(store, owner);
         const secrets = secretsOf(paid.created, paid.checkout, paid.row);
         const before = await denialSnapshot(paid.created.paymentAttemptPublicId, paid.fake);
+        const stripeTransport = spyStripeTransport();
 
         for (const actor of [other.adminSubject, other.scopedSubject, flowersAdmin]) {
           const readOwnTenant = await staffGet(other.tenantId, actor, paid.created.paymentAttemptPublicId);
           expectDenied(readOwnTenant, 404, secrets);
 
+          // A non-admin is refused on role before any attempt lookup, so a
+          // foreign attempt ID looks exactly like any other ID to them.
+          const ownTenantRefundStatus = actor === other.scopedSubject ? 403 : 404;
           const refundOwnTenant = await staffRefund(other.tenantId, actor, paid.created.paymentAttemptPublicId);
-          expectDenied(refundOwnTenant, 404, secrets);
+          expectDenied(refundOwnTenant, ownTenantRefundStatus, secrets);
+          if (actor === other.scopedSubject) {
+            expect(refundOwnTenant.body).toEqual({ error: "Administrator membership is required for this action." });
+          }
           expectDenied(
             await staffRefund(other.tenantId, actor, paid.created.paymentAttemptPublicId, {
               operationId: `partial_${randomUUID().slice(0, 8)}`,
               amountMinor: 100,
             }),
-            404,
+            ownTenantRefundStatus,
             secrets,
           );
 
@@ -723,10 +774,11 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
         }
 
         expect(await denialSnapshot(paid.created.paymentAttemptPublicId, paid.fake)).toEqual(before);
+        expect(stripeTransport).not.toHaveBeenCalled();
 
         const own = await staffGet(store.tenantId, store.adminSubject, paid.created.paymentAttemptPublicId);
         expect(own.status).toBe(200);
-        expectPrivate(own.headers);
+        expectStaffPrivate(own.headers);
         expect(own.body).toMatchObject({
           paymentAttempt: { paymentAttemptPublicId: paid.created.paymentAttemptPublicId, status: "succeeded" },
         });
@@ -734,40 +786,48 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
     );
 
     it.each(["payments_service", "legacy_qos"] as const)(
-      "quotes %s: branch-scoped staff cannot read or refund an unauthorized branch",
+      "quotes %s: branch-scoped staff cannot read an unauthorized branch, and every non-admin refund gets the same administrator denial",
       async (owner) => {
         const store = quotes;
         const home = await paidAttempt(store, owner, store.locationAPublicId);
         const away = await paidAttempt(store, owner, store.locationBPublicId);
-        const awaySecrets = secretsOf(away.created, away.checkout, away.row);
-        const before = await denialSnapshot(away.created.paymentAttemptPublicId, away.fake);
+        const secrets = [
+          ...secretsOf(away.created, away.checkout, away.row),
+          ...secretsOf(home.created, home.checkout, home.row),
+        ];
+        const beforeAway = await denialSnapshot(away.created.paymentAttemptPublicId, away.fake);
+        const beforeHome = await denialSnapshot(home.created.paymentAttemptPublicId, home.fake);
+        const stripeTransport = spyStripeTransport();
 
         const deniedRead = await staffGet(store.tenantId, store.scopedSubject, away.created.paymentAttemptPublicId);
-        expectDenied(deniedRead, 403, awaySecrets);
+        expectDenied(deniedRead, 403, secrets);
         expect(deniedRead.body.error).toBe("Staff membership does not include the requested branch.");
 
-        const deniedFull = await staffRefund(store.tenantId, store.scopedSubject, away.created.paymentAttemptPublicId);
-        expectDenied(deniedFull, 403, awaySecrets);
-        expect(deniedFull.body.error).toBe("Staff membership does not include the requested branch.");
+        // Missing, other-branch and own-branch attempt IDs must be
+        // indistinguishable to a non-admin: no existence or branch oracle.
+        const missingAttempt = `pay_qos257_missing_${randomUUID().slice(0, 8)}`;
+        const refundDenials = new Set<string>();
+        for (const attempt of [missingAttempt, away.created.paymentAttemptPublicId, home.created.paymentAttemptPublicId]) {
+          for (const body of [undefined, { operationId: `partial_${randomUUID().slice(0, 8)}`, amountMinor: 500 }]) {
+            const denied = await staffRefund(store.tenantId, store.scopedSubject, attempt, body);
+            expectDenied(denied, 403, secrets);
+            expect(denied.headers.get("vary")).toBe("Cookie");
+            expect(denied.body).toEqual({ error: "Administrator membership is required for this action." });
+            refundDenials.add(`${denied.status}:${JSON.stringify(denied.body)}`);
+          }
+        }
+        expect(refundDenials.size).toBe(1);
 
-        const deniedPartial = await staffRefund(store.tenantId, store.scopedSubject, away.created.paymentAttemptPublicId, {
-          operationId: `partial_${randomUUID().slice(0, 8)}`,
-          amountMinor: 500,
-        });
-        expectDenied(deniedPartial, 403, awaySecrets);
-
-        expect(await denialSnapshot(away.created.paymentAttemptPublicId, away.fake)).toEqual(before);
+        expect(await denialSnapshot(away.created.paymentAttemptPublicId, away.fake)).toEqual(beforeAway);
+        expect(await denialSnapshot(home.created.paymentAttemptPublicId, home.fake)).toEqual(beforeHome);
+        expect(stripeTransport).not.toHaveBeenCalled();
 
         const homeRead = await staffGet(store.tenantId, store.scopedSubject, home.created.paymentAttemptPublicId);
         expect(homeRead.status).toBe(200);
-        expectPrivate(homeRead.headers);
+        expectStaffPrivate(homeRead.headers);
         expect(homeRead.body).toMatchObject({
           paymentAttempt: { paymentAttemptPublicId: home.created.paymentAttemptPublicId, status: "succeeded" },
         });
-
-        const homeRefund = await staffRefund(store.tenantId, store.scopedSubject, home.created.paymentAttemptPublicId);
-        expectDenied(homeRefund, 403, secretsOf(home.created, home.checkout, home.row));
-        expect(homeRefund.body.error).toBe("Administrator membership is required for this action.");
       },
     );
 
@@ -779,6 +839,7 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
         const stranger = await startCheckout(store);
         const secrets = secretsOf(paid.created, paid.checkout, paid.row);
         const before = await denialSnapshot(paid.created.paymentAttemptPublicId, paid.fake);
+        const stripeTransport = spyStripeTransport();
 
         const actual = await vi.importActual<typeof import("@/lib/staff/auth")>("@/lib/staff/auth");
         staffMocks.requireStaffIdentity.mockImplementation(actual.requireStaffIdentity);
@@ -841,6 +902,7 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
         expect(latestBody).not.toHaveProperty("paymentAttempt");
 
         expect(await denialSnapshot(paid.created.paymentAttemptPublicId, paid.fake)).toEqual(before);
+        expect(stripeTransport).not.toHaveBeenCalled();
       },
     );
   });
@@ -875,19 +937,36 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
             occurred_at: occurredAt,
           });
           const timestamp = Math.floor(Date.now() / 1000);
-          const tampered = await paymentsWebhookPOST(
-            new Request("http://localhost/api/webhooks/payments", {
-              method: "POST",
-              headers: {
-                "content-type": "application/json",
-                "webhook-id": eventId,
-                "webhook-timestamp": String(timestamp),
-                "webhook-signature": signPaymentsEvent(EVENT_KEY, eventId, timestamp, Buffer.from(rawBody)),
-              },
-              body: rawBody.replace("succeeded", "refunded"),
-            }),
+          const signature = signPaymentsEvent(EVENT_KEY, eventId, timestamp, Buffer.from(rawBody));
+          const post = async (headers: Record<string, string>, body = rawBody) => {
+            const response = await paymentsWebhookPOST(
+              new Request("http://localhost/api/webhooks/payments", {
+                method: "POST",
+                headers: { "content-type": "application/json", ...headers },
+                body,
+              }),
+            );
+            return { status: response.status, body: (await response.json()) as Json };
+          };
+          const tampered = await post(
+            { "webhook-id": eventId, "webhook-timestamp": String(timestamp), "webhook-signature": signature },
+            rawBody.replace("succeeded", "refunded"),
           );
-          expect(tampered.status).toBeGreaterThanOrEqual(400);
+          expect(tampered).toEqual({ status: 401, body: { error: "Invalid Payments event signature." } });
+
+          const unsigned = await post({ "webhook-id": eventId, "webhook-timestamp": String(timestamp) });
+          expect(unsigned).toEqual({ status: 401, body: { error: "Missing or invalid webhook-signature header." } });
+
+          // Correctly signed with the live key, but outside the replay window.
+          const stale = await deliverEvent(
+            store.key,
+            { paymentId, status: "succeeded" },
+            { timestamp: timestamp - 3_600 },
+          );
+          expect(stale).toMatchObject({
+            status: 401,
+            body: { error: "webhook-timestamp is outside the accepted window." },
+          });
           expect(await denialSnapshot(created.paymentAttemptPublicId, fake)).toEqual(before);
         } else {
           const started = await startStripeCheckout(store);
@@ -911,19 +990,32 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
               },
             },
           });
-          const bad = await stripeWebhookPOST(
-            new Request("http://localhost/api/webhooks/stripe/checkout", {
-              method: "POST",
-              body: payload,
-              headers: {
-                "stripe-signature": Stripe.webhooks.generateTestHeaderString({
-                  payload,
-                  secret: "whsec_tampered_not_the_configured_secret",
-                }),
-              },
+          const post = async (headers: Record<string, string>) => {
+            const response = await stripeWebhookPOST(
+              new Request("http://localhost/api/webhooks/stripe/checkout", { method: "POST", body: payload, headers }),
+            );
+            return { status: response.status, body: (await response.json()) as Json };
+          };
+          const bad = await post({
+            "stripe-signature": Stripe.webhooks.generateTestHeaderString({
+              payload,
+              secret: "whsec_tampered_not_the_configured_secret",
             }),
-          );
-          expect(bad.status).toBeGreaterThanOrEqual(400);
+          });
+          expect(bad).toEqual({ status: 400, body: { error: "Invalid Stripe webhook signature." } });
+
+          const unsigned = await post({});
+          expect(unsigned).toEqual({ status: 400, body: { error: "Missing Stripe-Signature header." } });
+
+          // Correctly signed with the configured secret, but outside Stripe's replay tolerance.
+          const stale = await post({
+            "stripe-signature": Stripe.webhooks.generateTestHeaderString({
+              payload,
+              secret: process.env.STRIPE_WEBHOOK_SECRET!,
+              timestamp: Math.floor(Date.now() / 1000) - 3_600,
+            }),
+          });
+          expect(stale).toEqual({ status: 400, body: { error: "Invalid Stripe webhook signature." } });
           expect(await denialSnapshot(started.created.paymentAttemptPublicId, started.fake)).toEqual(beforeStripe);
         }
       },
@@ -934,40 +1026,78 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
       async (storeKey, owner) => {
         const store = storeKey === "quotes" ? quotes : azur;
         if (owner === "payments_service") {
-          const fake = newFake();
+          // Early: Payments signs and sends an event while QOS is still waiting
+          // for the create response, so the payment ID is not linked yet.
+          const earlyEventId = randomUUID();
+          const earlyAt = new Date().toISOString();
+          let early: Awaited<ReturnType<typeof deliverEvent>> | undefined;
+          let earlyRow: Awaited<ReturnType<typeof providerEventRow>> | undefined;
+          const fake = createFakePaymentsService({
+            onCreate: async (intent) => {
+              early = await deliverEvent(store.key, {
+                paymentId: intent.id,
+                status: "succeeded",
+                eventId: earlyEventId,
+                occurredAt: earlyAt,
+              });
+              earlyRow = await providerEventRow(earlyEventId);
+              // Linking triggers a verified read; let it fail so the saved
+              // event stays unapplied until Payments redelivers it.
+              fake.setReadBehaviour("server_error");
+            },
+          });
+          paymentsMocks.fake = fake;
           const checkout = await startCheckout(store);
           const created = await pay(checkout, owner, fake);
           const row = await loadAttempt(created.paymentAttemptPublicId);
           const paymentId = row.paymentsPaymentId!;
-          const now = Date.now();
+          expect(early).toMatchObject({
+            status: 503,
+            body: { error: "Payments event is saved; its payment is not linked to a QOS attempt yet." },
+          });
+          expect(earlyRow).toEqual({ processing_status: "received", payment_attempt_id: null });
+          expect(await providerEventRow(earlyEventId)).toEqual({ processing_status: "received", payment_attempt_id: row.id });
+          expect((await loadAttempt(created.paymentAttemptPublicId)).status).not.toBe("succeeded");
+          fake.setReadBehaviour("ok");
+
+          // Redelivery after the link settles the payment exactly once.
           fake.setStatus(paymentId, "succeeded");
-          const succeeded = await deliverEvent(store.key, {
+          const redelivered = await deliverEvent(store.key, {
             paymentId,
             status: "succeeded",
-            occurredAt: new Date(now).toISOString(),
+            eventId: earlyEventId,
+            occurredAt: earlyAt,
           });
-          expect(succeeded.status).toBe(200);
-          const pending = await deliverEvent(store.key, {
-            paymentId,
-            status: "pending",
-            occurredAt: new Date(now - 5_000).toISOString(),
-          });
-          expect(pending.status).toBe(200);
-          const processing = await deliverEvent(store.key, {
-            paymentId,
-            status: "processing",
-            occurredAt: new Date(now - 2_000).toISOString(),
-          });
-          expect(processing.status).toBe(200);
+          expect(redelivered).toMatchObject({ status: 200, body: { outcome: "applied" } });
+          expect(await providerEventRow(earlyEventId)).toMatchObject({ payment_attempt_id: row.id });
+          const settledStamp = await attemptStamp(created.paymentAttemptPublicId);
+          expect(settledStamp).toMatchObject({ status: "succeeded", needsReconciliation: false });
+          expect(settledStamp.reconciledAt).not.toBeNull();
+
+          // Out of order: Payments now reports a lower status. The consumer
+          // re-reads the provider, so resolveServiceTransition must refuse
+          // to move a succeeded attempt backwards or touch its stamps.
+          for (const lower of ["processing", "pending"] as const) {
+            fake.setStatus(paymentId, lower);
+            const regressed = await deliverEvent(store.key, { paymentId, status: lower });
+            expect(regressed.status).toBe(200);
+            expect(regressed.body.outcome).not.toBe("duplicate");
+            expect(await attemptStamp(created.paymentAttemptPublicId)).toEqual(settledStamp);
+          }
+
           const replay = await deliverEvent(store.key, {
             paymentId,
             status: "succeeded",
-            eventId: succeeded.eventId,
-            occurredAt: new Date(now).toISOString(),
+            eventId: earlyEventId,
+            occurredAt: earlyAt,
           });
           expect(replay).toMatchObject({ status: 200, body: { outcome: "duplicate" } });
-          const settled = await loadAttempt(created.paymentAttemptPublicId);
-          expect(settled.status).toBe("succeeded");
+          expect(await attemptStamp(created.paymentAttemptPublicId)).toEqual(settledStamp);
+          const [applied] = await sqlClient<{ applied: number }[]>`
+            select count(*)::int as applied
+            from qos.storefront_checkout_provider_events
+            where provider_event_id = ${earlyEventId} and processing_status <> 'received'`;
+          expect(applied.applied).toBe(1);
           const [counts] = await sqlClient<{ total: number; succeeded: number }[]>`
             select count(*)::int as total,
                    count(*) filter (where status = 'succeeded')::int as succeeded
@@ -976,6 +1106,7 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
           expect(counts).toEqual({ total: 1, succeeded: 1 });
           expect(fake.intents.size).toBe(1);
           expect(fake.requests.filter((request) => request.method === "POST" && request.path === "/v1/payment-intents")).toHaveLength(1);
+          await expectSinglePaidOrder(store, created.paymentAttemptPublicId);
         } else {
           const started = await startStripeCheckout(store);
           const terminalId = `evt_terminal_${randomUUID()}`;
@@ -1009,6 +1140,7 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
             from qos.storefront_checkout_payment_attempts
             where basket_id = ${settled.basketId}`;
           expect(counts).toEqual({ total: 1, succeeded: 1 });
+          await expectSinglePaidOrder(store, started.created.paymentAttemptPublicId);
         }
       },
     );
@@ -1049,6 +1181,9 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
           expect(fake.intents.size).toBe(1);
           expect(fake.requests.filter((request) => request.method === "POST" && request.path === "/v1/payment-intents")).toHaveLength(1);
 
+          // Lost response: Payments applies the first refund, then the
+          // response times out. Only the idempotency key can stop a retry
+          // from refunding twice.
           const innerFetch = fake.fetch;
           let refundPosts = 0;
           Object.assign(fake, {
@@ -1057,6 +1192,7 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
               if ((init?.method ?? "GET") === "POST" && url.pathname.endsWith("/refunds")) {
                 refundPosts += 1;
                 if (refundPosts === 1) {
+                  await innerFetch(input, init);
                   throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
                 }
               }
@@ -1069,15 +1205,31 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
             });
           const firstRefund = await refundOnce();
           expect(firstRefund.status).toBe(200);
+          expectStaffPrivate(firstRefund.headers);
+          expect((firstRefund.body.refund as Json).status).toBe("unknown");
+          expect(fake.refunds.size).toBe(1);
           const retryRefund = await refundOnce();
           expect(retryRefund.status).toBe(200);
           expect(retryRefund.body).toMatchObject({ refund: { refundPublicId: (firstRefund.body.refund as Json).refundPublicId } });
-          const [refundCounts] = await sqlClient<{ total: number }[]>`
-            select count(*)::int as total
+          expect(refundPosts).toBe(2);
+          const refundRequests = fake.requests.filter(
+            (request) => request.method === "POST" && request.path.endsWith("/refunds"),
+          );
+          expect(refundRequests).toHaveLength(2);
+          const [firstKey, retryKey] = refundRequests.map((request) => request.headers["idempotency-key"]);
+          expect(firstKey).toEqual(expect.any(String));
+          expect(retryKey).toBe(firstKey);
+          expect(fake.refunds.size).toBe(1);
+          const [providerRefund] = [...fake.refunds.values()];
+          const refundRows = await sqlClient<{ status: string; provider_refund_reference: string | null }[]>`
+            select status, provider_refund_reference
             from qos.storefront_checkout_payment_refunds
             where payment_attempt_id = ${row.id}`;
-          expect(refundCounts.total).toBe(1);
-          expect(fake.refunds.size).toBe(1);
+          expect(refundRows).toHaveLength(1);
+          expect(refundRows[0].status).toBe((retryRefund.body.refund as Json).status);
+          expect(["submitted", "succeeded"]).toContain(refundRows[0].status);
+          expect(providerRefund.idempotencyKey).toBe(firstKey);
+          expect(refundRows[0].provider_refund_reference).toBe(providerRefund.id);
 
           const [counts] = await sqlClient<{ total: number; succeeded: number }[]>`
             select count(*)::int as total,
@@ -1085,23 +1237,83 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
             from qos.storefront_checkout_payment_attempts
             where basket_id = ${row.basketId}`;
           expect(counts).toEqual({ total: 1, succeeded: 1 });
+          await expectSinglePaidOrder(store, created.paymentAttemptPublicId);
         } else {
           const started = await startStripeCheckout(store);
-          expect((await loadAttempt(started.created.paymentAttemptPublicId)).status).toBe("provider_handoff");
-          const eventId = `evt_recover_${randomUUID()}`;
-          const recovered = await stripeEvent("checkout.session.completed", started.input, started.sessionId, eventId);
-          expect(recovered.status).toBe(200);
-          const settled = await loadAttempt(started.created.paymentAttemptPublicId);
-          expect(settled.status).toBe("succeeded");
+          const publicId = started.created.paymentAttemptPublicId;
+          expect((await loadAttempt(publicId)).status).toBe("provider_handoff");
+
+          // Missed callback: the webhook never arrives, so the customer's
+          // return triggers a Stripe session lookup. The first lookup hits a
+          // Stripe 503; the next one recovers the completed session.
+          const lookups: string[] = [];
+          const sessions = Object.getPrototypeOf(
+            new Stripe("sk_test_qos257_lookup_spy").checkout.sessions,
+          ) as { retrieve: (id: string) => Promise<unknown> };
+          vi.spyOn(sessions, "retrieve").mockImplementation(async (id: string) => {
+            lookups.push(id);
+            if (lookups.length === 1) {
+              throw new Stripe.errors.StripeAPIError({ message: "Service Unavailable", statusCode: 503 });
+            }
+            return {
+              id,
+              object: "checkout.session",
+              status: "complete",
+              payment_status: "paid",
+              livemode: false,
+              amount_total: started.input.quote.totalMinor,
+              currency: started.input.quote.currency.toLowerCase(),
+              metadata: { tenant_id: started.input.tenantId, payment_attempt_public_id: publicId },
+            };
+          });
+          // The session lookup settles in its own transaction while the read
+          // is open, so it needs the app pool (the test client has one connection).
+          const readOutcome = () =>
+            getAuthenticatedPaymentOutcome(appDb, started.checkout.request, started.checkout.context, publicId);
+
+          await expect(readOutcome()).rejects.toMatchObject({ statusCode: 503 });
+          expect(lookups).toEqual([started.sessionId]);
+          const afterFault = await attemptStamp(publicId);
+          expect(afterFault).toMatchObject({ status: "provider_handoff", reconciledAt: null });
+          const [faultEvents] = await sqlClient<{ total: number }[]>`
+            select count(*)::int as total
+            from qos.storefront_checkout_provider_events
+            where payload_summary->>'paymentAttemptPublicId' = ${publicId}`;
+          expect(faultEvents.total).toBe(0);
+
+          const recoveredOutcome = await readOutcome();
+          expect(recoveredOutcome.status).toBe("succeeded");
+          expect(lookups).toEqual([started.sessionId, started.sessionId]);
+          const reconciled = await attemptStamp(publicId);
+          expect(reconciled).toMatchObject({
+            status: "succeeded",
+            lastProviderEventId: `evt_lookup_${started.sessionId}`,
+          });
+          expect(reconciled.reconciledAt).not.toBeNull();
+
+          // Once terminal, further reads use the stored outcome and never call Stripe again.
+          expect((await readOutcome()).status).toBe("succeeded");
+          expect(lookups).toHaveLength(2);
+          expect(await attemptStamp(publicId)).toEqual(reconciled);
+
+          // The late webhook and its replay settle nothing new.
+          const eventId = `evt_late_${randomUUID()}`;
+          const late = await stripeEvent("checkout.session.completed", started.input, started.sessionId, eventId);
+          expect(late.status).toBe(200);
+          const lateStamp = await attemptStamp(publicId);
+          expect(lateStamp).toMatchObject({ status: "succeeded", reconciledAt: reconciled.reconciledAt });
           const replay = await stripeEvent("checkout.session.completed", started.input, started.sessionId, eventId);
           expect(replay.status).toBe(200);
           expect(replay.body.duplicate).toBe(true);
-          expect((await loadAttempt(started.created.paymentAttemptPublicId)).reconciledAt).toEqual(settled.reconciledAt);
-          const [counts] = await sqlClient<{ succeeded: number }[]>`
-            select count(*) filter (where status = 'succeeded')::int as succeeded
+          expect(await attemptStamp(publicId)).toEqual(lateStamp);
+
+          const [counts] = await sqlClient<{ total: number; succeeded: number }[]>`
+            select count(*)::int as total,
+                   count(*) filter (where status = 'succeeded')::int as succeeded
             from qos.storefront_checkout_payment_attempts
-            where public_id = ${started.created.paymentAttemptPublicId}`;
-          expect(counts.succeeded).toBe(1);
+            where basket_id = ${(await loadAttempt(publicId)).basketId}`;
+          expect(counts).toEqual({ total: 1, succeeded: 1 });
+          await expectSinglePaidOrder(store, publicId);
         }
       },
     );
@@ -1150,43 +1362,47 @@ integrationDescribe("staff payment isolation and controlled recovery (QOS-257 / 
       },
     );
 
-    it("rotated Stripe webhook secret rejects the old key and settles a pending legacy attempt once", async () => {
+    it("rotated Stripe webhook secret rejects the old key, settles a pending legacy attempt once and dedupes a true replay", async () => {
       const started = await startStripeCheckout(quotes);
+      const publicId = started.created.paymentAttemptPublicId;
       const oldSecret = process.env.STRIPE_WEBHOOK_SECRET!;
       const newSecret = randomBytes(32).toString("hex");
       vi.stubEnv("STRIPE_WEBHOOK_SECRET", newSecret);
+      const before = await attemptStamp(publicId);
+      const eventsBefore = (await ledger()).events;
 
-      const stale = await stripeEvent(
-        "checkout.session.completed",
-        started.input,
-        started.sessionId,
-        `evt_old_${randomUUID()}`,
-        oldSecret,
-      );
-      expect(stale.status).toBeGreaterThanOrEqual(400);
-      expect((await loadAttempt(started.created.paymentAttemptPublicId)).status).toBe("provider_handoff");
+      const eventId = `evt_rotated_${randomUUID()}`;
+      const stale = await stripeEvent("checkout.session.completed", started.input, started.sessionId, eventId, oldSecret);
+      expect(stale).toMatchObject({ status: 400, body: { error: "Invalid Stripe webhook signature." } });
+      expect(await attemptStamp(publicId)).toEqual(before);
+      expect(before.status).toBe("provider_handoff");
+      expect((await ledger()).events).toBe(eventsBefore);
 
-      const applied = await stripeEvent(
-        "checkout.session.completed",
-        started.input,
-        started.sessionId,
-        `evt_new_${randomUUID()}`,
-        newSecret,
-      );
+      const applied = await stripeEvent("checkout.session.completed", started.input, started.sessionId, eventId, newSecret);
       expect(applied.status).toBe(200);
-      const settled = await loadAttempt(started.created.paymentAttemptPublicId);
-      expect(settled.status).toBe("succeeded");
-      const replay = await stripeEvent(
+      expect(applied.body.duplicate).toBe(false);
+      const settled = await attemptStamp(publicId);
+      expect(settled).toMatchObject({ status: "succeeded", lastProviderEventId: eventId });
+
+      // True duplicate: Stripe redelivers the same event ID.
+      const replay = await stripeEvent("checkout.session.completed", started.input, started.sessionId, eventId, newSecret);
+      expect(replay).toMatchObject({ status: 200, body: { duplicate: true } });
+      expect(await attemptStamp(publicId)).toEqual(settled);
+
+      // A second, distinct completion event for the same session keeps the original settlement time.
+      const distinct = await stripeEvent(
         "checkout.session.completed",
         started.input,
         started.sessionId,
-        `evt_new_${randomUUID()}`,
+        `evt_rotated_${randomUUID()}`,
         newSecret,
       );
-      expect(replay.status).toBe(200);
-      const after = await loadAttempt(started.created.paymentAttemptPublicId);
+      expect(distinct.status).toBe(200);
+      const after = await attemptStamp(publicId);
       expect(after.status).toBe("succeeded");
-      expect(after.reconciledAt).toEqual(settled.reconciledAt);
+      expect(after.reconciledAt).toBe(settled.reconciledAt);
+      expect((await ledger()).events).toBe(eventsBefore + 2);
+      await expectSinglePaidOrder(quotes, publicId);
     });
   });
 });
