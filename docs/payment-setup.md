@@ -1,6 +1,6 @@
 # Storefront payment setup
 
-This walkthrough uses disposable Quotes and Azur Café records. It covers an administrator's design draft and a rehearsal of a change to the processor for new orders. The editor supports saving a draft and publishing a reviewed checkout design. All examples use sandbox AED card checkout. No switch, deployment, real checkout or provider request is part of the walkthrough.
+This walkthrough uses disposable Quotes and Azur Café records. It covers an administrator's design draft and a rehearsal of a change to the processor for new orders. The editor supports saving a draft and publishing a reviewed checkout design. All examples use sandbox AED card checkout. The walkthrough simulates both switches in memory without deploying, charging or contacting a provider.
 
 ## Run the fixtures
 
@@ -29,7 +29,7 @@ npm test -- src/lib/payments-settings src/components/portal/payment-setup src/co
 3. Select **Save design draft**. Confirm the draft revision, author and UTC time. The storefront keeps the current published version. The check branch selects a location for validation. The design applies across the storefront.
 4. Select **Check sandbox setup**. Review the proposed public design version. This validates the saved or edited design against the QOS copy of the published binding. Account, application, service and signing details stay out of the public manifest. QOS can check its local signing configuration and registered redirect. This does not verify a live token, delivery, wallet or provider.
 5. In **Route & readiness**, check the recorded Payments binding, card availability, application ID and signed inbox. Try an unrelated host or an extra query parameter. The server rejects these. **Restore approved URLs** keeps design edits. URL proposals are temporary and cannot be saved as design overrides.
-6. Select **Preview rollback**. The result shows the current processor and proposed legacy QOS processor for new orders in this store. A missing legacy configuration produces a warning. The public design preview keeps the current binding. The runner then supplies a separate rolled-back fixture. Use **Preview activation** there to inspect the reverse change. Neither operation writes a route.
+6. Select **Preview rollback**. The result shows the current processor and proposed legacy QOS processor for new orders in this store. A missing legacy configuration produces a warning. The public design preview keeps the current binding. Use Enter to confirm **Roll back new orders to QOS** in the fixture. Check v4, switch stores, return and use **Preview activation** and **Activate Payments for new orders**. Check v5. Previews never write a route.
 7. Try saving after a second administrator changes a revision. A conflict requires reloading. Switch to another store while a read is pending. Previous editor and history details disappear. Return to the first store and verify the late response cannot replace the current view. Simulated loss of access removes all payment details.
 
 ## Verify the service identity
@@ -48,4 +48,30 @@ Only card designs with branding and the two editable English copy fields are sup
 
 The database suite covers tenant isolation, staff roles, branch scope, stale route and design versions, rejected destinations, non-card methods, public copy safety, draft publication through the existing versioned design service, and retained ownership during rollback. The browser run covers 360 px and 1280 px for both stores.
 
-[QOS-247](https://linear.app/qosapp/issue/QOS-247) remains open. The QOS API reads the recorded Payments binding. [ZP-1141](https://linear.app/qosapp/issue/ZP-1141) tracks the audited operations needed for provider validation, route publication and rollback. Connecting those actions requires the proper service authorization and version checks. Existing attempts, events and refunds must keep their recorded processor. No added database grants, migration or tenant application changes are included here.
+## Switch the processor for new orders
+
+[QOS-247](https://linear.app/qosapp/issue/QOS-247) uses existing sandbox bindings only. [ZP-1141](https://linear.app/qosapp/issue/ZP-1141) tracks the separate Payments Studio publication workflow. This control changes the QOS owner of new orders across the selected store’s approved branches. It cannot create a binding, edit destinations, move existing obligations or change the provider account.
+
+Apply migration 0070 separately after deployment approval. It grants the API tenant-scoped approval reads and execution of one restricted function. It creates no approval and grants no direct route writes. Before migration the portal remains preview-only.
+
+1. In **Route & readiness**, verify the selected storefront and all branches. Resolve any pending design changes. Review the proposed direction. For activation, run the Payments and Stripe read checks. Confirm the exact application, merchant, provider account, published binding version, permissions, destinations and signed inbox against Payments Studio using the [adoption checklist](payment-route-adoption.md). Keep that publication stable through confirmation. Automated method discovery checks AED card availability only. For rollback, verify the legacy sandbox key, webhook and approved return destinations. Retain both processors for existing payments and refunds.
+2. A separate authorized operator records approval using the migration owner connection in Development after reviewing that immutable source route. Use bound parameters for the reviewed tenant UUID, storefront UUID, source route UUID, destination owner (`legacy_qos` or `payments_service`), administrator subject and operator subject. The portal cannot issue approval. Expect exactly one row. Never supply credentials.
+
+```sql
+BEGIN;
+SELECT set_config('qos.current_tenant_id', $1::text, true);
+INSERT INTO qos.payment_route_approvals
+  (tenant_id, source_route_id, target_owner, administrator_subject, approved_by)
+SELECT tenant_id, id, $4, $5, $6
+FROM qos.storefront_payment_routes r
+WHERE tenant_id = $1::uuid AND storefront_id = $2::uuid AND id = $3::uuid
+  AND processing_owner <> $4
+  AND NOT EXISTS (SELECT 1 FROM qos.storefront_payment_routes newer
+    WHERE newer.tenant_id = r.tenant_id AND newer.storefront_id = r.storefront_id
+      AND newer.route_version > r.route_version)
+RETURNING id, approved_at + interval '15 minutes' AS expires_at;
+COMMIT;
+```
+
+3. The named administrator previews again within 15 minutes. Confirm the store and processor in the dialog. Activation rechecks the Payments manifest and merchant methods before taking the write lock. Rollback checks the local Stripe sandbox runtime independently. A successful switch appends the next immutable route version and a tenant audit event in one transaction. The approval cannot be reused after the version changes. Verify the current route and history after reload. On a lost response, reload before doing anything else.
+4. Before use, an operator may revoke approval in the same tenant context with `UPDATE qos.payment_route_approvals SET revoked_at = clock_timestamp() WHERE id = $1 AND revoked_at IS NULL`. To reverse a completed switch, review the new source route, request fresh approval in the opposite direction and repeat. Reverting the API alone preserves the selected route. Keep migration 0070 and the route history intact.

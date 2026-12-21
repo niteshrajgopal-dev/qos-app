@@ -181,3 +181,27 @@ export async function checkServiceAccess(s: Selection, data: Pick<PaymentSetup, 
   }
   return { access: result.access, merchantCard: result.merchantCard, stripeRead: result.stripeRead };
 }
+
+export type RouteReceipt = { routeVersion: number; processingOwner: "legacy_qos" | "payments_service" };
+export type SaveResult = boolean | number | RouteReceipt;
+
+export async function applyRoute(
+  s: Selection,
+  input: { basis: SetupBasis; expectedDraftRevision: number; action: "activate" | "rollback"; approvalId: string },
+  signal: AbortSignal,
+) {
+  if (!input.basis.routeVersion) throw new SetupError("Reload the published payment route.", 409);
+  try {
+    const result = await request<RouteReceipt & PaymentReadinessSelection>(
+      path(s) + "/setup/switch", signal, "POST", input, { "X-QOS-Route-Confirmation": "new-orders" },
+    );
+    if (result.tenantPublicId === s.tenantPublicId && result.storefrontPublicId === s.storefrontPublicId &&
+        result.routeVersion === input.basis.routeVersion + 1 &&
+        result.processingOwner === (input.action === "activate" ? "payments_service" : "legacy_qos")) {
+      return result.routeVersion;
+    }
+  } catch (error) {
+    if (error instanceof SetupError && [400, 401, 403, 404, 409].includes(error.status)) throw error;
+  }
+  throw new SetupError("Route change unconfirmed. Reload the store and check the route version before continuing.", 409);
+}

@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { fixturePayload, fixtureSelection } from "../payment-readiness/fixtures";
-import { checkServiceAccess, publishDesign, reviewableDesign } from "./setup-client";
+import { applyRoute, checkServiceAccess, publishDesign, reviewableDesign } from "./setup-client";
 
 afterEach(() => { vi.unstubAllGlobals(); });
 
@@ -97,5 +97,26 @@ describe("saved payment design publication", () => {
     expect(reviewableDesign(data.draft.tenant)).toBe(false);
     await expect(send()).rejects.toMatchObject({ status: 409 });
     expect(request).not.toHaveBeenCalled();
+  });
+});
+
+describe("route confirmation", () => {
+  it.each(["quotes", "azur"] as const)("sends only the reviewed %s switch and refuses ambiguous writes", async key => {
+    const selection = { tenantId: "tenant-1", ...fixtureSelection(key) };
+    const basis = { locationPublicId: fixture(key).location, routeVersion: 3, configVersion: 0 };
+    const input = { action: "rollback" as const, basis, expectedDraftRevision: 0,
+      approvalId: "00000000-0000-4000-8000-000000000012" };
+    const receipt = { ...selection, routeVersion: 4, processingOwner: "legacy_qos" };
+    const request = vi.fn().mockResolvedValueOnce(Response.json(receipt))
+      .mockResolvedValueOnce(Response.json({ ...receipt, routeVersion: 5 }))
+      .mockResolvedValueOnce(Response.json({ ...receipt, storefrontPublicId: "other" }))
+      .mockResolvedValueOnce(Response.json({ ...receipt, processingOwner: "payments_service" }))
+      .mockRejectedValueOnce(new Error("lost"));
+    vi.stubGlobal("fetch", request);
+    const run = () => applyRoute(selection, input, new AbortController().signal);
+    await expect(run()).resolves.toBe(4);
+    expect(JSON.parse(request.mock.calls[0][1].body)).toEqual(input);
+    for (let i = 0; i < 4; i++) await expect(run()).rejects.toMatchObject({ status: 409 });
+    expect(request).toHaveBeenCalledTimes(5);
   });
 });
