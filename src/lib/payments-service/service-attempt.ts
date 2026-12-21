@@ -133,6 +133,12 @@ export async function applyServiceStatus(
     attempt.status as CheckoutPaymentOutcomeStatus,
     proposed,
   );
+  // A stale or regressive status that needs no reconciliation leaves the
+  // attempt untouched, so its stamps keep pointing at the event that settled it.
+  if (transition.ignored && !transition.flagReconciliation) {
+    return transition;
+  }
+
   const now = new Date();
   const label = sourceLabel(source);
 

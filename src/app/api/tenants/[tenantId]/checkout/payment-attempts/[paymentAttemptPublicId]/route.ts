@@ -5,6 +5,7 @@ import { checkoutStaffErrorResponse } from "@/lib/checkout/staff-http";
 import { getStaffPaymentAttemptSummary } from "@/lib/checkout/payment-refunds";
 import { requireStaffIdentity } from "@/lib/staff/auth";
 import { requireBranchContextMembership } from "@/lib/staff/branch-context";
+import { staffPrivateCacheControl } from "@/lib/staff/session";
 
 export const dynamic = "force-dynamic";
 
@@ -25,10 +26,7 @@ export async function GET(request: Request, context: RouteContext) {
       membership,
     );
 
-    return NextResponse.json(
-      { paymentAttempt },
-      { headers: { "Cache-Control": "private, no-store" } },
-    );
+    return NextResponse.json({ paymentAttempt }, { headers: staffPrivateCacheControl() });
   } catch (error) {
     return checkoutStaffErrorResponse(error);
   }
