@@ -15,6 +15,7 @@ it.skipIf(!disposable)("uses a real individual PostgreSQL session with 0069–00
   const admin = postgres("postgresql://qos:qos@localhost:5432/qos", { max: 1 });
   const suffix = randomUUID().replaceAll("-", "");
   const name = "route_approval_" + suffix;
+  // The identifier helper splits dotted names. Quote this UUID-derived fixture role as one identifier throughout.
   const user = "operator_" + suffix + "@example.invalid";
   // Test-only random password, not an Entra token. Live OBO verification is a separate gate.
   const password = "fixture-" + randomUUID();
@@ -68,8 +69,8 @@ it.skipIf(!disposable)("uses a real individual PostgreSQL session with 0069–00
         ${accounts[i]}, 2, 'payments_service', ${db.json(policy)}, 'fixture')`;
     }
     // Grant only the operator command and scope to the first fixture store.
-    await db`grant usage on schema qos to ${db(user)}`;
-    await db`grant execute on function qos.manage_route_approval(uuid,uuid,uuid,text,uuid,text,uuid) to ${db(user)}`;
+    await db.unsafe(`grant usage on schema qos to "${user}"`);
+    await db.unsafe(`grant execute on function qos.manage_route_approval(uuid,uuid,uuid,text,uuid,text,uuid) to "${user}"`);
     await db`insert into qos.payment_route_operators values (${scopes[0].tenantId}, ${scopes[0].storefrontId}, ${user})`;
     const operator = { oid: randomUUID(), login: user, routeIds: scopes.map(s => s.routeId) };
     const settings: ApprovalSettings = {
@@ -117,7 +118,7 @@ it.skipIf(!disposable)("uses a real individual PostgreSQL session with 0069–00
   } finally {
     await db?.end({ timeout: 3 });
     if (databaseCreated) await admin`drop database ${admin(name)} with (force)`;
-    if (roleCreated) await admin`drop role ${admin(user)}`;
+    if (roleCreated) await admin.unsafe(`DROP ROLE "${user}"`);
     if (appCreated) await admin`drop role qos_app`;
     await admin.end({ timeout: 3 });
   }
