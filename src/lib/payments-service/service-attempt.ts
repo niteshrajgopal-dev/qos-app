@@ -508,11 +508,12 @@ async function callCreate(
     return { kind: "rejected", reason: "unsupported_currency" };
   }
 
-  if (attempt.paymentRouteId &&
-      !await withTenantContext(db, attempt.tenantId, tx => pinnedServicePolicy(tx, attempt))) {
-    return { kind: "unknown", reason: "route_mismatch" };
-  }
+  const pinned = attempt.paymentRouteId
+    ? await withTenantContext(db, attempt.tenantId, tx => pinnedServicePolicy(tx, attempt))
+    : null;
+  if (attempt.paymentRouteId && !pinned) return { kind: "unknown", reason: "route_mismatch" };
   return client.createPaymentIntent({
+    ...(pinned?.expectedPublication && { expectedPublication: pinned.expectedPublication }),
     ...expectedIntent(attempt),
     idempotencyKey: attempt.paymentsIdempotencyKey!,
   });

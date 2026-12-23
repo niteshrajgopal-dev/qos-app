@@ -28,7 +28,10 @@
       "hosted_redirect",
       "partial_refund",
       "multiple_refunds"
-    ]
+    ],
+    "bindingId": "00000000-0000-4000-8000-0000000000c1",
+    "destinationId": "00000000-0000-4000-8000-0000000000d0",
+    "inboxUrl": "https://api.fixture.invalid/api/webhooks/payments"
   },
   "azur": {
     "merchantId": "00000000-0000-4000-8000-000000000002",
@@ -57,6 +60,9 @@
       "hosted_redirect",
       "partial_refund",
       "multiple_refunds"
-    ]
+    ],
+    "bindingId": "00000000-0000-4000-8000-0000000000c2",
+    "destinationId": "00000000-0000-4000-8000-0000000000d0",
+    "inboxUrl": "https://api.fixture.invalid/api/webhooks/payments"
   }
 }
