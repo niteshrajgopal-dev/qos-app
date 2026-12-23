@@ -44,7 +44,7 @@
     "@modelcontextprotocol/sdk": "^1.32.2",
     "@napi-rs/canvas": "^1.0.10",
     "@openai/agents": "0.18.0",
-    "better-auth": "^1.7.15",
+    "better-auth": "^1.7.16",
     "drizzle-orm": "^0.45.2",
     "exceljs": "^4.4.0",
     "jose": "^6.2.12",
