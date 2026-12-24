@@ -61,5 +61,8 @@ jobs:
       - name: Build AI worker
         run: npm run build:ai-worker
 
+      - name: Build isolated route approval service (no deployment)
+        run: npm run build:route-approval-service
+
       - name: Audit dependencies
         run: npm run audit:ci

@@ -35,7 +35,9 @@
     "agents:connect-hyperagent": "tsx scripts/connect-hyperagent.ts",
     "agents:approve-binding": "tsx scripts/approve-agent-binding.ts",
     "agents:native-smoke": "tsx scripts/native-menu-manager-smoke.ts",
-    "ai:spend": "tsx scripts/ai-spend-operator-cli.ts"
+    "ai:spend": "tsx scripts/ai-spend-operator-cli.ts",
+    "build:route-approval-service": "esbuild scripts/route-approval-server.ts --bundle --platform=node --target=node22 --format=cjs --packages=external --outfile=dist/route-approval-server.cjs --log-level=warning",
+    "start:route-approval-service": "node dist/route-approval-server.cjs"
   },
   "dependencies": {
     "@azure/communication-email": "^1.1.0",
