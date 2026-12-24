@@ -22,19 +22,34 @@ export function refundState(order: Payment, payment: StaffPaymentAttemptSummary)
   ) return "review";
 
   if (payment.refunds.length === 0) return "ready";
-  const [refund] = payment.refunds;
-  if (
-    payment.refunds.length !== 1 ||
-    refund.processingOwner !== order.processingOwner ||
-    refund.currency !== order.currency ||
-    refund.amountMinor !== order.amountMinor ||
-    !refund.refundPublicId
-  ) return "review";
+  const seen = new Set<string>();
+  let settled = 0;
+  let pending = 0;
+  for (const refund of payment.refunds) {
+    if (!refund.refundPublicId || seen.has(refund.refundPublicId) ||
+      refund.processingOwner !== order.processingOwner || refund.currency !== order.currency ||
+      !Number.isSafeInteger(refund.amountMinor) || refund.amountMinor <= 0) return "review";
+    seen.add(refund.refundPublicId);
+    if (refund.status === "succeeded") settled += refund.amountMinor;
+    else if (refund.status === "pending" || refund.status === "unknown") pending += refund.amountMinor;
+    else if (refund.status === "not_submitted" && payment.refunds.length === 1 &&
+      refund.amountMinor === order.amountMinor) return "retry";
+    else return "review";
+  }
+  if (settled + pending > order.amountMinor) return "review";
+  if (pending) return "pending";
+  return settled === order.amountMinor ? "refunded" : "partial";
+}
 
-  if (refund.status === "succeeded") return "refunded";
-  if (refund.status === "not_submitted") return "retry";
-  if (refund.status === "pending" || refund.status === "unknown") return "pending";
-  return "review";
+export function refundRequest(order: Payment, settled: number, input: string) {
+  const remaining = order.amountMinor - settled;
+  if (!Number.isSafeInteger(settled) || settled < 0 || remaining <= 0) return null;
+  if (input && !/^\d{1,10}(?:\.\d{1,2})?$/.test(input)) return null;
+  const [whole, fraction = ""] = input.split(".");
+  const amountMinor = input ? Number(whole) * 100 + Number(fraction.padEnd(2, "0")) : remaining;
+  if (!Number.isSafeInteger(amountMinor) || amountMinor <= 0 || amountMinor > remaining) return null;
+  if (amountMinor === order.amountMinor) return fullRefundRequest(order);
+  return { operationId: `staff.split.${order.paymentAttemptPublicId}.${settled}.${amountMinor}`, amountMinor };
 }
 
 export function canShowRefund(

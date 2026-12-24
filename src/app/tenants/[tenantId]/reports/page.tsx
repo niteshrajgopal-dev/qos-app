@@ -1,5 +1,5 @@
-import { Phase2EntryScreen } from "@/components/staff/phase2-entry-screen";
+import { OrdersScreen } from "@/components/staff/orders-screen";
 
 export default function TenantReportsPage() {
-  return <Phase2EntryScreen area="reports" />;
+  return <OrdersScreen report />;
 }

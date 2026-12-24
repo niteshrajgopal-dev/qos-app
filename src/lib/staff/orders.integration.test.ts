@@ -14,6 +14,7 @@ import {
   staffLocationScopes,
   staffMemberships,
   storefrontCheckoutPaymentAttempts,
+  storefrontCheckoutPaymentRefunds,
   storefronts,
 } from "@/db/schema";
 import { grantRoleMembership, hasIntegrationDatabase, integrationDatabaseUrl, resetAndMigrate } from "@/db/test-utils";
@@ -948,6 +949,48 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
     expect(listed.body.summary?.paidOrders).toBe(before.body.summary?.paidOrders);
     expect(listed.body.summary?.revenue).toEqual(before.body.summary?.revenue);
     expect(listed.body.summary?.exceptions).toBe((before.body.summary?.exceptions ?? 0) + 1);
+  });
+
+  it("keeps split refunds scoped, subtracts only settled amounts and counts each payment once", async () => {
+    const branch = quotes.locationBPublicId!;
+    const checkout = await startCheckout(quotes, branch);
+    const first = await pay(checkout, "legacy_qos", newFake());
+    await reconcileLabelledFixturePaymentOutcome(db, {
+      tenantId: quotes.tenantId, paymentAttemptPublicId: first.paymentAttemptPublicId, outcome: "succeeded",
+    });
+    const original = await loadAttempt(first.paymentAttemptPublicId);
+    const read = () => listOrders(quotes.tenantId, quotes.adminSubject, branch, { limit: "200" });
+    const before = await read();
+    const financial = (body: typeof before.body) => body.summary!.financials!.find((row) => row.currency === "AED")!;
+    const base = financial(before.body);
+    const half = Math.floor(original.amountMinor / 2);
+    const pendingId = randomUUID();
+    for (const status of ["succeeded", "pending"] as const) {
+      await db.insert(storefrontCheckoutPaymentRefunds).values({
+        id: status === "pending" ? pendingId : randomUUID(),
+        tenantId: quotes.tenantId, paymentAttemptId: original.id,
+        publicId: "prf_" + randomUUID().replaceAll("-", "").slice(0, 16),
+        processingOwner: original.processingOwner, operationId: randomUUID(),
+        requestHash: randomBytes(32).toString("hex"), currency: "AED",
+        amountMinor: status === "pending" ? original.amountMinor - half : half,
+        status, requestedBySubject: quotes.adminSubject, updatedAt: new Date(),
+      });
+    }
+    const partial = await read();
+    expect(partial.body.summary?.attempts).toBe(before.body.summary?.attempts);
+    expect(financial(partial.body)).toMatchObject({
+      netMinor: base.netMinor - half, partialCount: base.partialCount + 1,
+      pendingCount: base.pendingCount + 1, grossMinor: base.grossMinor,
+    });
+    expect(partial.body.orders?.find((row) => row.paymentAttemptPublicId === first.paymentAttemptPublicId)?.refunds)
+      .toMatchObject({ refundedMinor: half, pendingMinor: original.amountMinor - half });
+    await db.update(storefrontCheckoutPaymentRefunds).set({ status: "succeeded" })
+      .where(eq(storefrontCheckoutPaymentRefunds.id, pendingId));
+    const full = await read();
+    expect(financial(full.body)).toMatchObject({
+      netMinor: base.netMinor - original.amountMinor, fullCount: base.fullCount + 1,
+      partialCount: base.partialCount, pendingCount: base.pendingCount,
+    });
   });
 
   it("flags two succeeded attempts for one basket version as a duplicate payment and counts its revenue once", async () => {

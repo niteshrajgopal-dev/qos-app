@@ -19,6 +19,7 @@ import { canShowRefund } from "./sandbox-refund-state";
 import { SandboxRefund } from "./sandbox-refund";
 import { ORDERS_COPY } from "@/lib/staff/orders-copy";
 import {
+  refundLabel,
   isExceptionOrder,
   isPaidOrder,
   type StaffOrder,
@@ -53,6 +54,8 @@ function paymentLabel(order: StaffOrder) {
 
 function statusLabel(order: StaffOrder) {
   if (order.exception) return exceptionLabel(order.exception);
+  const refund = refundLabel(order);
+  if (refund) return refund;
   switch (order.paymentStatus) {
     case "succeeded":
       return ORDERS_COPY.paid;
@@ -73,7 +76,9 @@ function statusLabel(order: StaffOrder) {
 }
 
 function statusTone(order: StaffOrder): "positive" | "warm" | "neutral" | "danger" {
-  if (order.exception) return "danger";
+  if (order.exception || refundLabel(order) === "Refund failed") return "danger";
+  if (order.refunds?.pendingMinor) return "warm";
+  if (order.refunds?.refundedMinor) return "neutral";
   if (order.paymentStatus === "succeeded") return "positive";
   if (order.paymentStatus === "failed" || order.paymentStatus === "unknown") return "danger";
   if (order.paymentStatus === "pending" || order.paymentStatus === "provider_handoff") return "warm";
@@ -135,7 +140,8 @@ function ordersUrl(tenantId: string, selection: string, cursor?: string) {
   return `/api/tenants/${encodeURIComponent(tenantId)}/staff/orders?${params.toString()}`;
 }
 
-export function OrdersScreen() {
+export function OrdersScreen({ report = false }: { report?: boolean } = {}) {
+  const [revision, setRevision] = useState(0);
   const { tenantId, branch } = usePortalShell();
   const requestKey =
     branch.status === "ready" && branch.selection ? `${tenantId}:${branch.selection}` : null;
@@ -175,7 +181,7 @@ export function OrdersScreen() {
         }
       });
     return () => controller.abort();
-  }, [requestKey, tenantId, branch.selection]);
+  }, [requestKey, tenantId, branch.selection, revision]);
 
   const current = loaded.key === requestKey ? loaded : null;
   const nextCursor = current?.nextCursor ?? null;
@@ -205,7 +211,9 @@ export function OrdersScreen() {
   const moreState = more.key === requestKey ? more : null;
   return (
     <OrdersScreenView
-      refundTenantId={tenantId}
+      report={report}
+      onRefresh={() => setRevision((value) => value + 1)}
+      refundTenantId={report ? undefined : tenantId}
       branch={branch}
       orders={current?.orders ?? null}
       summary={current?.summary ?? null}
@@ -219,6 +227,8 @@ export function OrdersScreen() {
 }
 
 export function OrdersScreenView({
+  report = false,
+  onRefresh,
   refundTenantId,
   branch,
   orders,
@@ -230,6 +240,8 @@ export function OrdersScreenView({
   onLoadMore,
 }: {
   refundTenantId?: string;
+  report?: boolean;
+  onRefresh?: () => void;
   branch: PortalBranchState;
   orders: StaffOrder[] | null;
   /** Whole-scope totals; the loaded rows may be only the first pages. */
@@ -265,7 +277,7 @@ export function OrdersScreenView({
   return (
     <PortalArea>
       <PortalPageHeader
-        title={staffUiCopy(locale, "orders")}
+        title={staffUiCopy(locale, report ? "reports" : "orders")}
         description={<En>{allBranches ? ORDERS_COPY.subtitleAll : ORDERS_COPY.subtitle}</En>}
       />
       <div className="qosp-stack">
@@ -291,7 +303,32 @@ export function OrdersScreenView({
           </PortalNotice>
         ) : (
           <>
-            <div className="qosp-stats-grid">
+            {report && (
+              <PortalPanel>
+                <div className="qosp-panel-body qosp-stack" lang="en" dir="ltr">
+                  <div className="qosp-toolbar">
+                    <h2 className="qosp-panel-title">Payment and refund report</h2>
+                    <button type="button" className="qos-btn" data-variant="secondary" onClick={onRefresh}>Refresh</button>
+                  </div>
+                  <p className="qosp-meta-line">All dates for the selected branches. Net receipts deduct completed refunds only. Duplicate and unreconciled payments are excluded.</p>
+                  {!summary.financials?.length ? <p>No settled payments in this selection.</p> : summary.financials.map((row) => (
+                    <div className="qosp-stack" key={row.currency}>
+                      <div className="qosp-stats-grid">
+                        {([["Gross payments", row.grossMinor], ["Completed refunds", row.refundedMinor],
+                          ["Refunds pending", row.pendingMinor], ["Net receipts", row.netMinor]] as const).map(([name, value]) => (
+                          <div className="qosp-stat qosp-glass" key={name}>
+                            <span className="qosp-stat-label">{name}</span>
+                            <strong className="qosp-stat-value">{formatMinorCurrency(value, row.currency)}</strong>
+                          </div>
+                        ))}
+                      </div>
+                      <p className="qosp-meta-line">{row.fullCount} refunded · {row.partialCount} partially refunded · {row.pendingCount} with pending refunds · {row.failedCount} failed refund attempts</p>
+                    </div>
+                  ))}
+                </div>
+              </PortalPanel>
+            )}
+            {!report && <div className="qosp-stats-grid">
               <div className="qosp-stat qosp-glass">
                 <span className="qosp-stat-label"><En>{ORDERS_COPY.revenue}</En></span>
                 <strong className="qosp-stat-value">
@@ -317,7 +354,7 @@ export function OrdersScreenView({
                 <strong className="qosp-stat-value"><bdi dir="ltr">{String(summary.exceptions)}</bdi></strong>
                 <small className="qosp-stat-sub"><En>{ORDERS_COPY.exceptionsSub}</En></small>
               </div>
-            </div>
+            </div>}
             <PortalPanel>
               <div className="qosp-panel-body qosp-inventory-filters">
                 <div className="qosp-filter-tabs" role="group" lang="en" dir="ltr" aria-label={ORDERS_COPY.allAttempts}>
@@ -425,6 +462,12 @@ export function OrdersScreenView({
                             <PortalBadge tone={statusTone(order)} wrap>
                               <En>{statusLabel(order)}</En>
                             </PortalBadge>
+                            {order.refunds && (order.refunds.refundedMinor > 0 || order.refunds.pendingMinor > 0) ? (
+                              <div className="qos-card-sub" dir="ltr" lang="en">
+                                {order.refunds.refundedMinor > 0 && <div>Refunded {formatMinorCurrency(order.refunds.refundedMinor, order.currency)}</div>}
+                                {order.refunds.pendingMinor > 0 && <div>Pending {formatMinorCurrency(order.refunds.pendingMinor, order.currency)}</div>}
+                              </div>
+                            ) : null}
                           </td>
                           <td>
                             <En>{paymentLabel(order)}</En>
@@ -472,7 +515,7 @@ export function OrdersScreenView({
                 </div>
               ) : null}
             </PortalPanel>
-            {selected ? <OrderDetails order={selected} onClose={closeDetails} refundTenantId={canShowRefund(branch.role, selected) ? refundTenantId : undefined} /> : null}
+            {selected ? <OrderDetails onRefresh={onRefresh} order={selected} onClose={closeDetails} refundTenantId={canShowRefund(branch.role, selected) ? refundTenantId : undefined} /> : null}
           </>
         )}
       </div>
@@ -482,7 +525,8 @@ export function OrdersScreenView({
 
 /* On narrow screens the panel sits below a wide table, so opening an order
    scrolls it into view and moves focus to it. */
-export function OrderDetails({ order, onClose, refundTenantId }: {
+export function OrderDetails({ order, onClose, refundTenantId, onRefresh }: {
+  onRefresh?: () => void;
   order: StaffOrder;
   onClose: () => void;
   refundTenantId?: string;
@@ -567,9 +611,15 @@ export function OrderDetails({ order, onClose, refundTenantId }: {
             {": "}
             <bdi dir="ltr">{formatMinorCurrency(order.amountMinor, order.currency)}</bdi>
           </p>
+          {order.refunds && refundLabel(order) && (
+            <p className="qosp-meta-line" dir="ltr" lang="en">
+              Refunded {formatMinorCurrency(order.refunds.refundedMinor, order.currency)} · Pending {formatMinorCurrency(order.refunds.pendingMinor, order.currency)} · Net {formatMinorCurrency(order.amountMinor - order.refunds.refundedMinor, order.currency)}
+            </p>
+          )}
           {refundTenantId ? (
               <SandboxRefund
                 key={refundTenantId + ":" + order.paymentAttemptPublicId}
+                onRefresh={onRefresh}
                 tenantId={refundTenantId}
                 order={order}
               />
