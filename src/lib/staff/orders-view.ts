@@ -13,7 +13,20 @@ export type StaffOrderLine = {
   lineTotalMinor: number;
 };
 
+export type RefundTotals = { refundedMinor: number; pendingMinor: number; failedCount: number };
+
+export function refundLabel(order: { amountMinor: number; refunds?: RefundTotals }) {
+  const totals = order.refunds;
+  if (!totals) return null;
+  if (totals.pendingMinor > 0) return "Refund pending";
+  if (totals.refundedMinor >= order.amountMinor && totals.refundedMinor > 0) return "Refunded";
+  if (totals.refundedMinor > 0) return "Partially refunded";
+  if (totals.failedCount > 0) return "Refund failed";
+  return null;
+}
+
 export type StaffOrder = {
+  refunds?: RefundTotals;
   paymentAttemptPublicId: string;
   quotePublicId: string;
   basketPublicId: string;
@@ -44,6 +57,14 @@ export type StaffOrder = {
 
 /** Totals for the whole branch scope, not only the loaded page. */
 export type StaffOrdersSummary = {
+  financials?: Array<RefundTotals & {
+    currency: string;
+    grossMinor: number;
+    netMinor: number;
+    fullCount: number;
+    partialCount: number;
+    pendingCount: number;
+  }>;
   attempts: number;
   paidOrders: number;
   exceptions: number;

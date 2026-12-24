@@ -5,6 +5,7 @@ import {
   customerAuthUsers,
   locations,
   storefrontCheckoutPaymentAttempts as attempts,
+  storefrontCheckoutPaymentRefunds as refunds,
   storefrontCheckoutQuotes as quotes,
   storefrontCustomerBaskets as baskets,
   storefronts,
@@ -134,9 +135,19 @@ export async function listAuthoritativeOrders(
     // Every attempt in scope with its basket-version (obligation) facts. The
     // window runs before paging so a duplicate on another page is still seen.
     const obligation = sql`partition by ${attempts.basketId}, ${quotes.basketVersion}`;
+    // Collapse split refunds before the obligation window so each attempt stays one row.
+    const amounts = tx.select({
+      attemptId: refunds.paymentAttemptId,
+      settled: sql<number>`sum(${refunds.amountMinor}) filter (where ${refunds.status} = 'succeeded')`.as("settled_minor"),
+      reserved: sql<number>`sum(${refunds.amountMinor}) filter (where ${refunds.status} in ('pending','unknown'))`.as("reserved_minor"),
+      failed: sql<number>`count(*) filter (where ${refunds.status} = 'failed')`.as("failed_refunds"),
+    }).from(refunds).where(eq(refunds.tenantId, tenantId)).groupBy(refunds.paymentAttemptId).as("refund_totals");
     const scoped = tx
       .select({
         id: attempts.id,
+        refunded: sql<number>`coalesce(${amounts.settled}, 0)`.mapWith(Number).as("refunded_minor"),
+        pending: sql<number>`coalesce(${amounts.reserved}, 0)`.mapWith(Number).as("pending_minor"),
+        failed: sql<number>`coalesce(${amounts.failed}, 0)`.mapWith(Number).as("failed_count"),
         publicId: attempts.publicId,
         createdAt: attempts.createdAt,
         status: attempts.status,
@@ -151,6 +162,7 @@ export async function listAuthoritativeOrders(
         ),
       })
       .from(attempts)
+      .leftJoin(amounts, eq(amounts.attemptId, attempts.id))
       .innerJoin(quotes, and(eq(quotes.tenantId, attempts.tenantId), eq(quotes.id, attempts.quoteId)))
       .innerJoin(baskets, and(eq(baskets.tenantId, attempts.tenantId), eq(baskets.id, attempts.basketId)))
       .innerJoin(
@@ -169,6 +181,9 @@ export async function listAuthoritativeOrders(
     const rows = await tx
       .select({
         paymentAttemptPublicId: scoped.publicId,
+        refundedMinor: scoped.refunded,
+        pendingMinor: scoped.pending,
+        failedCount: scoped.failed,
         succeededInVersion: scoped.succeededInVersion,
         firstSucceededPublicId: scoped.firstSucceededPublicId,
         quotePublicId: quotes.publicId,
@@ -218,6 +233,12 @@ export async function listAuthoritativeOrders(
           attempts: sql<number>`count(*)`.mapWith(Number),
           paidOrders: sql<number>`count(*) filter (where ${paid})`.mapWith(Number),
           exceptions: sql<number>`count(*) filter (where ${exception})`.mapWith(Number),
+          refundedMinor: sql<number>`coalesce(sum(${scoped.refunded}) filter (where ${paid}), 0)`.mapWith(Number),
+          pendingMinor: sql<number>`coalesce(sum(${scoped.pending}) filter (where ${paid}), 0)`.mapWith(Number),
+          failedCount: sql<number>`coalesce(sum(${scoped.failed}) filter (where ${paid}), 0)`.mapWith(Number),
+          fullCount: sql<number>`count(*) filter (where ${paid} and ${scoped.refunded} > 0 and ${scoped.refunded} = ${scoped.amountMinor})`.mapWith(Number),
+          partialCount: sql<number>`count(*) filter (where ${paid} and ${scoped.refunded} > 0 and ${scoped.refunded} < ${scoped.amountMinor})`.mapWith(Number),
+          pendingCount: sql<number>`count(*) filter (where ${paid} and ${scoped.pending} > 0)`.mapWith(Number),
           revenueMinor: sql<number>`coalesce(sum(${scoped.amountMinor}) filter (where ${paid}), 0)`.mapWith(Number),
         })
         .from(scoped)
@@ -227,6 +248,11 @@ export async function listAuthoritativeOrders(
         attempts: totals.reduce((sum, row) => sum + row.attempts, 0),
         paidOrders: totals.reduce((sum, row) => sum + row.paidOrders, 0),
         exceptions: totals.reduce((sum, row) => sum + row.exceptions, 0),
+        financials: totals.filter((row) => row.paidOrders > 0).map((row) => ({
+          currency: row.currency, grossMinor: row.revenueMinor, netMinor: row.revenueMinor - row.refundedMinor,
+          refundedMinor: row.refundedMinor, pendingMinor: row.pendingMinor, failedCount: row.failedCount,
+          fullCount: row.fullCount, partialCount: row.partialCount, pendingCount: row.pendingCount,
+        })),
         revenue: totals
           .filter((row) => row.paidOrders > 0)
           .map((row) => ({ currency: row.currency, amountMinor: row.revenueMinor })),
@@ -245,6 +271,7 @@ export async function listAuthoritativeOrders(
         const duplicatePayment = paymentStatus === "succeeded" && row.succeededInVersion > 1;
         return {
           paymentAttemptPublicId: row.paymentAttemptPublicId,
+          refunds: { refundedMinor: row.refundedMinor, pendingMinor: row.pendingMinor, failedCount: row.failedCount },
           quotePublicId: row.quotePublicId,
           basketPublicId: row.basketPublicId,
           basketVersion: row.basketVersion,
