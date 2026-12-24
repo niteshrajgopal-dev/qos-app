@@ -1,6 +1,7 @@
 import { toNextJsHandler } from "better-auth/next-js";
 
 import { getStaffAuth } from "@/lib/staff/auth-server";
+import { withStaffPrivateCache } from "@/lib/staff/session";
 
 export const dynamic = "force-dynamic";
 
@@ -9,21 +10,21 @@ function getHandler() {
 }
 
 export async function GET(request: Request) {
-  return getHandler().GET(request);
+  return withStaffPrivateCache(await getHandler().GET(request));
 }
 
 export async function POST(request: Request) {
-  return getHandler().POST(request);
+  return withStaffPrivateCache(await getHandler().POST(request));
 }
 
 export async function PATCH(request: Request) {
-  return getHandler().PATCH(request);
+  return withStaffPrivateCache(await getHandler().PATCH(request));
 }
 
 export async function PUT(request: Request) {
-  return getHandler().PUT(request);
+  return withStaffPrivateCache(await getHandler().PUT(request));
 }
 
 export async function DELETE(request: Request) {
-  return getHandler().DELETE(request);
+  return withStaffPrivateCache(await getHandler().DELETE(request));
 }
