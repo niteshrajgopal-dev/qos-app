@@ -15,6 +15,8 @@ import { useStaffLocale } from "@/components/staff/StaffLocaleProvider";
 import { staffApiFetch } from "@/lib/staff/dev-fetch";
 import { isolateText } from "@/lib/staff/branch-copy";
 import { ALL_BRANCHES } from "@/lib/staff/branch-selection";
+import { canShowRefund } from "./sandbox-refund-state";
+import { SandboxRefund } from "./sandbox-refund";
 import { ORDERS_COPY } from "@/lib/staff/orders-copy";
 import {
   isExceptionOrder,
@@ -203,6 +205,7 @@ export function OrdersScreen() {
   const moreState = more.key === requestKey ? more : null;
   return (
     <OrdersScreenView
+      refundTenantId={tenantId}
       branch={branch}
       orders={current?.orders ?? null}
       summary={current?.summary ?? null}
@@ -216,6 +219,7 @@ export function OrdersScreen() {
 }
 
 export function OrdersScreenView({
+  refundTenantId,
   branch,
   orders,
   summary,
@@ -225,6 +229,7 @@ export function OrdersScreenView({
   loadMoreError = false,
   onLoadMore,
 }: {
+  refundTenantId?: string;
   branch: PortalBranchState;
   orders: StaffOrder[] | null;
   /** Whole-scope totals; the loaded rows may be only the first pages. */
@@ -467,7 +472,7 @@ export function OrdersScreenView({
                 </div>
               ) : null}
             </PortalPanel>
-            {selected ? <OrderDetails order={selected} onClose={closeDetails} /> : null}
+            {selected ? <OrderDetails order={selected} onClose={closeDetails} refundTenantId={canShowRefund(branch.role, selected) ? refundTenantId : undefined} /> : null}
           </>
         )}
       </div>
@@ -477,7 +482,11 @@ export function OrdersScreenView({
 
 /* On narrow screens the panel sits below a wide table, so opening an order
    scrolls it into view and moves focus to it. */
-export function OrderDetails({ order, onClose }: { order: StaffOrder; onClose: () => void }) {
+export function OrderDetails({ order, onClose, refundTenantId }: {
+  order: StaffOrder;
+  onClose: () => void;
+  refundTenantId?: string;
+}) {
   const panel = useRef<HTMLElement>(null);
   useEffect(() => {
     const element = panel.current;
@@ -558,6 +567,13 @@ export function OrderDetails({ order, onClose }: { order: StaffOrder; onClose: (
             {": "}
             <bdi dir="ltr">{formatMinorCurrency(order.amountMinor, order.currency)}</bdi>
           </p>
+          {refundTenantId ? (
+              <SandboxRefund
+                key={refundTenantId + ":" + order.paymentAttemptPublicId}
+                tenantId={refundTenantId}
+                order={order}
+              />
+            ) : null}
         </div>
       </PortalPanel>
     </section>
