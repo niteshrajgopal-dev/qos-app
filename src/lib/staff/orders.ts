@@ -139,7 +139,7 @@ export async function listAuthoritativeOrders(
     const amounts = tx.select({
       attemptId: refunds.paymentAttemptId,
       settled: sql<number>`sum(${refunds.amountMinor}) filter (where ${refunds.status} = 'succeeded')`.as("settled_minor"),
-      reserved: sql<number>`sum(${refunds.amountMinor}) filter (where ${refunds.status} in ('pending','unknown'))`.as("reserved_minor"),
+      reserved: sql<number>`sum(${refunds.amountMinor}) filter (where ${refunds.status} in ('pending','submitted','unknown'))`.as("reserved_minor"),
       failed: sql<number>`count(*) filter (where ${refunds.status} = 'failed')`.as("failed_refunds"),
     }).from(refunds).where(eq(refunds.tenantId, tenantId)).groupBy(refunds.paymentAttemptId).as("refund_totals");
     const scoped = tx
