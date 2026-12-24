@@ -984,6 +984,12 @@ integrationDescribe("authoritative staff orders (QOS-256)", () => {
     });
     expect(partial.body.orders?.find((row) => row.paymentAttemptPublicId === first.paymentAttemptPublicId)?.refunds)
       .toMatchObject({ refundedMinor: half, pendingMinor: original.amountMinor - half });
+    await db.update(storefrontCheckoutPaymentRefunds).set({ status: "submitted" })
+      .where(eq(storefrontCheckoutPaymentRefunds.id, pendingId));
+    const submitted = await read();
+    expect(financial(submitted.body)).toEqual(financial(partial.body));
+    expect(submitted.body.orders?.find((row) => row.paymentAttemptPublicId === first.paymentAttemptPublicId)?.refunds)
+      .toMatchObject({ refundedMinor: half, pendingMinor: original.amountMinor - half });
     await db.update(storefrontCheckoutPaymentRefunds).set({ status: "succeeded" })
       .where(eq(storefrontCheckoutPaymentRefunds.id, pendingId));
     const full = await read();

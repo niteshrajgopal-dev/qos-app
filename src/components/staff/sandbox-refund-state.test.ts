@@ -52,7 +52,7 @@ describe("staff sandbox refunds", () => {
     expect(refundState(order, { ...payment, refunds: [refund] })).toBe("refunded");
     expect(refundState(order, { ...payment, refunds: [refund, refund] })).toBe("review");
     expect(refundState(order, { ...payment, refunds: [{ ...refund, amountMinor: 100 }] })).toBe("partial");
-    for (const status of ["unknown", "pending"] as const) {
+    for (const status of ["unknown", "pending", "submitted"] as const) {
       expect(refundState(order, { ...payment, refunds: [{ ...refund, status }] })).toBe("pending");
     }
     expect(refundState(order, { ...payment, refunds: [{ ...refund, status: "not_submitted" }] })).toBe("retry");

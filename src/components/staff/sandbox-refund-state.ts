@@ -31,7 +31,7 @@ export function refundState(order: Payment, payment: StaffPaymentAttemptSummary)
       !Number.isSafeInteger(refund.amountMinor) || refund.amountMinor <= 0) return "review";
     seen.add(refund.refundPublicId);
     if (refund.status === "succeeded") settled += refund.amountMinor;
-    else if (refund.status === "pending" || refund.status === "unknown") pending += refund.amountMinor;
+    else if (refund.status === "pending" || refund.status === "submitted" || refund.status === "unknown") pending += refund.amountMinor;
     else if (refund.status === "not_submitted" && payment.refunds.length === 1 &&
       refund.amountMinor === order.amountMinor) return "retry";
     else return "review";
