@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { StaffPaymentAttemptSummary } from "@/lib/checkout/payment-refunds";
 import { staffApiFetch } from "@/lib/staff/dev-fetch";
 import type { StaffOrder } from "@/lib/staff/orders-view";
-import { fullRefundRequest, refundState } from "./sandbox-refund-state";
+import { refundRequest, refundState } from "./sandbox-refund-state";
 import { formatMinorCurrency } from "@/lib/staff/workspace-view";
 
 async function readPayment(url: string, signal?: AbortSignal): Promise<StaffPaymentAttemptSummary> {
@@ -14,7 +14,7 @@ async function readPayment(url: string, signal?: AbortSignal): Promise<StaffPaym
   return paymentAttempt;
 }
 
-export function SandboxRefund({ tenantId, order }: { tenantId: string; order: StaffOrder }) {
+export function SandboxRefund({ tenantId, order, onRefresh }: { tenantId: string; order: StaffOrder; onRefresh?: () => void }) {
   const id = order.paymentAttemptPublicId;
   const url = `/api/tenants/${encodeURIComponent(tenantId)}/checkout/payment-attempts/${encodeURIComponent(id)}`;
   const [payment, setPayment] = useState<StaffPaymentAttemptSummary | null>(null);
@@ -22,9 +22,14 @@ export function SandboxRefund({ tenantId, order }: { tenantId: string; order: St
   const [busy, setBusy] = useState(false);
   const [confirming, setConfirming] = useState(false);
   const locked = useRef(false);
-  const amount = formatMinorCurrency(order.amountMinor, order.currency);
+  const [input, setInput] = useState("");
+  const settled = payment?.refunds.filter((row) => row.status === "succeeded")
+    .reduce((sum, row) => sum + row.amountMinor, 0) ?? 0;
+  const remaining = formatMinorCurrency(order.amountMinor - settled, order.currency);
+  const request = refundRequest(order, settled, input);
+  const amount = request ? formatMinorCurrency(request.amountMinor, order.currency) : "—";
   const state = payment ? refundState(order, payment) : null;
-  const eligible = (state === "ready" || state === "retry") && !order.exception && !order.needsReconciliation;
+  const eligible = (state === "ready" || state === "partial" || state === "retry") && !order.exception && !order.needsReconciliation;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -39,7 +44,7 @@ export function SandboxRefund({ tenantId, order }: { tenantId: string; order: St
   }, [url]);
 
   async function update(submit: boolean) {
-    if (locked.current || (submit && (!confirming || !eligible))) return;
+    if (locked.current || (submit && (!confirming || !eligible || !request))) return;
     locked.current = true;
     setBusy(true);
     setConfirming(false);
@@ -48,15 +53,18 @@ export function SandboxRefund({ tenantId, order }: { tenantId: string; order: St
       if (submit) {
         const response = await staffApiFetch(url + "/refunds", {
           method: "POST",
-          body: JSON.stringify(fullRefundRequest(order)),
+          body: JSON.stringify(request),
         });
         if (!response.ok) throw new Error("Refund unavailable");
       }
       // A POST can return a pending or rejected refund. Only show persisted status.
       const latest = await readPayment(url);
       setPayment(latest);
-      if (submit && latest.refunds.length === 0) setError(true);
+      setInput("");
+      onRefresh?.();
+      if (submit && latest.refunds.length <= (payment?.refunds.length ?? 0) && state !== "retry") setError(true);
     } catch {
+      setInput("");
       setPayment(null);
       setError(true);
     } finally {
@@ -72,13 +80,26 @@ export function SandboxRefund({ tenantId, order }: { tenantId: string; order: St
         {busy ? "Updating refund status…" :
           error ? "Refund status unavailable. Check status before retrying." :
           !payment ? "Checking payment…" :
-          state === "refunded" ? `Refunded ${amount} · ${payment.refunds[0].refundPublicId}` :
+          state === "refunded" ? `Refunded ${formatMinorCurrency(settled, order.currency)}` :
           state === "pending" ? "Refund unconfirmed. Check status again before taking further action." :
           !eligible ? "Review payment and refund history before taking further action." :
-          confirming ? `Refund the full ${amount} for ${id} to the original payment method?` :
+          confirming ? `Refund ${amount} for ${id} to the original payment method?` :
           state === "retry" ? "Refund was not submitted. You can retry the same request." :
           "Test payment only. No real funds will move."}
       </p>
+      {payment?.refunds.map((row) => (
+        <p key={row.refundPublicId} className="qosp-meta-line">
+          {row.refundPublicId} · {formatMinorCurrency(row.amountMinor, row.currency)} · {row.status.replaceAll("_", " ")}
+        </p>
+      ))}
+      {!busy && !error && eligible && !confirming && state !== "retry" && (
+        <label className="qosp-field">
+          <span>Refund amount in AED · Leave blank for the remaining {remaining}</span>
+          <input className="qos-input" inputMode="decimal" value={input} aria-invalid={!request}
+            onChange={(event) => setInput(event.target.value)} placeholder="Full balance" />
+          {!request && <span role="alert">Enter a positive amount up to {remaining} with at most two decimal places.</span>}
+        </label>
+      )}
       <div className="qosp-toolbar">
         {!busy && !error && eligible && (
           confirming ? (
@@ -91,7 +112,7 @@ export function SandboxRefund({ tenantId, order }: { tenantId: string; order: St
               </button>
             </>
           ) : (
-            <button type="button" className="qos-btn" onClick={() => setConfirming(true)}>
+            <button type="button" className="qos-btn" disabled={!request} onClick={() => setConfirming(true)}>
               Refund {amount}
             </button>
           )
