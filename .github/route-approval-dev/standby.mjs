@@ -1,5 +1,5 @@
 // Staging process only. Never load the broker, even on a configuration mistake.
-const { createServer } = require("node:http");
+import { createServer } from "node:http";
 if (process.env.QOS_ENVIRONMENT !== "dev" || process.env.QOS_ROUTE_APPROVAL_ENABLED) {
   console.error("Invalid Development standby configuration");
   process.exit(1);

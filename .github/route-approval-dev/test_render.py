@@ -24,7 +24,7 @@ class StandbyTests(unittest.TestCase):
         self.assertTrue(pull.endswith("/id-qos-dev-approval-pull"))
         self.assertEqual(list(app["identity"]["userAssignedIdentities"]), [pull])
         container, = props["template"]["containers"]
-        self.assertEqual(container["command"], ["node", "standby.cjs"])
+        self.assertEqual(container["command"], ["node", "standby.mjs"])
         self.assertNotIn("env", container)
         self.assertEqual(container["image"], REGISTRY + "/qos-route-approval@" + digest)
         self.assertEqual(props["template"]["scale"], {"minReplicas": 0, "maxReplicas": 1})

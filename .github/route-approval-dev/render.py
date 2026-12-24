@@ -16,7 +16,7 @@ def render(digest):
     container = {
         "name": "approval",
         "image": f"{REGISTRY}/qos-route-approval@{digest}",
-        "command": ["node", "standby.cjs"],
+        "command": ["node", "standby.mjs"],
         "resources": {"cpu": 0.25, "memory": "0.5Gi"},
         "probes": [
             {"type": kind, "httpGet": {"path": "/healthz", "port": 8080},
