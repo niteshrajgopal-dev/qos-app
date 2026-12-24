@@ -27,11 +27,11 @@ The Quotes public menu and Azur public payment settings identified these four lo
 BEGIN READ ONLY;
 SELECT b.application_id AS "applicationId", b.merchant_id AS "merchantId",
        m.external_reference AS "merchantReference", v.provider_account_id AS "providerAccountId",
-       v.config_version AS "bindingVersion", v.state, b.mode, b.provider,
+       b.id AS "bindingId", v.config_version AS "bindingVersion", v.state, b.mode, b.provider,
        v.success_url AS "returnUrl", v.cancel_url AS "cancelUrl",
        v.grant_operations AS operations, v.grant_currencies AS currencies,
        v.grant_methods AS methods, v.grant_capabilities AS capabilities,
-       d.id AS "reviewDestination", d.endpoint_url AS "reviewInbox"
+       d.id AS "destinationId", d.endpoint_url AS "inboxUrl"
 FROM payments.account_bindings b
 JOIN payments.account_binding_versions v ON v.binding_id = b.id AND v.state = 'published'
 JOIN payments.merchants m ON m.id = b.merchant_id
@@ -47,7 +47,7 @@ WHERE b.application_id = :'application_id'::uuid
 COMMIT;
 ```
 
-Use `applicationId` once at the top level. Leave the two review-only columns out of the input. Abort on a missing or extra row, wrong host, different destination, or unconfirmed grant. Never put a Payments database connection on QOS.
+Use `applicationId` once at the top level. Include the binding UUID, destination UUID, inbox URL and all four complete grant arrays for each store. Abort on a missing or extra row, wrong host, different destination, or unconfirmed grant. Never put a Payments database connection on QOS.
 
 ## Preview and scoped apply
 
@@ -77,3 +77,9 @@ The environment flag only controls a store until first adoption. If reverting th
 * Check public settings for all four locations and confirm no merchant or account identifiers appear. Allow for the public cache. Confirm unsupported or unlisted branches remain unavailable.
 * On approved disposable sandbox baskets, compare the original payment ID and account before and after the switch. Refresh and replay the same operation. Confirm the original event is applied once and the second store is unchanged. Use the separate approved rollback rehearsal for refund testing.
 * Restore the owner and repeat the read-only preview. Record the revision IDs, observed counts and result on QOS-246. No real customer payment or production action is part of this procedure.
+
+## Upgrading existing routes
+
+Deploy the Payments comparison API first, including the reviewed column permissions for the API role. An older server rejects the new create field. Schedule the QOS rollout with the evidence import. Existing service routes without evidence block new checkouts until an administrator applies the reviewed adoption digest. Use the updated example and query above. The importer appends a route only when the old policy, version, account and identity are unchanged. A changed binding requires separate review. Refresh approvals after the route version advances.
+
+Activation checks the current publication outside the route lock. Payments compares the same expectation inside the new attempt insert, closing the gap if publication changes after confirmation. A mismatch blocks new reservations. Replays use the original receipt. Historical attempts keep the policy of their original route. Rollback to legacy needs no Payments request. Never remove historical route rows.
