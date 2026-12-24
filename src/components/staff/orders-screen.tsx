@@ -15,6 +15,7 @@ import { useStaffLocale } from "@/components/staff/StaffLocaleProvider";
 import { staffApiFetch } from "@/lib/staff/dev-fetch";
 import { isolateText } from "@/lib/staff/branch-copy";
 import { ALL_BRANCHES } from "@/lib/staff/branch-selection";
+import { canShowRefund } from "./sandbox-refund-state";
 import { SandboxRefund } from "./sandbox-refund";
 import { ORDERS_COPY } from "@/lib/staff/orders-copy";
 import {
@@ -204,7 +205,7 @@ export function OrdersScreen() {
   const moreState = more.key === requestKey ? more : null;
   return (
     <OrdersScreenView
-      refundTenantId={branch.role === "administrator" ? tenantId : undefined}
+      refundTenantId={tenantId}
       branch={branch}
       orders={current?.orders ?? null}
       summary={current?.summary ?? null}
@@ -471,7 +472,7 @@ export function OrdersScreenView({
                 </div>
               ) : null}
             </PortalPanel>
-            {selected ? <OrderDetails order={selected} onClose={closeDetails} refundTenantId={refundTenantId} /> : null}
+            {selected ? <OrderDetails order={selected} onClose={closeDetails} refundTenantId={canShowRefund(branch.role, selected) ? refundTenantId : undefined} /> : null}
           </>
         )}
       </div>
@@ -566,8 +567,7 @@ export function OrderDetails({ order, onClose, refundTenantId }: {
             {": "}
             <bdi dir="ltr">{formatMinorCurrency(order.amountMinor, order.currency)}</bdi>
           </p>
-          {refundTenantId && order.providerMode === "sandbox" && order.paymentStatus === "succeeded" &&
-            order.currency === "AED" && order.amountMinor > 0 ? (
+          {refundTenantId ? (
               <SandboxRefund
                 key={refundTenantId + ":" + order.paymentAttemptPublicId}
                 tenantId={refundTenantId}

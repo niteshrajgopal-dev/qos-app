@@ -3,7 +3,7 @@ import { useEffect, useRef, useState } from "react";
 import type { StaffPaymentAttemptSummary } from "@/lib/checkout/payment-refunds";
 import { staffApiFetch } from "@/lib/staff/dev-fetch";
 import type { StaffOrder } from "@/lib/staff/orders-view";
-import { fullRefundRequest, refundState } from "@/lib/staff/sandbox-refund";
+import { fullRefundRequest, refundState } from "./sandbox-refund-state";
 import { formatMinorCurrency } from "@/lib/staff/workspace-view";
 
 async function readPayment(url: string, signal?: AbortSignal): Promise<StaffPaymentAttemptSummary> {

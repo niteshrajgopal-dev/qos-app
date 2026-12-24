@@ -1,5 +1,5 @@
 import type { StaffPaymentAttemptSummary } from "@/lib/checkout/payment-refunds";
-import type { StaffOrder } from "./orders-view";
+import type { StaffOrder } from "@/lib/staff/orders-view";
 
 type Payment = Pick<StaffOrder, "paymentAttemptPublicId" | "processingOwner" | "currency" | "amountMinor">;
 
@@ -35,4 +35,13 @@ export function refundState(order: Payment, payment: StaffPaymentAttemptSummary)
   if (refund.status === "not_submitted") return "retry";
   if (refund.status === "pending" || refund.status === "unknown") return "pending";
   return "review";
+}
+
+export function canShowRefund(
+  role: string | null,
+  order: Pick<StaffOrder, "providerMode" | "paymentStatus" | "currency" | "amountMinor">,
+) {
+  return role === "administrator" && order.providerMode === "sandbox" &&
+    order.paymentStatus === "succeeded" && order.currency === "AED" &&
+    Number.isSafeInteger(order.amountMinor) && order.amountMinor > 0;
 }

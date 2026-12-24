@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fullRefundRequest, refundState } from "./sandbox-refund";
+import { canShowRefund, fullRefundRequest, refundState } from "./sandbox-refund-state";
 
 const order = {
   paymentAttemptPublicId: "pa_example",
@@ -11,6 +11,16 @@ const payment = { ...order, status: "succeeded", needsReconciliation: false, ref
 const refund = { ...order, refundPublicId: "rf_example", status: "succeeded" } as const;
 
 describe("staff sandbox refunds", () => {
+  it("limits the action to paid AED sandbox orders and administrators", () => {
+    const paid = { ...order, providerMode: "sandbox", paymentStatus: "succeeded" } as const;
+    expect(canShowRefund("administrator", paid)).toBe(true);
+    expect(canShowRefund("user", paid)).toBe(false);
+    expect(canShowRefund(null, paid)).toBe(false);
+    expect(canShowRefund("administrator", { ...paid, providerMode: "fixture" })).toBe(false);
+    expect(canShowRefund("administrator", { ...paid, paymentStatus: "pending" })).toBe(false);
+    expect(canShowRefund("administrator", { ...paid, currency: "USD" })).toBe(false);
+  });
+
   it("uses one stable full refund key per attempt across retries", () => {
     expect(refundState(order, payment)).toBe("ready");
     expect(fullRefundRequest(order)).toEqual({ operationId: "staff.full.pa_example", amountMinor: 1260 });
