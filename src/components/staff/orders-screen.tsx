@@ -17,6 +17,7 @@ import { isolateText } from "@/lib/staff/branch-copy";
 import { ALL_BRANCHES } from "@/lib/staff/branch-selection";
 import { canShowRefund } from "./sandbox-refund-state";
 import { SandboxRefund } from "./sandbox-refund";
+import { downloadTransactions, matchesRefund } from "@/lib/staff/transaction-history";
 import { ORDERS_COPY } from "@/lib/staff/orders-copy";
 import {
   refundLabel,
@@ -253,13 +254,15 @@ export function OrdersScreenView({
   onLoadMore?: () => void;
 }) {
   const { locale } = useStaffLocale();
+  const [refundFilter, setRefundFilter] = useState("any");
   const [filter, setFilter] = useState("all");
   const [query, setQuery] = useState("");
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const visible = useMemo(
-    () => filterStaffOrders(orders ?? [], query, filter),
-    [filter, orders, query],
+    () => filterStaffOrders(orders ?? [], query, filter)
+      .filter((row) => !report || matchesRefund(row, refundFilter)),
+    [filter, orders, query, report, refundFilter],
   );
 
   const selected = visible.find((order) => order.paymentAttemptPublicId === selectedId) ?? null;
@@ -389,6 +392,32 @@ export function OrdersScreenView({
                   />
                 </div>
               </div>
+              {report && (
+                <div className="qosp-panel-body qosp-stack" lang="en" dir="ltr">
+                  <div className="qosp-toolbar">
+                    <label className="qosp-field">
+                      <span className="qosp-field-label">Refund history</span>
+                      <select className="qos-input" value={refundFilter}
+                        onChange={(event) => setRefundFilter(event.target.value)}>
+                        <option value="any">All transactions</option>
+                        <option value="pending">Pending refunds</option>
+                        <option value="partial">Partially refunded</option>
+                        <option value="full">Fully refunded</option>
+                        <option value="failed">Failed refund attempts</option>
+                      </select>
+                    </label>
+                    <button type="button" className="qos-btn" data-variant="secondary"
+                      disabled={hasMore || loadingMore || !visible.length}
+                      onClick={() => downloadTransactions(visible)}>
+                      Export matching rows as CSV
+                    </button>
+                  </div>
+                  <p role="status" className="qosp-meta-line">
+                    {visible.length} matching transactions among {orders.length} loaded. Filters leave branch totals unchanged.
+                    {hasMore ? " Load all pages before exporting." : " CSV amounts use minor units (100 fils = 1 AED). Blank net amounts are excluded from receipts."}
+                  </p>
+                </div>
+              )}
               {visible.length === 0 ? (
                 <div className="qosp-panel-body">
                   <PortalNotice tone="info">
