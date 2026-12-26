@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import type { StaffOrder } from "./orders-view";
-import { matchesRefund, transactionCsv } from "./transaction-history";
+import type { StaffOrder } from "../../lib/staff/orders-view";
+import { inHistoryRange, matchesRefund, transactionCsv } from "./transaction-history";
 
 const order = {
   paymentAttemptPublicId: "pa_demo", locationPublicId: "loc_a", currency: "AED",
@@ -12,6 +12,11 @@ const order = {
 } as unknown as StaffOrder;
 
 describe("transaction history", () => {
+  it("includes the entire UTC end date and handles midnight across time zones", () => {
+    expect(inHistoryRange("2026-12-25T03:59:59+04:00", "2026-12-24", "2026-12-24")).toBe(true);
+    expect(inHistoryRange("2026-12-25T04:00:00+04:00", "", "2026-12-24")).toBe(false);
+    expect(inHistoryRange("invalid", "2026-12-24", "")).toBe(false);
+  });
   it("keeps partial, pending and failed history independently searchable", () => {
     for (const filter of ["partial", "pending", "failed"]) expect(matchesRefund(order, filter)).toBe(true);
     expect(matchesRefund(order, "full")).toBe(false);

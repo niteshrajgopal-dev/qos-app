@@ -1,4 +1,4 @@
-import { isPaidOrder, type StaffOrder } from "./orders-view";
+import { isPaidOrder, type StaffOrder } from "../../lib/staff/orders-view";
 
 export function matchesRefund(order: StaffOrder, filter: string) {
   const amounts = order.refunds;
@@ -11,6 +11,14 @@ export function matchesRefund(order: StaffOrder, filter: string) {
     case "full": return amounts.refundedMinor > 0 && amounts.refundedMinor === order.amountMinor;
     default: return false;
   }
+}
+
+export function inHistoryRange(createdAt: string, start: string, end: string) {
+  if (!start && !end) return true;
+  const timestamp = Date.parse(createdAt);
+  if (!Number.isFinite(timestamp)) return false;
+  const day = new Date(timestamp).toISOString().slice(0, 10);
+  return (!start || day >= start) && (!end || day <= end);
 }
 
 function cell(value: string | number) {

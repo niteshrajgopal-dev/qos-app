@@ -17,7 +17,7 @@ import { isolateText } from "@/lib/staff/branch-copy";
 import { ALL_BRANCHES } from "@/lib/staff/branch-selection";
 import { canShowRefund } from "./sandbox-refund-state";
 import { SandboxRefund } from "./sandbox-refund";
-import { downloadTransactions, matchesRefund } from "@/lib/staff/transaction-history";
+import { downloadTransactions, inHistoryRange, matchesRefund } from "./transaction-history";
 import { ORDERS_COPY } from "@/lib/staff/orders-copy";
 import {
   refundLabel,
@@ -254,6 +254,9 @@ export function OrdersScreenView({
   onLoadMore?: () => void;
 }) {
   const { locale } = useStaffLocale();
+  const [fromDate, setFromDate] = useState("");
+  const [toDate, setToDate] = useState("");
+  const invalidPeriod = Boolean(fromDate && toDate && fromDate > toDate);
   const [refundFilter, setRefundFilter] = useState("any");
   const [filter, setFilter] = useState("all");
   const [query, setQuery] = useState("");
@@ -261,8 +264,8 @@ export function OrdersScreenView({
 
   const visible = useMemo(
     () => filterStaffOrders(orders ?? [], query, filter)
-      .filter((row) => !report || matchesRefund(row, refundFilter)),
-    [filter, orders, query, report, refundFilter],
+      .filter((row) => !report || (matchesRefund(row, refundFilter) && inHistoryRange(row.createdAt, fromDate, toDate))),
+    [filter, orders, query, report, refundFilter, fromDate, toDate],
   );
 
   const selected = visible.find((order) => order.paymentAttemptPublicId === selectedId) ?? null;
@@ -396,6 +399,16 @@ export function OrdersScreenView({
                 <div className="qosp-panel-body qosp-stack" lang="en" dir="ltr">
                   <div className="qosp-toolbar">
                     <label className="qosp-field">
+                      <span className="qosp-field-label">Created from (UTC)</span>
+                      <input type="date" className="qos-input" value={fromDate} max={toDate || undefined}
+                        onChange={(event) => setFromDate(event.target.value)} />
+                    </label>
+                    <label className="qosp-field">
+                      <span className="qosp-field-label">Through (UTC)</span>
+                      <input type="date" className="qos-input" value={toDate} min={fromDate || undefined}
+                        onChange={(event) => setToDate(event.target.value)} />
+                    </label>
+                    <label className="qosp-field">
                       <span className="qosp-field-label">Refund history</span>
                       <select className="qos-input" value={refundFilter}
                         onChange={(event) => setRefundFilter(event.target.value)}>
@@ -407,14 +420,15 @@ export function OrdersScreenView({
                       </select>
                     </label>
                     <button type="button" className="qos-btn" data-variant="secondary"
-                      disabled={hasMore || loadingMore || !visible.length}
+                      disabled={hasMore || orders.length !== summary.attempts || loadingMore || !visible.length || invalidPeriod}
                       onClick={() => downloadTransactions(visible)}>
                       Export matching rows as CSV
                     </button>
                   </div>
+                  {invalidPeriod && <p role="alert">The end date must be on or after the start date.</p>}
                   <p role="status" className="qosp-meta-line">
                     {visible.length} matching transactions among {orders.length} loaded. Filters leave branch totals unchanged.
-                    {hasMore ? " Load all pages before exporting." : " CSV amounts use minor units (100 fils = 1 AED). Blank net amounts are excluded from receipts."}
+                    {hasMore ? " Load all pages before exporting." : orders.length !== summary.attempts ? " Refresh to reload the complete history." : " CSV amounts use minor units (100 fils = 1 AED). Blank net amounts are excluded from receipts."}
                   </p>
                 </div>
               )}
