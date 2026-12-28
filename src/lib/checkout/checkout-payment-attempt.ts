@@ -16,6 +16,7 @@ import type { BasketContextInput } from "@/lib/basket/customer-basket";
 import {
   CustomerBasketError,
   resolveCustomerAccountScope,
+  withCustomerBasketScope,
 } from "@/lib/basket/customer-basket";
 import { CheckoutConflictError } from "@/lib/checkout/checkout-conflict";
 import { findBlockingPayment } from "@/lib/checkout/payment-obligations";
@@ -268,6 +269,69 @@ async function loadExistingPaymentOperation(
   return existingOperation;
 }
 
+/** Return only the existing sandbox session. Never persist a new operation or call a processor. */
+async function resumeHostedCheckout(
+  db: DbClient,
+  request: Request,
+  context: BasketContextInput,
+  body: Record<string, unknown>,
+): Promise<CheckoutPaymentAttemptResponse> {
+  const { resumeAttemptId, quotePublicId, basketPublicId, basketVersion } = body;
+  if (Object.keys(body).length !== 4 ||
+      typeof resumeAttemptId !== "string" || !resumeAttemptId.trim() ||
+      typeof quotePublicId !== "string" || !quotePublicId.trim() ||
+      typeof basketPublicId !== "string" || !basketPublicId.trim() ||
+      typeof basketVersion !== "number" || !Number.isSafeInteger(basketVersion) || basketVersion < 1) {
+    throw new CheckoutPaymentError("Invalid checkout resume request.", 400);
+  }
+  return withCustomerBasketScope(db, request, context, async (tx, scope) => {
+    const unavailable = () => new CheckoutPaymentError("Check payment status before continuing.", 409);
+    const baskets = storefrontCustomerBaskets;
+    const [basket] = await tx.select({ id: baskets.id }).from(baskets).where(and(
+      eq(baskets.tenantId, scope.tenantId), eq(baskets.customerUserId, scope.customerUserId),
+      eq(baskets.storefrontId, scope.binding.storefrontId), eq(baskets.locationId, scope.binding.locationId),
+      eq(baskets.menuId, scope.binding.menuId), eq(baskets.status, "active"),
+      eq(baskets.publicId, basketPublicId), eq(baskets.version, basketVersion),
+    )).limit(1).for("share");
+    if (!basket) throw unavailable();
+
+    const blocking = await findBlockingPayment(tx, {
+      tenantId: scope.tenantId, customerUserId: scope.customerUserId, basketId: basket.id, basketVersion,
+    });
+    if (!blocking || blocking.status !== "provider_handoff" || blocking.basketVersion !== basketVersion ||
+        blocking.paymentAttemptPublicId !== resumeAttemptId || blocking.quotePublicId !== quotePublicId) {
+      throw unavailable();
+    }
+
+    const attempts = storefrontCheckoutPaymentAttempts;
+    const [attempt] = await tx.select().from(attempts).where(and(
+      eq(attempts.tenantId, scope.tenantId), eq(attempts.customerUserId, scope.customerUserId),
+      eq(attempts.basketId, basket.id), eq(attempts.id, blocking.id), eq(attempts.quoteId, blocking.quoteId),
+      eq(attempts.publicId, resumeAttemptId), eq(attempts.status, "provider_handoff"),
+      eq(attempts.providerMode, "sandbox"), eq(attempts.provider, "stripe"),
+      eq(attempts.needsReconciliation, false),
+    )).limit(1).for("share");
+    if (!attempt) throw unavailable();
+    const handoff = attempt.handoffSnapshot as Partial<CheckoutPaymentAttemptResponse["handoff"]> | null;
+    const quote = attempt.quoteSnapshot as CheckoutQuoteResponse | null;
+    if (!quote || quote.isTest !== true || quote.quotePublicId !== quotePublicId || quote.basketPublicId !== basketPublicId ||
+        quote.basketVersion !== basketVersion || quote.totalMinor !== attempt.amountMinor ||
+        quote.currency !== "AED" || attempt.currency !== "AED" ||
+        handoff?.kind !== "hosted_checkout_url" || handoff.isLabelledFixture ||
+        typeof handoff.url !== "string" || !isRedirectAllowed(handoff.url, ["checkout.stripe.com"]) ||
+        !new URL(handoff.url).pathname.startsWith("/c/pay/cs_test_")) throw unavailable();
+
+    return buildPaymentAttemptResponse({
+      paymentAttemptPublicId: resumeAttemptId, status: "provider_handoff", quote, providerMode: "sandbox",
+      processingOwner: attempt.processingOwner === PAYMENTS_SERVICE_OWNER ? PAYMENTS_SERVICE_OWNER : LEGACY_QOS_OWNER,
+      handoff: {
+        kind: "hosted_checkout_url", url: handoff.url, isLabelledFixture: false,
+        sessionId: handoff.sessionId || resumeAttemptId,
+      },
+    });
+  });
+}
+
 export async function createAuthenticatedPaymentAttempt(
   db: DbClient,
   request: Request,
@@ -276,6 +340,10 @@ export async function createAuthenticatedPaymentAttempt(
   deps: PaymentsServiceDeps & { env?: EnvSource } = {},
 ) {
   assertNoForbiddenClientFields(body);
+  // Resume has no create fallback, even for a stale or malformed request.
+  if (Object.hasOwn(body, "resumeAttemptId")) {
+    return resumeHostedCheckout(db, request, contextInput, body);
+  }
   const env = deps.env ?? process.env;
 
   if (typeof body.operationId !== "string" || !body.operationId.trim()) {
