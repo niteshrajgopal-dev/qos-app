@@ -166,8 +166,11 @@ async function main() {
     throw new Error("Tenant not found for storefront.");
   }
 
-  process.env.BETTER_AUTH_SECRET =
-    process.env.BETTER_AUTH_SECRET || "local-dev-better-auth-secret-with-length";
+  if (!process.env.BETTER_AUTH_SECRET?.trim()) {
+    throw new Error(
+      "BETTER_AUTH_SECRET is required. Refusing to use a predictable fallback.",
+    );
+  }
   process.env.BETTER_AUTH_URL =
     process.env.BETTER_AUTH_URL || "https://quotes.dev.qosapp.com";
 

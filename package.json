@@ -22,6 +22,7 @@
     "db:push": "drizzle-kit push",
     "db:migrate": "drizzle-kit migrate",
     "staff:quotes-admin": "node --import tsx scripts/approve-quotes-dev-admin.ts",
+    "staff:rotate-password-credential": "tsx scripts/rotate-staff-password-credential.ts",
     "db:seed": "tsx scripts/seed-dev.ts",
     "db:seed:quotes-checkout-tester": "tsx scripts/seed-quotes-checkout-tester.ts",
     "verify:stripe-sandbox": "tsx scripts/verify-stripe-sandbox.ts",

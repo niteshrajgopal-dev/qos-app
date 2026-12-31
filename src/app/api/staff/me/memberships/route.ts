@@ -3,7 +3,7 @@ import { NextResponse } from "next/server";
 import { db } from "@/db";
 import { requireStaffIdentity } from "@/lib/staff/auth";
 import { listActiveStaffMembershipsForSubject } from "@/lib/staff/memberships";
-import { staffErrorResponse } from "@/lib/staff/http";
+import { staffPrivateErrorResponse } from "@/lib/staff/http";
 import { staffPrivateCacheControl } from "@/lib/staff/session";
 
 export const dynamic = "force-dynamic";
@@ -25,6 +25,6 @@ export async function GET(request: Request) {
       { headers: staffPrivateCacheControl() },
     );
   } catch (error) {
-    return staffErrorResponse(error);
+    return staffPrivateErrorResponse(error);
   }
 }
