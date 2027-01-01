@@ -41,13 +41,27 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --no-audit
+
+      # Use the repository audit policy once, before expensive database tests.
+      - name: Audit dependencies
+        run: npm run audit:ci
 
       - name: Lint
         run: npm run lint
 
       - name: Type check
         run: npm run typecheck
+
+      # The suite repeatedly drops and rebuilds the schema. Filter routine
+      # PostgreSQL notices only inside this job's disposable service.
+      - name: Reduce test database log volume
+        env:
+          PG_SERVICE: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$PG_SERVICE" psql -U qos -d qos -v ON_ERROR_STOP=1 \
+            -c "ALTER DATABASE qos SET client_min_messages TO warning"
+          test "$(docker exec "$PG_SERVICE" psql -U qos -d qos -Atc 'SHOW client_min_messages')" = warning
 
       - name: Test
         run: npm test
@@ -65,6 +79,3 @@ jobs:
 
       - name: Build isolated route approval service (no deployment)
         run: npm run build:route-approval-service
-
-      - name: Audit dependencies
-        run: npm run audit:ci
