@@ -45,13 +45,12 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - run: |
-          python3 .github/release_plan.py test
+          python3 .github/test_release_plan.py
           python3 -m py_compile .github/deploy_dev.py
       - id: select
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request' && github.repository == 'niteshrajgopal-dev/qos-app'
         env:
           GH_TOKEN: ${{ github.token }}
-          BASE: ${{ github.event.before }}
           TARGET: ${{ inputs.target }}
           MODE: ${{ inputs.mode }}
           SCHEMA_READY: ${{ inputs.schema_ready }}
@@ -61,17 +60,11 @@ jobs:
             echo "::error::Check the database prerequisites first."
             exit 1
           fi
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
-            # Include changes from failed or superseded main runs.
-            previous=$(gh api "repos/$GITHUB_REPOSITORY/actions/workflows/development.yml/runs?branch=main&status=success&per_page=100" --jq '[.workflow_runs[] | select(.event == "push" or (.event == "workflow_dispatch" and .display_title == "Development deploy all"))][0].head_sha // empty')
-            export BASE="${previous:-$BASE}"
-            git merge-base --is-ancestor "$BASE" HEAD
-          fi
           python3 .github/release_plan.py >> "$GITHUB_OUTPUT"
 
   quality:
     needs: plan
-    if: needs.plan.outputs.mode != '' && needs.plan.outputs.mode != 'rollback'
+    if: needs.plan.outputs.mode == 'deploy' || needs.plan.outputs.mode == 'verify'
     uses: ./.github/workflows/ci.yml
 
   publish:

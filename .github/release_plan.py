@@ -1,9 +1,13 @@
+import json
 import os
 import re
 import subprocess
-import sys
 
 APPS = {"api":"qos-api","video-worker":"qos-video-worker","ai-worker":"qos-ai-worker"}
+
+
+def migration(path):
+    return bool(re.search(r"(^|/)(migrations?|drizzle)(/|$)|\.sql$", path, re.I))
 
 
 def affected(paths):
@@ -11,8 +15,8 @@ def affected(paths):
     for path in paths:
         if path.startswith(("docs/", ".github/", "tests/", "test/")) or path.endswith((".md", ".test.ts", ".test.tsx", ".spec.ts")):
             continue
-        if re.search(r"(^|/)(migrations?|drizzle)(/|$)|\.sql$", path, re.I):
-            raise ValueError("Migration detected. Apply separately and confirm via manual deployment.")
+        if migration(path):
+            continue  # Schema checked separately against the newest confirmed deployment.
         if path.startswith(("src/components/", "src/app/", "public/", "src/styles/")):
             selected.add("api")  # Next.js serves the admin UI and API together.
             continue
@@ -21,6 +25,66 @@ def affected(paths):
             continue
         selected.update(APPS)
     return [app for app in APPS if app in selected]
+
+
+def api(path):
+    url = f"repos/{os.environ['GITHUB_REPOSITORY']}/actions/{path}"
+    return json.loads(subprocess.check_output(["gh", "api", url]))
+
+
+def released(run):
+    # A successful planning-only push is not a deployment.
+    jobs = api(f"runs/{int(run['id'])}/jobs")["jobs"]
+    return any(j["name"] == "release" and j["conclusion"] == "success" for j in jobs)
+
+
+def baselines(runs, did_release=released):
+    # Newest first. A confirmed manual deployment advances the shared
+    # schema checkpoint, but advances only its own application baseline.
+    bases = {}
+    schema = None
+    for run in runs:
+        if run["head_branch"] != "main" or run["conclusion"] != "success":
+            continue
+        if run["event"] == "workflow_dispatch":
+            match = re.fullmatch(r"Development deploy (all|api|video-worker|ai-worker)", run["display_title"])
+            if not match:
+                continue
+            target = match[1]
+        elif run["event"] == "push":
+            target = "all"
+        else:
+            continue
+        if not did_release(run):
+            continue
+        sha = run["head_sha"]
+        schema = schema or sha
+        for app in APPS if target == "all" else [target]:
+            bases.setdefault(app, sha)
+        if len(bases) == len(APPS):
+            return schema, bases
+    raise ValueError("Incomplete release history. Check migrations and deploy all manually.")
+
+
+def changed(base):
+    if not re.fullmatch("[0-9a-f]{40}", base):
+        raise ValueError("Invalid baseline")
+    subprocess.run(["git", "merge-base", "--is-ancestor", base, "HEAD"], check=True)
+    data = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD"])
+    return list(filter(None, os.fsdecode(data).split("\0")))
+
+
+def push_plan(schema, bases, diff=changed):
+    recent = diff(schema)
+    if any(map(migration, recent)):
+        raise ValueError("Migration detected. Apply separately and confirm via manual deployment.")
+    # A workflow/docs-only merge should not roll out pending worker changes.
+    # It cannot become a baseline because there is no successful release job.
+    if all(p.startswith((".github/", "docs/")) or p.endswith(".md") for p in recent):
+        return "none", []
+    pending = {base: affected(diff(base)) for base in set(bases.values())}
+    targets = [app for app in APPS if app in pending[bases[app]]]
+    return ("deploy", targets) if targets else ("verify", list(APPS))
 
 
 def plan():
@@ -33,27 +97,13 @@ def plan():
         if mode == "rollback" and target == "all":
             raise ValueError("Select one app and its previous revision")
         return mode, list(APPS) if target == "all" else [target]
-    base = os.environ["BASE"]
-    if not re.fullmatch("[0-9a-f]{40}", base):
-        raise ValueError("Missing baseline")
-    files = subprocess.check_output(["git", "diff", "--no-renames", "--name-only", "-z", base, "HEAD"]).decode().split("\0")
-    targets = affected(filter(None, files))
-    return ("deploy", targets) if targets else ("verify", list(APPS))
+    if event != "push":
+        raise ValueError("Unexpected trigger")
+    runs = api("workflows/development.yml/runs?branch=main&status=success&per_page=100")
+    return push_plan(*baselines(runs["workflow_runs"]))
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["test"]:
-        assert affected([".github/workflows/development.yml", "docs/intro.md"]) == []
-        assert affected(["package-lock.json"]) == list(APPS)
-        try:
-            affected(["src/main.ts", "sql/migrations/0001.sql"])
-        except ValueError:
-            pass
-        else:
-            raise AssertionError("Migration bypass")
-        assert affected(["src/components/portal/example.tsx"]) == ["api"]
-        assert affected(["scripts/ai-worker.ts"]) == ["ai-worker"]
-    else:
-        mode, targets = plan()
-        print("mode=" + mode)
-        print("targets=" + " ".join(targets))
+    mode, targets = plan()
+    print("mode=" + mode)
+    print("targets=" + " ".join(targets))
