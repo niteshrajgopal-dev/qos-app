@@ -34,6 +34,22 @@ describe("storefront checkout contract version 2 (QOS-243)", () => {
     );
   });
 
+  it.each(["fixture", "sandbox"] as const)("preserves the %s mode and reviewed version on v2 create", providerMode => {
+    const source = quotesV1.create.paymentAttempt;
+    const isLabelledFixture = providerMode === "fixture";
+    const result = toStorefrontCheckoutAttemptFromCreate({
+      ...source, quoteVersion: 7, providerMode,
+      handoff: {
+        ...source.handoff, isLabelledFixture, kind: isLabelledFixture ? "fixture" : "hosted_checkout_url",
+        url: isLabelledFixture ? "https://example.test/checkout/success?fixture=1" : source.handoff.url,
+      },
+    }, context);
+    expect(result).toMatchObject({
+      contractVersion: 2, providerMode, quoteVersion: 7, isTest: true, isTerminal: false,
+      nextAction: { type: "redirect", isLabelledFixture },
+    });
+  });
+
   it("redirects only from the create response that opened the hosted page", () => {
     const create = quotesV1.create.paymentAttempt;
     expect(toStorefrontCheckoutAttemptFromCreate(create, context).nextAction).toEqual({

@@ -1908,7 +1908,9 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
       "paymentAttemptPublicId",
       "polling",
       "processingOwner",
+      "providerMode",
       "quotePublicId",
+      "quoteVersion",
       "status",
       "totalMinor",
     ];
@@ -2769,6 +2771,26 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
       });
     });
 
+    it.each(["quotes", "azur"] as const)("labels the %s v2 preview when Stripe is unconfigured", async key => {
+      const fake = newFake();
+      vi.stubEnv("STRIPE_SECRET_KEY", undefined);
+      try {
+        const checkout = await startCheckout(key === "quotes" ? quotes : azur);
+        const result = await createViaRoute(checkout, 2);
+        expect(result.status).toBe(200);
+        expect(Object.keys(result.body.checkout).sort()).toEqual(V2_KEYS);
+        expect(result.body.checkout).toMatchObject({
+          contractVersion: 2, isTest: true, isTerminal: false, status: "provider_handoff",
+          quotePublicId: checkout.quote.quotePublicId, quoteVersion: checkout.quote.version,
+          totalMinor: checkout.quote.totalMinor, currency: "AED", providerMode: "fixture",
+          nextAction: { type: "redirect", isLabelledFixture: true },
+        });
+        expect(fake.requests).toHaveLength(0);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it("creates, resumes and reads the same QOS attempt through contract version 2", async () => {
       const fake = newFake();
       process.env.PAYMENTS_PILOT_AZUR_ENABLED = "true";
@@ -2779,6 +2801,7 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
       expect(Object.keys(created.body)).toEqual(["checkout"]);
       const attempt = created.body.checkout;
       expect(Object.keys(attempt).sort()).toEqual(V2_KEYS);
+      expect(attempt).toMatchObject({ providerMode: "sandbox", quoteVersion: checkout.quote.version });
       expect(attempt).toMatchObject({
         contractVersion: 2,
         status: "provider_handoff",
@@ -3269,6 +3292,7 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
           ]);
           for (const tab of tabs) {
             expect(tab.status).toBe(200);
+            if (version === 2) expect(tab.body.checkout).toMatchObject({ providerMode: "sandbox", quoteVersion: checkout.quote.version });
             const result = version === 1 ? tab.body.paymentAttempt : tab.body.checkout;
             expect(result).toMatchObject({
               contractVersion: version, paymentAttemptPublicId: id, status: "provider_handoff",
