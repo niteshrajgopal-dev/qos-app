@@ -3237,6 +3237,99 @@ integrationDescribe("Payments service pilot checkout (QOS-220/221/222)", () => {
         return { status: response.status, body: (await response.json()) as Json, headers: response.headers };
       }
 
+      // The SDK sends only the four existing identifiers, never a create operation.
+      async function resumeViaRoute(
+        checkout: Checkout, attemptId: string, version: 1 | 2, overrides: Record<string, unknown> = {},
+      ) {
+        const response = await paymentAttemptsPOST(
+          routeRequest(checkout, "/api/public/checkout/payment-attempts", version, {
+            method: "POST",
+            body: JSON.stringify({
+              resumeAttemptId: attemptId,
+              quotePublicId: checkout.quote.quotePublicId,
+              basketPublicId: checkout.quote.basketPublicId,
+              basketVersion: checkout.quote.basketVersion,
+              ...overrides,
+            }),
+          }),
+        );
+        return { status: response.status, body: (await response.json()) as Json };
+      }
+
+      for (const key of ["quotes", "azur"] as const) {
+        it.each([1, 2] as const)(`${key} v%s: two tabs resume the original hosted session without provider I/O`, async version => {
+          const fake = newFake();
+          const { checkout, response } = await startServicePayment(storeFor(key), fake);
+          const id = response.paymentAttemptPublicId;
+          expect(response.handoff.url).toMatch(/^https:\/\/checkout\.stripe\.com\/c\/pay\/cs_test_/);
+          const calls = fake.requests.length;
+          const tabs = await Promise.all([
+            resumeViaRoute(checkout, id, version),
+            resumeViaRoute(checkout, id, version),
+          ]);
+          for (const tab of tabs) {
+            expect(tab.status).toBe(200);
+            const result = version === 1 ? tab.body.paymentAttempt : tab.body.checkout;
+            expect(result).toMatchObject({
+              contractVersion: version, paymentAttemptPublicId: id, status: "provider_handoff",
+              totalMinor: checkout.quote.totalMinor, currency: "AED",
+            });
+            expect(version === 1 ? result.handoff.url : result.nextAction.url).toBe(response.handoff.url);
+          }
+          expect(fake.requests).toHaveLength(calls);
+          expect(fake.intents.size).toBe(1);
+        }, 20000);
+
+        it(`${key}: resume rejects a different customer, signed-out browser or different store`, async () => {
+          const fake = newFake();
+          const { checkout, response } = await startServicePayment(storeFor(key), fake);
+          const other = await startCheckout(storeFor(key));
+          const foreign = await startCheckout(otherStoreFor(key));
+          const calls = fake.requests.length;
+          for (const actor of [asActor(checkout, other), signedOut(checkout), { ...checkout, context: foreign.context }]) {
+            const result = await resumeViaRoute(actor, response.paymentAttemptPublicId, 2);
+            expect([401, 403, 404, 409]).toContain(result.status);
+            expect(JSON.stringify(result.body)).not.toContain("checkout.stripe.com");
+          }
+          expect(fake.requests).toHaveLength(calls);
+        }, 20000);
+
+        it(`${key}: stale basket, mismatched quote and extra create fields cannot resume`, async () => {
+          const fake = newFake();
+          const { checkout, response } = await startServicePayment(storeFor(key), fake);
+          const id = response.paymentAttemptPublicId;
+          const calls = fake.requests.length;
+          expect((await resumeViaRoute(checkout, id, 2, { quotePublicId: "qt_other" })).status).toBe(409);
+          expect((await resumeViaRoute(checkout, id, 2, { operationId: randomUUID() })).status).toBe(400);
+          await upsertCustomerAccountBasketLine(db, checkout.request, {
+            ...checkout.context, productPublicId: checkout.store.productPublicId, quantity: 3,
+            expectedVersion: checkout.quote.basketVersion,
+          });
+          expect((await resumeViaRoute(checkout, id, 2)).status).toBe(409);
+          expect(fake.requests).toHaveLength(calls);
+        }, 20000);
+
+        it(`${key}: verified Payments cancellation releases the unchanged basket and blocks stale resume`, async () => {
+          const fake = newFake();
+          const { checkout, response, row } = await startServicePayment(storeFor(key), fake);
+          const before = await getCustomerAccountBasket(db, checkout.request, checkout.context);
+          expect((await obligationResponse(checkout)).body.obligation.state).toBe("open");
+          const event = await paymentsStatusEvent(key, row.paymentsPaymentId!, "canceled");
+          expect(event.status).toBe(200);
+          expect(await loadAttempt(response.paymentAttemptPublicId)).toMatchObject({
+            status: "cancelled", needsReconciliation: false,
+          });
+          const calls = fake.requests.length;
+          expect((await resumeViaRoute(checkout, response.paymentAttemptPublicId, 2)).status).toBe(409);
+          expect((await obligationResponse(checkout)).body.obligation.state).toBe("none");
+          expect(await getCustomerAccountBasket(db, checkout.request, checkout.context)).toMatchObject({
+            basketPublicId: checkout.quote.basketPublicId, version: before.version, itemCount: 2,
+          });
+          expect(fake.requests).toHaveLength(calls);
+          expect(fake.intents.size).toBe(1);
+        }, 20000);
+      }
+
       async function attemptResponse(checkout: Checkout, paymentAttemptPublicId: string, version = 2) {
         const response = await paymentAttemptGET(
           routeRequest(checkout, `/api/public/checkout/payment-attempts/${paymentAttemptPublicId}`, version),
