@@ -134,7 +134,7 @@ function nextActionForStatus(status: CheckoutPaymentOutcomeStatus): StorefrontCh
 export function toStorefrontCheckoutAttemptFromCreate(
   response: CheckoutPaymentAttemptResponse,
   context: CheckoutLinkContext,
-): StorefrontCheckoutAttempt {
+): StorefrontCheckoutAttempt & Pick<CheckoutPaymentAttemptResponse, "providerMode" | "quoteVersion"> {
   const nextAction: StorefrontCheckoutNextAction =
     response.status === "provider_handoff"
       ? {
@@ -148,6 +148,8 @@ export function toStorefrontCheckoutAttemptFromCreate(
     contractVersion: STOREFRONT_CHECKOUT_CONTRACT_VERSION,
     paymentAttemptPublicId: response.paymentAttemptPublicId,
     quotePublicId: response.quotePublicId,
+    quoteVersion: response.quoteVersion,
+    providerMode: response.providerMode,
     status: response.status,
     isTerminal: false,
     isTest: true,

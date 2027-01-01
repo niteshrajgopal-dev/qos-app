@@ -548,6 +548,8 @@
           "contractVersion": 2,
           "paymentAttemptPublicId": "pa_0123456789abcdef",
           "quotePublicId": "qt_example",
+          "quoteVersion": 1,
+          "providerMode": "sandbox",
           "status": "provider_handoff",
           "isTerminal": false,
           "isTest": true,
