@@ -538,6 +538,7 @@ integrationDescribe("Phase 2 workbook apply (DB)", () => {
     expect(JSON.stringify(sweet)).toContain("7");
   });
 
+  // Multiple workbook round trips and database snapshots share this test budget.
   it("never changes an approved version: an edit saves a new draft, a retry is unchanged, an open draft is a reviewable conflict", async () => {
     const { fx, applied } = await applyFirst();
     const { tenantId, admin } = fx;
@@ -628,7 +629,7 @@ integrationDescribe("Phase 2 workbook apply (DB)", () => {
     const refused = await ok(await previewAs(ADMIN, tenantId, await saveWorkbook(lineOnly)));
     expect(row(refused, "Recipe Lines", approvedLine).classification).toBe("invalid");
     expect(row(refused, "Recipe Lines", approvedLine).diagnostics).toContainEqual(expect.objectContaining({ code: "service_validation", params: expect.objectContaining({ reason: "recipe_draft_required" }) }));
-  });
+  }, 15_000);
 
   it("rolls back an interrupted unit, reports partial success, and a retry recovers without duplicate records or links", async () => {
     const fx = await seed();

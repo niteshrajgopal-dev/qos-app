@@ -1,11 +1,13 @@
 name: CI
 
 on:
+  # Development release calls this workflow for main pushes.
   workflow_call:
   pull_request:
-  push:
-    branches: [main]
 
+concurrency:
+  group: verify-${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   quality:
     runs-on: ubuntu-latest
