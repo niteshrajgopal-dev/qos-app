@@ -20,7 +20,9 @@ jobs:
           POSTGRES_DB: qos
         ports:
           - 5432:5432
+        # Temporary database only. Keep transaction settings and serial resets.
         options: >-
+          --tmpfs /var/lib/postgresql/data:rw,size=1536m
           --health-cmd "pg_isready -U qos -d qos"
           --health-interval 5s
           --health-timeout 5s
