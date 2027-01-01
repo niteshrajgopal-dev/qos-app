@@ -29,6 +29,15 @@ class TestRelease(unittest.TestCase):
         self.assertEqual(self.check_paths(["scripts/video-worker.ts"], old),
                          ("deploy", ["video-worker", "ai-worker"]))
 
+    def test_tests_never_trigger_backlogged_workers(self):
+        old = ["drizzle/0071.sql", "package-lock.json"]
+        tests = ["src/lib/payments-service/payments-pilot.test.ts", ".github/release_plan.py"]
+        self.assertEqual(self.check_paths(tests, old), ("none", []))
+        self.assertEqual(self.check_paths([*tests, "src/app/page.tsx"], old),
+                         ("deploy", list(APPS)))
+        with self.assertRaisesRegex(ValueError, "Migration"):
+            self.check_paths([*tests, "drizzle/0072.sql"], old)
+
     def test_block_new_migrations(self):
         for path in ["drizzle/meta/foo.json", "migration/x", "migrations/X.SQL", "new.sql"]:
             with self.subTest(path=path), self.assertRaisesRegex(ValueError, "Migration"):
@@ -54,7 +63,7 @@ class TestRelease(unittest.TestCase):
         self.assertEqual(affected(["package-lock.json"]), list(APPS))
         self.assertEqual(affected(["src/components/example.tsx"]), ["api"])
         self.assertEqual(affected(["scripts/ai-worker.ts"]), ["ai-worker"])
-        self.assertEqual(self.check_paths(["src/a.test.ts"]), ("verify", list(APPS)))
+        self.assertEqual(self.check_paths(["src/a.test.ts"]), ("none", []))
 
     def test_manual(self):
         with patch.dict(os.environ, GITHUB_EVENT_NAME="workflow_dispatch", MODE="rollback", TARGET="all"):
