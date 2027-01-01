@@ -78,9 +78,10 @@ def push_plan(schema, bases, diff=changed):
     recent = diff(schema)
     if any(map(migration, recent)):
         raise ValueError("Migration detected. Apply separately and confirm via manual deployment.")
-    # A workflow/docs-only merge should not roll out pending worker changes.
+    # Workflow, documentation and test-only merges must not roll out older
+    # worker changes. The PR still runs the complete integration suite.
     # It cannot become a baseline because there is no successful release job.
-    if all(p.startswith((".github/", "docs/")) or p.endswith(".md") for p in recent):
+    if not affected(recent):
         return "none", []
     pending = {base: affected(diff(base)) for base in set(bases.values())}
     targets = [app for app in APPS if app in pending[bases[app]]]
